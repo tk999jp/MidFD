@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using MidFD.FileOperationHelperProtocol;
 
@@ -10,7 +9,7 @@ namespace MidFD.FileOperationHelper;
 
 internal static class Program
 {
-    private const int ProtocolVersion = 1;
+    private const int ProtocolVersion = ElevatedLinkCopyProtocol.CurrentVersion;
 
     private static async Task<int> Main(string[] args)
     {
@@ -34,7 +33,7 @@ internal static class Program
                 throw new UnauthorizedAccessException("invalid link helper pipe server");
             }
 
-            ElevatedLinkCopyRequest request = await ReadMessageAsync<ElevatedLinkCopyRequest>(pipe, lifetime.Token);
+            ElevatedLinkCopyRequest request = await ElevatedLinkCopyProtocol.ReadMessageAsync<ElevatedLinkCopyRequest>(pipe, lifetime.Token);
             if (request.ProtocolVersion != parsed.ProtocolVersion ||
                 request.ProtocolVersion != ProtocolVersion ||
                 request.ParentProcessId != parsed.ParentProcessId ||
@@ -49,29 +48,19 @@ internal static class Program
                 throw new InvalidDataException("duplicate or empty helper item id");
             }
 
-            var response = new ElevatedLinkCopyResponse
-            {
-                ProtocolVersion = ProtocolVersion,
-                OperationId = request.OperationId
-            };
-            foreach (ElevatedLinkCopyItem item in request.Items)
-            {
-                response.Results.Add(ProcessItem(item));
-            }
-
-            try
-            {
-                await WriteMessageAsync(pipe, response, lifetime.Token);
-            }
-            catch
-            {
-                foreach (ElevatedLinkCopyResult result in response.Results.Where(result => result.Status == "success"))
+            await ElevatedLinkCopyProtocol.ProcessRequestAsync(
+                pipe,
+                request,
+                item => ValueTask.FromResult(ProcessItem(item)),
+                lifetime.Token,
+                onResponseWriteFailure: response =>
                 {
-                    ElevatedLinkCopyItem item = request.Items.First(item => item.ItemId == result.ItemId);
-                    TryDeleteCreatedLink(item.DestinationPath, result.ResultingKind, item.SourcePath);
-                }
-                throw;
-            }
+                    foreach (ElevatedLinkCopyResult result in response.Results.Where(result => result.Status == "success"))
+                    {
+                        ElevatedLinkCopyItem item = request.Items.First(item => item.ItemId == result.ItemId);
+                        TryDeleteCreatedLink(item.DestinationPath, result.ResultingKind, item.SourcePath);
+                    }
+                }).ConfigureAwait(false);
             return 0;
         }
         catch (Exception ex)
@@ -221,36 +210,6 @@ internal static class Program
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         return processId;
-    }
-
-    private static async Task<T> ReadMessageAsync<T>(Stream stream, CancellationToken cancellationToken)
-    {
-        byte[] lengthBuffer = new byte[4];
-        await ReadExactlyAsync(stream, lengthBuffer, cancellationToken);
-        int length = BitConverter.ToInt32(lengthBuffer);
-        if (length <= 0 || length > 1_048_576) throw new InvalidDataException("invalid helper message length");
-        byte[] payload = new byte[length];
-        await ReadExactlyAsync(stream, payload, cancellationToken);
-        return JsonSerializer.Deserialize<T>(payload) ?? throw new InvalidDataException("empty helper message");
-    }
-
-    private static async Task WriteMessageAsync<T>(Stream stream, T value, CancellationToken cancellationToken)
-    {
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(value);
-        await stream.WriteAsync(BitConverter.GetBytes(payload.Length), cancellationToken);
-        await stream.WriteAsync(payload, cancellationToken);
-        await stream.FlushAsync(cancellationToken);
-    }
-
-    private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
-    {
-        int offset = 0;
-        while (offset < buffer.Length)
-        {
-            int read = await stream.ReadAsync(buffer.AsMemory(offset), cancellationToken);
-            if (read == 0) throw new EndOfStreamException();
-            offset += read;
-        }
     }
 
     private static void TryDeleteCreatedLink(string destination, string expectedKind, string source)

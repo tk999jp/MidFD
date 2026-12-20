@@ -67,24 +67,31 @@ public static class QuickAccessService
         return QuickAccessStorage.Save(SanitizeStore(store));
     }
 
+    internal static bool Save(QuickAccessStore store, string? filePath)
+    {
+        return filePath == null
+            ? Save(store)
+            : QuickAccessStorage.Save(SanitizeStore(store), filePath);
+    }
+
     public static bool TryAddBookmark(QuickAccessStore store, string path, string? currentPath, out string message)
     {
         string? normalized = NormalizePath(path, currentPath);
         if (string.IsNullOrEmpty(normalized))
         {
-            message = "登録するパスが空です。";
+            message = UiText.Get("quickAccess.message.pathRequired");
             return false;
         }
 
-        if (!Directory.Exists(normalized))
+        if (!NetworkPathResolutionPolicy.IsValidBrowserLocation(normalized))
         {
-            message = $"登録するパスが見つかりません: {normalized}";
+            message = UiText.Format("quickAccess.message.pathNotFound", normalized);
             return false;
         }
 
         if (ContainsManagedPath(store, normalized))
         {
-            message = "同じパスは既にブックマーク登録されています。";
+            message = UiText.Get("quickAccess.message.bookmarkAlreadyExists");
             return false;
         }
 
@@ -96,7 +103,7 @@ public static class QuickAccessService
         });
         RemoveRecentByPath(store, normalized);
 
-        message = "ブックマークを追加しました。";
+        message = UiText.Get("quickAccess.message.bookmarkAdded");
         return true;
     }
 
@@ -115,13 +122,13 @@ public static class QuickAccessService
         string? normalized = NormalizePath(path, currentPath);
         if (string.IsNullOrEmpty(normalized))
         {
-            message = "登録するパスが空です。";
+            message = UiText.Get("quickAccess.message.pathRequired");
             return false;
         }
 
-        if (!Directory.Exists(normalized))
+        if (!NetworkPathResolutionPolicy.IsValidBrowserLocation(normalized))
         {
-            message = $"登録するパスが見つかりません: {normalized}";
+            message = UiText.Format("quickAccess.message.pathNotFound", normalized);
             return false;
         }
 
@@ -134,13 +141,13 @@ public static class QuickAccessService
         QuickAccessEntry? target = existingEntry == null ? null : FindManagedEntry(store, existingEntry);
         if (existingEntry != null && target == null)
         {
-            message = "編集対象が見つかりません。";
+            message = UiText.Get("quickAccess.message.editTargetMissing");
             return false;
         }
 
         if (ContainsManagedPath(store, normalized, target))
         {
-            message = "同じパスは既に登録されています。";
+            message = UiText.Get("quickAccess.message.pathAlreadyRegistered");
             return false;
         }
 
@@ -161,12 +168,12 @@ public static class QuickAccessService
             if (targetKind == QuickAccessEntryKind.Alias)
             {
                 store.Aliases.Add(newEntry);
-                message = $"QuickAccess を登録しました。表示名: {targetDisplayName} / タブ表示にも使います。";
+                message = UiText.Format("quickAccess.message.aliasRegisteredWithTabTitle", targetDisplayName);
             }
             else
             {
                 store.Bookmarks.Add(newEntry);
-                message = $"QuickAccess を登録しました。表示名: {targetDisplayName}";
+                message = UiText.Format("quickAccess.message.bookmarkRegistered", targetDisplayName);
             }
         }
         else
@@ -207,8 +214,8 @@ public static class QuickAccessService
             }
 
             message = targetKind == QuickAccessEntryKind.Alias
-                ? $"QuickAccess を更新しました。表示名: {targetDisplayName} / タブ表示にも使います。"
-                : $"QuickAccess を更新しました。表示名: {targetDisplayName}";
+                ? UiText.Format("quickAccess.message.aliasUpdatedWithTabTitle", targetDisplayName)
+                : UiText.Format("quickAccess.message.bookmarkUpdated", targetDisplayName);
         }
 
         RemoveRecentByPath(store, normalized);
@@ -222,20 +229,20 @@ public static class QuickAccessService
         string? normalized = NormalizePath(path, currentPath);
         if (string.IsNullOrEmpty(normalized))
         {
-            message = "登録するパスが空です。";
+            message = UiText.Get("quickAccess.message.pathRequired");
             return false;
         }
 
         string trimmedName = displayName.Trim();
         if (string.IsNullOrWhiteSpace(trimmedName))
         {
-            message = "別名が空です。";
+            message = UiText.Get("quickAccess.message.aliasNameRequired");
             return false;
         }
 
         if (ContainsManagedPath(store, normalized))
         {
-            message = "同じパスは既に登録されています。";
+            message = UiText.Get("quickAccess.message.pathAlreadyRegistered");
             return false;
         }
 
@@ -248,7 +255,7 @@ public static class QuickAccessService
         RemoveRecentByPath(store, normalized);
 
         normalizedPath = normalized;
-        message = "別名を追加しました。";
+        message = UiText.Get("quickAccess.message.aliasAdded");
         return true;
     }
 
@@ -259,7 +266,7 @@ public static class QuickAccessService
         if (entry.Kind != QuickAccessEntryKind.Bookmark &&
             entry.Kind != QuickAccessEntryKind.Alias)
         {
-            message = "この項目は編集できません。";
+            message = UiText.Get("quickAccess.message.entryCannotBeEdited");
             return false;
         }
 
@@ -360,7 +367,7 @@ public static class QuickAccessService
     public static bool RecordRecent(QuickAccessStore store, string path)
     {
         string? normalized = NormalizePath(path, null);
-        if (string.IsNullOrEmpty(normalized) || !Directory.Exists(normalized))
+        if (string.IsNullOrEmpty(normalized) || !NetworkPathResolutionPolicy.IsValidBrowserLocation(normalized))
         {
             return false;
         }
@@ -524,10 +531,12 @@ public static class QuickAccessService
     {
         return entry.Kind switch
         {
-            QuickAccessEntryKind.Bookmark => "登録先",
-            QuickAccessEntryKind.Alias => "登録先(タブ表示)",
-            QuickAccessEntryKind.Recent => "最近",
-            QuickAccessEntryKind.History => entry.DisplayName.StartsWith("進む:", StringComparison.Ordinal) ? "進む履歴" : "戻る履歴",
+            QuickAccessEntryKind.Bookmark => UiText.Get("quickAccess.kind.bookmark"),
+            QuickAccessEntryKind.Alias => UiText.Get("quickAccess.kind.alias"),
+            QuickAccessEntryKind.Recent => UiText.Get("quickAccess.kind.recent"),
+            QuickAccessEntryKind.History => UiText.Get(entry.DisplayName.StartsWith("進む:", StringComparison.Ordinal)
+                ? "quickAccess.kind.forwardHistory"
+                : "quickAccess.kind.backHistory"),
             _ => string.Empty
         };
     }
@@ -544,12 +553,32 @@ public static class QuickAccessService
         string? precomputedStatus = null)
     {
         string statusLabel = precomputedStatus ?? GetEntryStatusLabel(entry, currentPath, diagnostics);
-        return $"表示名: {entry.DisplayName}\r\n" +
-               $"カテゴリ: {GetEntryCategoryLabel(entry)}\r\n" +
-               $"移動先: {GetEntryValueLabel(entry)}\r\n" +
-               $"区分: {GetEntryKindLabel(entry)}\r\n" +
-               $"状態: {statusLabel}";
+        return UiText.Format(
+            "quickAccess.tooltip",
+            entry.DisplayName,
+            GetEntryCategoryDisplayLabel(entry),
+            GetEntryValueLabel(entry),
+            GetEntryKindLabel(entry),
+            GetEntryStatusDisplayLabel(statusLabel));
     }
+
+    private static string GetEntryCategoryDisplayLabel(QuickAccessEntry entry)
+    {
+        string category = GetEntryCategoryLabel(entry);
+        return string.Equals(category, UncategorizedCategoryLabel, StringComparison.Ordinal)
+            ? UiText.Get("quickAccess.category.uncategorized")
+            : category;
+    }
+
+    private static string GetEntryStatusDisplayLabel(string status) => status switch
+    {
+        "現在地" => UiText.Get("quickAccess.status.currentLocation"),
+        "戻る候補" => UiText.Get("quickAccess.status.backCandidate"),
+        "進む候補" => UiText.Get("quickAccess.status.forwardCandidate"),
+        "見つからない" => UiText.Get("quickAccess.status.notFound"),
+        "移動可" => UiText.Get("quickAccess.status.navigable"),
+        _ => status
+    };
 
     public static string GetEntryStatusLabel(QuickAccessEntry entry, string? currentPath, QuickAccessOpenDiagnostics? diagnostics = null)
     {
@@ -737,6 +766,10 @@ public static class QuickAccessService
         }
 
         string candidate = path.Trim();
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(candidate, out string serverRoot))
+        {
+            return serverRoot;
+        }
         if (candidate.Length == 2 && candidate[1] == ':' && char.IsLetter(candidate[0]))
         {
             candidate = candidate + Path.DirectorySeparatorChar;
@@ -745,7 +778,18 @@ public static class QuickAccessService
         {
             if (!Path.IsPathRooted(candidate) && !string.IsNullOrWhiteSpace(currentPath))
             {
-                candidate = Path.Combine(currentPath, candidate);
+                if (NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out string currentServerRoot))
+                {
+                    candidate = $@"{currentServerRoot}\{candidate.TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)}";
+                    if (NetworkPathResolutionPolicy.TryGetUncServerRoot(candidate, out string nestedServerRoot))
+                    {
+                        return nestedServerRoot;
+                    }
+                }
+                else
+                {
+                    candidate = Path.Combine(currentPath, candidate);
+                }
             }
 
             return Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);

@@ -52,26 +52,27 @@ public static class CommandPaletteUniversalSearchService
         var sections = new List<CommandPaletteSection>();
         AddSectionIfAny(
             sections,
-            "機能",
+            "functions",
+            UiText.Get("palette.section.functions"),
             RankAndFilter(catalog.Functions, normalizedQuery, isEmptyQuery),
             limitPerGroup,
             expandedSections);
         AddSectionIfAny(
             sections,
-            "設定",
-            RankAndFilter(catalog.Settings.Where(x => x.Kind == "設定").ToList(), normalizedQuery, isEmptyQuery),
+            "settings",
+            UiText.Get("palette.section.settings"),
+            RankAndFilter(catalog.Settings.Where(x => x.KindKey == "settings" || x.Kind == "設定").ToList(), normalizedQuery, isEmptyQuery),
             limitPerGroup,
             expandedSections);
         AddSectionIfAny(
             sections,
-            "管理",
-            RankAndFilter(catalog.Settings.Where(x => x.Kind == "管理").ToList(), normalizedQuery, isEmptyQuery),
+            "management",
+            UiText.Get("palette.section.management"),
+            RankAndFilter(catalog.Settings.Where(x => x.KindKey == "management" || x.Kind == "管理").ToList(), normalizedQuery, isEmptyQuery),
             limitPerGroup,
             expandedSections);
 
-        string statusText = isEmptyQuery
-            ? "機能 / 設定 / 管理 を検索できます。"
-            : "機能 / 設定 / 管理 を検索中です。";
+        string statusText = UiText.Get(isEmptyQuery ? "palette.search.prompt" : "palette.search.inProgress");
 
         return CommandPalettePresentation.Sectioned(sections, statusText);
     }
@@ -240,8 +241,14 @@ public static class CommandPaletteUniversalSearchService
                 $"7zip 7-zip zip archive アーカイブ list 一覧 情報 表示 {archiveTarget}",
                 CommandPaletteActionKind.OpenDialog,
                 () => context.ShowArchiveContents(selection.FirstPath!),
-                canExecute: () => CommandBusyPolicy.CanExecute(CommandBusyBehavior.Block, context.IsFileOperationBusy),
-                nonExecutableMessage: "ファイル操作中は実行できません。"));
+                canExecute: () => CommandBusyPolicy.CanExecute(
+                    CommandBusyBehavior.Block,
+                    context.IsFileOperationBusy,
+                    context.CanQueueTransferRequests,
+                    context.HasActiveTransferTasks),
+                nonExecutableMessage: context.IsFileOperationBusy && !context.HasActiveTransferTasks
+                    ? "ファイル操作中は実行できません。"
+                    : null));
         }
 
         if (!hasHashableSelection)
@@ -315,7 +322,7 @@ public static class CommandPaletteUniversalSearchService
             selection,
             CommandIds.FileCopy,
             "コピー",
-            "選択項目をコピーします。",
+            "選択項目をコピー登録画面で確認します。",
             "copy clipboard クリップボード copy move rename delete",
             CommandPaletteActionKind.Copy,
             hasSelection,
@@ -325,7 +332,7 @@ public static class CommandPaletteUniversalSearchService
                 TargetKindText = targetKindText,
                 TargetCountText = targetCountText,
                 RepresentativePath = representativePath,
-                ImpactText = "既存のコピー経路を実行します。",
+                ImpactText = "共通のコピー・移動登録画面をコピーで開きます。確定するまでファイルは変更しません。",
                 IsDestructive = false,
                 ReasonText = noSelectionReason
             });
@@ -338,7 +345,7 @@ public static class CommandPaletteUniversalSearchService
             selection,
             CommandIds.FileMove,
             "移動",
-            "選択項目を移動します。",
+            "選択項目を移動登録画面で確認します。",
             "move 移動 clipboard クリップボード copy rename delete",
             CommandPaletteActionKind.Execute,
             hasSelection,
@@ -348,8 +355,31 @@ public static class CommandPaletteUniversalSearchService
                 TargetKindText = targetKindText,
                 TargetCountText = targetCountText,
                 RepresentativePath = representativePath,
-                ImpactText = "既存の移動経路を実行します。",
-                IsDestructive = true,
+                ImpactText = "共通のコピー・移動登録画面を移動で開きます。確定するまでファイルは変更しません。",
+                IsDestructive = false,
+                ReasonText = noSelectionReason
+            });
+
+        AddConfirmedCommand(
+            registry,
+            definitions,
+            commands,
+            context,
+            selection,
+            CommandIds.FileCopyRegister,
+            "コピー・移動リストに追加",
+            "選択項目を共通の未実行リストへ追加します。",
+            "copy コピー move 移動 登録 未実行 list queue",
+            CommandPaletteActionKind.Execute,
+            hasSelection,
+            noSelectionReason,
+            new CommandPaletteSafetyInfo
+            {
+                TargetKindText = targetKindText,
+                TargetCountText = targetCountText,
+                RepresentativePath = representativePath,
+                ImpactText = "登録のみ行い、ファイル操作は開始しません。",
+                IsDestructive = false,
                 ReasonText = noSelectionReason
             });
 
@@ -512,11 +542,14 @@ public static class CommandPaletteUniversalSearchService
         string? nonExecutableMessage = null)
     {
         bool available = canExecuteOverride && CommandBusyPolicy.CanExecute(
+            definition.Id,
             CommandBusyPolicy.GetBehavior(definition.Id),
-            context.IsFileOperationBusy);
+            context.IsFileOperationBusy,
+            context.CanQueueTransferRequests,
+            context.HasActiveTransferTasks);
         string? unavailableMessage = available
             ? null
-            : context.IsFileOperationBusy && canExecuteOverride
+            : context.IsFileOperationBusy && !context.HasActiveTransferTasks && canExecuteOverride
                 ? "ファイル操作中は実行できません。"
                 : nonExecutableMessage;
 
@@ -565,8 +598,11 @@ public static class CommandPaletteUniversalSearchService
             definition.Scope,
             "CommandPaletteFunctionalSearch");
         bool available = CommandBusyPolicy.CanExecute(
+            definition.Id,
             CommandBusyPolicy.GetBehavior(definition.Id),
-            context.IsFileOperationBusy);
+            context.IsFileOperationBusy,
+            context.CanQueueTransferRequests,
+            context.HasActiveTransferTasks);
 
         return CreateCommand(
             definition,
@@ -591,6 +627,16 @@ public static class CommandPaletteUniversalSearchService
         CommandPaletteActionKind actionKind,
         Action execute)
     {
+        string variant = title switch
+        {
+            "表示設定を開く" => "display",
+            "配色設定を開く" => "color",
+            "操作設定を開く" => "operation",
+            "キー割り当て設定を開く" => "inputAssignment",
+            "外部連携設定を開く" => "external",
+            _ => string.Empty
+        };
+
         return CreateCommand(
             definition,
             kind,
@@ -600,7 +646,9 @@ public static class CommandPaletteUniversalSearchService
             keywords,
             actionKind,
             execute,
-            "未割り当て");
+            "未割り当て",
+            localizedTitleOverride: string.IsNullOrWhiteSpace(variant) ? null : UiText.Get($"palette.synthetic.settings.{variant}.name"),
+            localizedDescriptionOverride: string.IsNullOrWhiteSpace(variant) ? null : UiText.Get($"palette.synthetic.settings.{variant}.description"));
     }
 
     private static CommandLauncherCommand CreateSyntheticFunctionCommand(
@@ -616,28 +664,41 @@ public static class CommandPaletteUniversalSearchService
         string? nonExecutableMessage = null,
         Func<string?>? nonExecutableMessageProvider = null)
     {
+        bool useLocalizedDisplay = !string.Equals(UiText.EffectiveLanguage, "ja-JP", StringComparison.OrdinalIgnoreCase);
+        string displayName = useLocalizedDisplay ? UiText.Get($"command.{id}.name") : title;
+        string displayDescription = useLocalizedDisplay ? UiText.Get($"command.{id}.description") : subtitle;
+        string searchText = string.Join(" ", new[] { keywords, title, subtitle, displayName, displayDescription, id }
+            .Where(text => !string.IsNullOrWhiteSpace(text)));
+        string? localizedNonExecutableMessage = nonExecutableMessage is null
+            ? null
+            : ResolvePaletteStatus(nonExecutableMessage);
+
         return new CommandLauncherCommand
         {
             Id = id,
-            DisplayName = title,
+            DisplayName = displayName,
             Group = "機能",
             Kind = "機能",
-            Title = title,
-            Subtitle = subtitle,
-            Keywords = keywords,
-            Description = subtitle,
-            SearchText = keywords,
-            SecondaryText = subtitle,
+            Title = displayName,
+            Subtitle = displayDescription,
+            Keywords = searchText,
+            Description = displayDescription,
+            SearchText = searchText,
+            SecondaryText = displayDescription,
             ActionKind = actionKind,
             SafetyLevel = safetyLevel,
-            SafetyInfo = safetyInfo ?? new CommandPaletteSafetyInfo(),
+            SafetyInfo = useLocalizedDisplay ? ResolveSafetyInfo(id, safetyInfo) : safetyInfo ?? new CommandPaletteSafetyInfo(),
             CanExecute = canExecute ?? (() => true),
-            NonExecutableMessage = nonExecutableMessage,
-            NonExecutableMessageProvider = nonExecutableMessageProvider,
+            NonExecutableMessage = localizedNonExecutableMessage,
+            NonExecutableMessageProvider = nonExecutableMessageProvider is null
+                ? null
+                : () => nonExecutableMessageProvider() is { } message ? ResolvePaletteStatus(message) : null,
             Execute = execute,
             Category = "Archive",
-            LayerKind = "機能",
-            LayerBadge = "機能",
+            CategoryKey = "archive",
+            KindKey = "functions",
+            LayerKind = useLocalizedDisplay ? UiText.Get("palette.section.functions") : "機能",
+            LayerBadge = useLocalizedDisplay ? UiText.Get("palette.section.functions") : "機能",
             KeyBindingText = "未割り当て"
         };
     }
@@ -655,42 +716,188 @@ public static class CommandPaletteUniversalSearchService
         CommandPaletteSafetyLevel safetyLevel = CommandPaletteSafetyLevel.Safe,
         CommandPaletteSafetyInfo? safetyInfo = null,
         Func<bool>? canExecute = null,
-        string? nonExecutableMessage = null)
+        string? nonExecutableMessage = null,
+        string? localizedTitleOverride = null,
+        string? localizedDescriptionOverride = null)
     {
+        bool useLocalizedDisplay = !string.Equals(UiText.EffectiveLanguage, "ja-JP", StringComparison.OrdinalIgnoreCase);
+        string localizedDefinitionName = CommandLocalization.ResolveDisplayName(definition);
+        string localizedDefinitionDescription = CommandLocalization.ResolveDescription(definition);
+        string displayTitle = useLocalizedDisplay
+            ? localizedTitleOverride ?? localizedDefinitionName
+            : title;
+        string displayDescription = useLocalizedDisplay
+            ? localizedDescriptionOverride ?? localizedDefinitionDescription
+            : subtitle;
+        string localizedUnavailableMessage = useLocalizedDisplay
+            ? ResolvePaletteStatus(nonExecutableMessage)
+            : nonExecutableMessage ?? string.Empty;
+        string classificationKey = ResolvePaletteClassificationKey(group);
+        string localizedClassification = UiText.Get($"palette.section.{classificationKey}");
+        string localizedKind = UiText.Get($"palette.section.{ResolvePaletteClassificationKey(kind)}");
         string mergedKeywords = string.Join(" ", new[]
         {
             keywords,
             title,
             subtitle,
+            displayTitle,
+            displayDescription,
             definition.DisplayName,
             definition.Description,
+            CommandLocalization.ResolveSearchTerms(definition),
+            CommandLocalization.ResolveCategory(definition),
             definition.Id,
             group,
-            kind
+            kind,
+            localizedClassification,
+            localizedKind
         }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
         return new CommandLauncherCommand
         {
             Id = definition.Id,
-            DisplayName = title,
+            DisplayName = displayTitle,
             Group = group,
             Kind = kind,
-            Title = title,
-            Subtitle = subtitle,
+            Title = displayTitle,
+            Subtitle = displayDescription,
             Keywords = mergedKeywords,
-            Description = definition.Description,
+            Description = useLocalizedDisplay
+                ? localizedDescriptionOverride ?? localizedDefinitionDescription
+                : definition.Description,
             SearchText = mergedKeywords,
-            SecondaryText = subtitle,
+            SecondaryText = displayDescription,
             ActionKind = actionKind,
             SafetyLevel = safetyLevel,
-            SafetyInfo = safetyInfo ?? new CommandPaletteSafetyInfo(),
+            SafetyInfo = useLocalizedDisplay ? ResolveSafetyInfo(definition.Id, safetyInfo) : safetyInfo ?? new CommandPaletteSafetyInfo(),
             CanExecute = canExecute ?? (() => true),
-            NonExecutableMessage = nonExecutableMessage,
+            NonExecutableMessage = string.IsNullOrWhiteSpace(nonExecutableMessage) ? null : localizedUnavailableMessage,
             Execute = execute,
             KeyBindingText = keyBindingText,
-            Category = group,
-            LayerKind = kind,
-            LayerBadge = kind
+            Category = localizedClassification,
+            CategoryKey = classificationKey,
+            KindKey = ResolvePaletteClassificationKey(kind),
+            LayerKind = localizedKind,
+            LayerBadge = localizedKind
+        };
+    }
+
+    private static string? ResolvePaletteStatus(string? source)
+    {
+        if (source is null)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            return source;
+        }
+
+        if (string.Equals(source, "ファイル操作中は実行できません。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.fileOperationBusy");
+        }
+
+        if (string.Equals(source, "2件以上のファイルをマークしてください。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.markTwoFiles");
+        }
+
+        if (string.Equals(source, "選択項目がありません。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.noSelection");
+        }
+
+        if (string.Equals(source, "名前変更は単一対象のみです。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.renameSingleOnly");
+        }
+
+        if (string.Equals(source, "圧縮対象がありません。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.noCompressTarget");
+        }
+
+        if (string.Equals(source, "解凍対象のアーカイブがありません。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.noArchiveTarget");
+        }
+
+        if (string.Equals(source, "アーカイブ一覧を開くには、ZIPなどのアーカイブファイルを選択してください。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.layer.archive.listUnavailable");
+        }
+
+        if (string.Equals(source, "ハッシュを計算するファイルが選択されていません。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.layer.archive.hashUnavailable");
+        }
+
+        if (string.Equals(source, "現在は実行できません。", StringComparison.Ordinal))
+        {
+            return UiText.Get("palette.status.notExecutable");
+        }
+
+        return source;
+    }
+
+    private static CommandPaletteSafetyInfo ResolveSafetyInfo(string commandId, CommandPaletteSafetyInfo? source)
+    {
+        if (source is null)
+        {
+            return new CommandPaletteSafetyInfo();
+        }
+
+        string? targetKind = source.TargetKindText switch
+        {
+            "マーク中" => UiText.Get("palette.safety.markedItems"),
+            "現在選択" => UiText.Get("palette.safety.currentSelection"),
+            _ => source.TargetKindText
+        };
+        string? targetCount = source.TargetCountText;
+        if (!string.IsNullOrWhiteSpace(targetCount) && targetCount.EndsWith("件", StringComparison.Ordinal) &&
+            int.TryParse(targetCount[..^1], out int count))
+        {
+            targetCount = UiText.Format("palette.safety.itemCount", count);
+        }
+
+        string? destination = string.Equals(source.DestinationOrOutputText, "現在ディレクトリ", StringComparison.Ordinal)
+            ? UiText.Get("palette.safety.currentDirectory")
+            : source.DestinationOrOutputText;
+
+        string? impact = commandId switch
+        {
+            "file.copy" => UiText.Get("palette.safety.impact.fileCopy"),
+            "file.move" => UiText.Get("palette.safety.impact.fileMove"),
+            "file.copy.register" => UiText.Get("palette.safety.impact.fileCopyRegister"),
+            "file.rename" => UiText.Get("palette.safety.impact.fileRename"),
+            "file.delete" => UiText.Get("palette.safety.impact.fileDelete"),
+            "clipboard.paste" => UiText.Get("palette.safety.impact.paste"),
+            "browser.create_directory" => UiText.Get("palette.safety.impact.createDirectory"),
+            "archive.pack" => UiText.Get("palette.safety.impact.archivePack"),
+            "archive.unpack" => UiText.Get("palette.safety.impact.archiveUnpack"),
+            _ => source.ImpactText
+        };
+
+        return source with
+        {
+            TargetKindText = targetKind,
+            TargetCountText = targetCount,
+            DestinationOrOutputText = destination,
+            ImpactText = impact,
+            ReasonText = ResolvePaletteStatus(source.ReasonText)
+        };
+    }
+
+    private static string ResolvePaletteClassificationKey(string value)
+    {
+        return value switch
+        {
+            "機能" => "functions",
+            "設定" => "settings",
+            "管理" => "management",
+            _ => value.ToLowerInvariant()
         };
     }
 
@@ -712,11 +919,14 @@ public static class CommandPaletteUniversalSearchService
         TryAddCommand(registry, definitions, commandId, definition =>
         {
             bool available = canExecute && CommandBusyPolicy.CanExecute(
-                CommandBusyPolicy.GetBehavior(definition.Id),
-                context.IsFileOperationBusy);
+                definition.Id,
+            CommandBusyPolicy.GetBehavior(definition.Id),
+                context.IsFileOperationBusy,
+                context.CanQueueTransferRequests,
+                context.HasActiveTransferTasks);
             string? unavailableMessage = available
                 ? null
-                : context.IsFileOperationBusy && canExecute
+                : context.IsFileOperationBusy && !context.HasActiveTransferTasks && canExecute
                     ? "ファイル操作中は実行できません。"
                     : nonExecutableMessage;
 
@@ -897,12 +1107,16 @@ public static class CommandPaletteUniversalSearchService
         {
             "機能" => 0,
             "設定・管理" => 1,
+            "Functions" => 0,
+            "Settings" => 1,
+            "Management" => 1,
             _ => 2
         };
     }
 
     private static void AddSectionIfAny(
         List<CommandPaletteSection> sections,
+        string key,
         string title,
         IReadOnlyList<CommandLauncherCommand> commands,
         int visibleLimit,
@@ -913,10 +1127,10 @@ public static class CommandPaletteUniversalSearchService
             return;
         }
 
-        bool isExpanded = expandedSections != null && expandedSections.Contains(title);
+        bool isExpanded = expandedSections != null && expandedSections.Contains(key);
         int limit = isExpanded ? commands.Count : visibleLimit;
 
-        sections.Add(new CommandPaletteSection(title, commands.Take(limit).ToList(), commands.Count));
+        sections.Add(new CommandPaletteSection(key, title, commands.Take(limit).ToList(), commands.Count));
     }
 
     private static CommandDefinition? FindDefinition(IReadOnlyDictionary<string, CommandDefinition> definitions, string commandId)

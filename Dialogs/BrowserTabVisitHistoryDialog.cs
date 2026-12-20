@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -14,7 +15,7 @@ public sealed class BrowserTabVisitHistoryDialog : Form
 
     private BrowserTabVisitHistoryDialog(IReadOnlyList<BrowserTabVisitHistoryListItem> items)
     {
-        Text = "タブ移動履歴";
+        Text = UiText.Get("dialog.browser_tab_visit_history.title");
         StartPosition = FormStartPosition.CenterParent;
         Width = 920;
         Height = 520;
@@ -32,10 +33,10 @@ public sealed class BrowserTabVisitHistoryDialog : Form
             HideSelection = false,
             TabIndex = 0
         };
-        _listView.Columns.Add("状態", 110);
-        _listView.Columns.Add("カテゴリ", 150);
-        _listView.Columns.Add("タブ", 180);
-        _listView.Columns.Add("現在パス", 440);
+        _listView.Columns.Add(UiText.Get("dialog.browser_tab_visit_history.status"), 110);
+        _listView.Columns.Add(UiText.Get("dialog.browser_tab_visit_history.category"), 150);
+        _listView.Columns.Add(UiText.Get("dialog.browser_tab_visit_history.tab"), 180);
+        _listView.Columns.Add(UiText.Get("dialog.browser_tab_visit_history.current_path"), 440);
         foreach (BrowserTabVisitHistoryListItem item in items)
         {
             ListViewItem row = new(
@@ -54,7 +55,7 @@ public sealed class BrowserTabVisitHistoryDialog : Form
 
         Button moveButton = new()
         {
-            Text = "移動",
+            Text = UiText.Get("dialog.browser_tab_visit_history.move"),
             AutoSize = true,
             MinimumSize = new Size(96, 30)
         };
@@ -62,7 +63,7 @@ public sealed class BrowserTabVisitHistoryDialog : Form
 
         Button closeButton = new()
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.browser_tab_visit_history.close"),
             DialogResult = DialogResult.Cancel,
             AutoSize = true,
             MinimumSize = new Size(96, 30)
@@ -129,8 +130,8 @@ public sealed class BrowserTabVisitHistoryDialog : Form
     private static string FormatDirection(BrowserTabVisitHistoryListItem item) =>
         item.Direction switch
         {
-            BrowserTabVisitHistoryListDirection.Back => $"← 戻る ({item.Depth})",
-            BrowserTabVisitHistoryListDirection.Forward => $"→ 進む ({item.Depth})",
-            _ => "● 現在"
+            BrowserTabVisitHistoryListDirection.Back => UiText.Format("dialog.browser_tab_visit_history.back", item.Depth),
+            BrowserTabVisitHistoryListDirection.Forward => UiText.Format("dialog.browser_tab_visit_history.forward", item.Depth),
+            _ => UiText.Get("dialog.browser_tab_visit_history.current")
         };
 }

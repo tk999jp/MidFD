@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -180,7 +181,7 @@ public sealed class MarkSlotDialog : Form
             dialog.ShowDialog(this);
         });
 
-        Text = "マーク一覧 / スロット";
+        Text = UiText.Get("dialog.mark_slot.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.Sizable;
         MinimizeBox = false;
@@ -203,7 +204,7 @@ public sealed class MarkSlotDialog : Form
         {
             _importClipboardButton = new Button
             {
-                Text = "RESULT取込 (Ctrl+M)",
+                Text = UiText.Get("dialog.mark_slot.import_result"),
                 AutoSize = true,
                 Anchor = AnchorStyles.Right
             };
@@ -229,50 +230,50 @@ public sealed class MarkSlotDialog : Form
         // ListView の作成
         _slotListView = CreateListView(new[]
         {
-            ("Slot", 60),
-            ("名前", 160),
-            ("件数", 60),
-            ("範囲", 100),
-            ("保存日時", 140)
+            (UiText.Get("dialog.mark_slot.column.slot"), 60),
+            (UiText.Get("dialog.mark_slot.column.name"), 160),
+            (UiText.Get("dialog.mark_slot.column.count"), 60),
+            (UiText.Get("dialog.mark_slot.column.scope"), 100),
+            (UiText.Get("dialog.mark_slot.column.saved_at"), 140)
         });
         _slotListView.SelectedIndexChanged += (_, _) => OnSelectedSlotChanged();
         _slotListView.DoubleClick += (_, _) => RestoreSelectedSlot();
 
         _currentMarkListView = CreateListView(new[]
         {
-            ("Mark", 60),
-            ("種別", 60),
-            ("名前", 160),
-            ("場所", 260),
-            ("状態", 90)
+            (UiText.Get("dialog.mark_slot.column.mark"), 60),
+            (UiText.Get("dialog.mark_slot.column.type"), 60),
+            (UiText.Get("dialog.mark_slot.column.name"), 160),
+            (UiText.Get("dialog.mark_slot.column.location"), 260),
+            (UiText.Get("dialog.mark_slot.column.status"), 90)
         });
         _currentMarkListView.DoubleClick += (_, _) => NavigateToSelectedMarkPath();
 
         _slotContentListView = CreateListView(new[]
         {
-            ("種別", 60),
-            ("名前", 160),
-            ("場所", 300),
-            ("状態", 90)
+            (UiText.Get("dialog.mark_slot.column.type"), 60),
+            (UiText.Get("dialog.mark_slot.column.name"), 160),
+            (UiText.Get("dialog.mark_slot.column.location"), 300),
+            (UiText.Get("dialog.mark_slot.column.status"), 90)
         });
 
         // 右上 ヘッダー (現在Mark)
         _currentMarksHeaderLabel = new Label
         {
-            Text = "現在Mark（0件）",
+            Text = UiText.Format("dialog.mark_slot.current_marks_count", 0),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font(Font.FontFamily, 9f, FontStyle.Bold)
         };
 
         _markOperationsMenu = new ContextMenuStrip();
-        _markOperationsMenu.Items.Add("現在タブのMarkを解除...", null, (_, _) => ExecuteClearCurrentTabMarks());
-        _markOperationsMenu.Items.Add("現在カテゴリ全タブのMarkを解除...", null, (_, _) => ExecuteClearCategoryMarks());
-        _markOperationsMenu.Items.Add("Workspace全体のMarkを解除...", null, (_, _) => ExecuteClearWorkspaceMarks());
+        _markOperationsMenu.Items.Add(UiText.Get("dialog.mark_slot.clear_current_tab_marks"), null, (_, _) => ExecuteClearCurrentTabMarks());
+        _markOperationsMenu.Items.Add(UiText.Get("dialog.mark_slot.clear_category_marks"), null, (_, _) => ExecuteClearCategoryMarks());
+        _markOperationsMenu.Items.Add(UiText.Get("dialog.mark_slot.clear_workspace_marks"), null, (_, _) => ExecuteClearWorkspaceMarks());
 
         _markOperationsButton = new Button
         {
-            Text = "Mark操作 ▼",
+            Text = UiText.Get("dialog.mark_slot.mark_operations"),
             AutoSize = true,
             Anchor = AnchorStyles.Right
         };
@@ -304,7 +305,7 @@ public sealed class MarkSlotDialog : Form
         // 右下 ヘッダー (選択中スロット保存内容)
         _slotContentHeaderLabel = new Label
         {
-            Text = "選択中スロット: なし",
+            Text = UiText.Get("dialog.mark_slot.no_slot_selected"),
             Dock = DockStyle.Top,
             Height = 28,
             TextAlign = ContentAlignment.MiddleLeft,
@@ -321,7 +322,8 @@ public sealed class MarkSlotDialog : Form
         {
             Dock = DockStyle.Fill,
             Orientation = Orientation.Horizontal,
-            SplitterWidth = 6
+            SplitterWidth = 6,
+            Visible = false
         };
         _rightSplitContainer.Panel1.Controls.Add(currentMarkContainer);
         _rightSplitContainer.Panel2.Controls.Add(slotContentContainer);
@@ -329,7 +331,7 @@ public sealed class MarkSlotDialog : Form
         // 左側スロットコンテナ
         var slotHeaderLabel = new Label
         {
-            Text = "スロット一覧",
+            Text = UiText.Get("dialog.mark_slot.slot_list"),
             Dock = DockStyle.Top,
             Height = 32,
             TextAlign = ContentAlignment.MiddleLeft,
@@ -346,7 +348,8 @@ public sealed class MarkSlotDialog : Form
             Dock = DockStyle.Fill,
             Orientation = Orientation.Vertical,
             SplitterWidth = 6,
-            Padding = new Padding(10, 0, 10, 0)
+            Padding = new Padding(10, 0, 10, 0),
+            Visible = false
         };
         _mainSplitContainer.Panel1.Controls.Add(slotContainer);
         _mainSplitContainer.Panel2.Controls.Add(_rightSplitContainer);
@@ -354,7 +357,7 @@ public sealed class MarkSlotDialog : Form
         // Footer 専用 Panel
         _saveToSlotButton = new Button
         {
-            Text = "現在Markを選択スロットへ保存...",
+            Text = UiText.Get("dialog.mark_slot.save_current_marks"),
             AutoSize = true,
             Height = 32
         };
@@ -362,7 +365,7 @@ public sealed class MarkSlotDialog : Form
 
         _restoreFromSlotButton = new Button
         {
-            Text = "選択スロットを現在Markへ復元",
+            Text = UiText.Get("dialog.mark_slot.restore_slot_marks"),
             AutoSize = true,
             Height = 32
         };
@@ -370,7 +373,7 @@ public sealed class MarkSlotDialog : Form
 
         _manageButton = new Button
         {
-            Text = "管理...",
+            Text = UiText.Get("dialog.mark_slot.manage"),
             Width = 90,
             Height = 32
         };
@@ -378,7 +381,7 @@ public sealed class MarkSlotDialog : Form
 
         _closeButton = new Button
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.mark_slot.close"),
             Width = 90,
             Height = 32,
             DialogResult = DialogResult.Cancel
@@ -388,8 +391,8 @@ public sealed class MarkSlotDialog : Form
         var helperLabel = new Label
         {
             Text = _importClipboardMarkAction != null
-                ? "↑↓:slot選択  Enter:復元  Ctrl+S:保存  Ctrl+M:RESULT取込  Esc:閉じる"
-                : "↑↓:slot選択  Enter:復元  Ctrl+S:保存  Esc:閉じる",
+                ? UiText.Get("dialog.mark_slot.shortcuts_with_import")
+                : UiText.Get("dialog.mark_slot.shortcuts"),
             Dock = DockStyle.Bottom,
             Height = 22,
             TextAlign = ContentAlignment.MiddleCenter,
@@ -440,6 +443,8 @@ public sealed class MarkSlotDialog : Form
         RefreshContents();
         Shown += (_, _) =>
         {
+            _mainSplitContainer.Visible = true;
+            _rightSplitContainer.Visible = true;
             _mainSplitContainer.SplitterDistance = (int)(_mainSplitContainer.Width * 0.42);
             _rightSplitContainer.SplitterDistance = _rightSplitContainer.Height / 2;
         };
@@ -541,8 +546,8 @@ public sealed class MarkSlotDialog : Form
         int outsideCount = _currentMarkRows.Count - currentDirCount;
         int missingCount = _currentMarkRows.Count(item => !item.Exists);
 
-        _topSummaryLabel.Text = $"現在Mark: {markedCount}件 / 現在DIR内 {currentDirCount} / 外 {outsideCount} / 不在 {missingCount}";
-        _currentMarksHeaderLabel.Text = $"現在Mark（{_currentMarkRows.Count}件）";
+        _topSummaryLabel.Text = UiText.Format("dialog.mark_slot.summary", markedCount, currentDirCount, outsideCount, missingCount);
+        _currentMarksHeaderLabel.Text = UiText.Format("dialog.mark_slot.current_marks_count", _currentMarkRows.Count);
     }
 
     private void RefreshSlotItems()
@@ -617,7 +622,7 @@ public sealed class MarkSlotDialog : Form
         catch (Exception ex)
         {
             if (IsDisposed || version != _currentMarkLoadVersion) return;
-            _currentMarksHeaderLabel.Text = $"現在Mark（確認に失敗: {ex.Message}）";
+            _currentMarksHeaderLabel.Text = UiText.Format("dialog.mark_slot.current_marks_load_failed", ex.Message);
         }
     }
 
@@ -634,7 +639,7 @@ public sealed class MarkSlotDialog : Form
             row.SubItems.Add(GetMarkItemTypeText(item.FullPath, item.IsDirectory, item.Exists));
             row.SubItems.Add(item.Name);
             row.SubItems.Add(item.FullPath);
-            row.SubItems.Add(item.IsInCurrentDirectory ? "現在DIR内" : "現在DIR外");
+            row.SubItems.Add(UiText.Get(item.IsInCurrentDirectory ? "dialog.mark_slot.in_current_directory" : "dialog.mark_slot.outside_current_directory"));
             row.Tag = item.FullPath;
 
             if (!item.Exists)
@@ -700,7 +705,7 @@ public sealed class MarkSlotDialog : Form
         if (selected == null)
         {
             _slotContentLoadVersion++;
-            _slotContentHeaderLabel.Text = "選択中スロット: なし";
+            _slotContentHeaderLabel.Text = UiText.Get("dialog.mark_slot.no_slot_selected");
             _slotContentListView.Items.Clear();
             _saveToSlotButton.Enabled = false;
             _restoreFromSlotButton.Enabled = false;
@@ -713,12 +718,12 @@ public sealed class MarkSlotDialog : Form
 
         if (selected.Count == 0)
         {
-            _slotContentHeaderLabel.Text = $"選択中スロット: Slot {selected.SlotNumber}「{selected.DisplayName}」 / 保存内容 0件 / 未保存";
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot.slot_empty_header", selected.SlotNumber, selected.DisplayName);
         }
         else
         {
             string dateStr = selected.SavedAtLocal.HasValue ? selected.SavedAtLocal.Value.ToString("yyyy-MM-dd HH:mm") : "-";
-            _slotContentHeaderLabel.Text = $"選択中スロット: Slot {selected.SlotNumber}「{selected.DisplayName}」 / 保存内容 {selected.Count}件 / {selected.SourceScopeLabel} / 保存 {dateStr}";
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot.slot_saved_header", selected.SlotNumber, selected.DisplayName, selected.Count, selected.SourceScopeLabel, dateStr);
         }
 
         RefreshSlotContentItems(selected.SlotNumber);
@@ -746,7 +751,7 @@ public sealed class MarkSlotDialog : Form
         catch (Exception ex)
         {
             if (IsDisposed || version != _slotContentLoadVersion) return;
-            _slotContentHeaderLabel.Text = $"選択中スロット: {slotNumber} / 内容確認に失敗: {ex.Message}";
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot.slot_load_failed", slotNumber, ex.Message);
         }
     }
 
@@ -760,7 +765,7 @@ public sealed class MarkSlotDialog : Form
             var row = new ListViewItem(GetMarkItemTypeText(item.FullPath, item.IsDirectory, item.Exists));
             row.SubItems.Add(item.Name);
             row.SubItems.Add(item.FullPath);
-            row.SubItems.Add(item.Exists ? "存在" : "不在");
+            row.SubItems.Add(UiText.Get(item.Exists ? "dialog.mark_slot.exists" : "dialog.mark_slot.missing"));
             row.Tag = item.FullPath;
 
             if (!item.Exists)
@@ -778,16 +783,16 @@ public sealed class MarkSlotDialog : Form
     {
         if (isDirectory.HasValue)
         {
-            return isDirectory.Value ? "DIR" : exists == true ? "FILE" : "UNKNOWN";
+            return UiText.Get(isDirectory.Value ? "dialog.mark_slot.type.directory" : exists == true ? "dialog.mark_slot.type.file" : "dialog.mark_slot.type.unknown");
         }
 
         try
         {
-            if (System.IO.Directory.Exists(path)) return "DIR";
-            if (System.IO.File.Exists(path)) return "FILE";
+            if (System.IO.Directory.Exists(path)) return UiText.Get("dialog.mark_slot.type.directory");
+            if (System.IO.File.Exists(path)) return UiText.Get("dialog.mark_slot.type.file");
         }
         catch { }
-        return "UNKNOWN";
+        return UiText.Get("dialog.mark_slot.type.unknown");
     }
 
     private void ToggleCurrentMarksFromSelection()
@@ -822,7 +827,7 @@ public sealed class MarkSlotDialog : Form
         if (selected == null) return;
 
         string message = _saveSlotAction(selected.SlotNumber, selected.DisplayName);
-        _showMessageAction(message, "マークスロット保存", MessageBoxIcon.Information);
+        _showMessageAction(message, UiText.Get("dialog.mark_slot.save_title"), MessageBoxIcon.Information);
         RefreshContents();
     }
 
@@ -839,7 +844,7 @@ public sealed class MarkSlotDialog : Form
         }
         else
         {
-            _showMessageAction(result.Message, "マークスロット復元", MessageBoxIcon.Warning);
+            _showMessageAction(result.Message, UiText.Get("dialog.mark_slot.restore_title"), MessageBoxIcon.Warning);
             RefreshContents();
         }
     }
@@ -860,11 +865,18 @@ public sealed class MarkSlotDialog : Form
         }
         else if (actionResult.IsNoOp)
         {
-            _showMessageAction(actionResult.Message, "KDSL_RESULT→現在Mark", MessageBoxIcon.Information);
+            _showMessageAction(actionResult.Message, UiText.Get("dialog.mark_slot.import_result_title"), MessageBoxIcon.Information);
         }
         else
         {
-            _showMessageAction(actionResult.Message, "KDSL_RESULT→現在Mark", MessageBoxIcon.Warning);
+            if (actionResult.EntryDiagnostics is { Count: > 0 })
+            {
+                _showImportResultAction(actionResult);
+            }
+            else
+            {
+                _showMessageAction(actionResult.Message, UiText.Get("dialog.mark_slot.import_result_title"), MessageBoxIcon.Warning);
+            }
             RefreshContents();
         }
     }
@@ -881,11 +893,11 @@ public sealed class MarkSlotDialog : Form
         int count = _currentMarkRows.Count(x => x.IsMarked);
         if (count == 0)
         {
-            _showMessageAction("現在タブに解除対象のマークはありません。", "Mark解除", MessageBoxIcon.Information);
+            _showMessageAction(UiText.Get("dialog.mark_slot.no_current_tab_marks_to_clear"), UiText.Get("dialog.mark_slot.clear_marks_title"), MessageBoxIcon.Information);
             return;
         }
 
-        var dr = MessageBox.Show(this, $"現在タブのマーク {count} 件を解除しますか？", "現在タブのMark解除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        var dr = MessageBox.Show(this, UiText.Format("dialog.mark_slot.confirm_clear_current_tab", count), UiText.Get("dialog.mark_slot.clear_current_tab_marks_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (dr != DialogResult.Yes) return;
 
         _clearCurrentTabMarksAction();
@@ -897,11 +909,11 @@ public sealed class MarkSlotDialog : Form
         var summary = _globalSummaryProvider();
         if (summary.CurrentCategoryMarkCount == 0)
         {
-            _showMessageAction("現在カテゴリに解除対象のマークはありません。", "Mark解除", MessageBoxIcon.Information);
+            _showMessageAction(UiText.Get("dialog.mark_slot.no_category_marks_to_clear"), UiText.Get("dialog.mark_slot.clear_marks_title"), MessageBoxIcon.Information);
             return;
         }
 
-        var dr = MessageBox.Show(this, $"現在カテゴリ「{summary.CurrentCategoryName}」の全マーク {summary.CurrentCategoryMarkCount} 件（{summary.CurrentCategoryTabCount} タブ）を解除しますか？", "カテゴリ全タブのMark解除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        var dr = MessageBox.Show(this, UiText.Format("dialog.mark_slot.confirm_clear_category", summary.CurrentCategoryName, summary.CurrentCategoryMarkCount, summary.CurrentCategoryTabCount), UiText.Get("dialog.mark_slot.clear_category_marks_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (dr != DialogResult.Yes) return;
 
         _clearCategoryMarksAction();
@@ -913,11 +925,11 @@ public sealed class MarkSlotDialog : Form
         var summary = _globalSummaryProvider();
         if (summary.GlobalMarkCount == 0)
         {
-            _showMessageAction("Workspace全体に解除対象のマークはありません。", "Mark解除", MessageBoxIcon.Information);
+            _showMessageAction(UiText.Get("dialog.mark_slot.no_workspace_marks_to_clear"), UiText.Get("dialog.mark_slot.clear_marks_title"), MessageBoxIcon.Information);
             return;
         }
 
-        var dr = MessageBox.Show(this, $"Workspace全体の全マーク {summary.GlobalMarkCount} 件（{summary.GlobalCategoryCount} カテゴリ / {summary.GlobalTabCount} タブ）を解除しますか？", "Workspace全体のMark解除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        var dr = MessageBox.Show(this, UiText.Format("dialog.mark_slot.confirm_clear_workspace", summary.GlobalMarkCount, summary.GlobalCategoryCount, summary.GlobalTabCount), UiText.Get("dialog.mark_slot.clear_workspace_marks_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (dr != DialogResult.Yes) return;
 
         _clearGlobalMarksAction();

@@ -22,6 +22,7 @@ namespace MidFD.Models
         public bool ShouldClearPreview { get; }
         public bool ShouldClearMarks { get; }
         public string? CustomMessage { get; }
+        public string? PresentationCustomMessage { get; }
 
         public FileOperationResult(
             string operationName,
@@ -34,7 +35,8 @@ namespace MidFD.Models
             bool shouldClearMarks = true,
             string? customMessage = null,
             int skipCount = 0,
-            int failCount = 0)
+            int failCount = 0,
+            string? presentationCustomMessage = null)
         {
             OperationName = operationName;
             ExitStatus = exitStatus;
@@ -47,6 +49,7 @@ namespace MidFD.Models
             CustomMessage = customMessage;
             SkipCount = skipCount;
             FailCount = failCount;
+            PresentationCustomMessage = presentationCustomMessage;
         }
     }
 }

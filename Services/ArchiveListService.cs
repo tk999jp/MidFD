@@ -12,7 +12,7 @@ public static class ArchiveListService
             return new ArchiveListResult
             {
                 Success = false,
-                ErrorMessage = "archive が見つかりません。"
+                ErrorMessage = UiText.Get("archive.list.archiveMissing")
             };
         }
 
@@ -44,7 +44,11 @@ public static class ArchiveListService
             return new ArchiveListResult
             {
                 Success = false,
-                ErrorMessage = SevenZipService.BuildUnavailableMessage(configuredSevenZipPath, "archive 内容一覧を取得"),
+                ErrorMessage = UiText.Format(
+                    string.IsNullOrWhiteSpace(configuredSevenZipPath)
+                        ? "archive.sevenZipUnavailable.notConfigured"
+                        : "archive.sevenZipUnavailable.configuredPathMissing",
+                    UiText.Get("archive.operation.list")),
                 SevenZipPath = configuredSevenZipPath
             };
         }
@@ -58,7 +62,7 @@ public static class ArchiveListService
                 return new ArchiveListResult
                 {
                     Success = false,
-                    ErrorMessage = "archive 内容一覧の取得に失敗しました。",
+                    ErrorMessage = UiText.Get("archive.list.failedGeneric"),
                     SevenZipPath = sevenZipPath
                 };
             }
@@ -82,7 +86,7 @@ public static class ArchiveListService
             return new ArchiveListResult
             {
                 Success = false,
-                ErrorMessage = $"archive 内容一覧の取得に失敗しました: {ex.Message}",
+                ErrorMessage = UiText.Format("archive.list.failed", ex.Message),
                 SevenZipPath = sevenZipPath
             };
         }

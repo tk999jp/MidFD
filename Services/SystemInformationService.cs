@@ -63,6 +63,7 @@ public sealed class SystemInformationService
 
         string volumeLabel = isReady ? SafeGet(() => drive.VolumeLabel, "-") : "未準備";
         string fileSystem = isReady ? SafeGet(() => drive.DriveFormat, "-") : "取得不可";
+        bool fileSystemUnavailable = !isReady;
         string driveType = SafeGet(() => ToDriveTypeDisplay(drive.DriveType), "不明");
         string mediaKind = DetectMediaKind(rootPath, driveType);
 
@@ -70,13 +71,16 @@ public sealed class SystemInformationService
         long? freeBytes = isReady ? SafeGetNullable(() => drive.AvailableFreeSpace) : null;
         long? usedBytes = totalBytes.HasValue && freeBytes.HasValue ? Math.Max(0L, totalBytes.Value - freeBytes.Value) : null;
 
-        string serialNumber = TryGetVolumeInformation(rootPath, out VolumeInformation volumeInfo)
+        bool volumeInformationAvailable = TryGetVolumeInformation(rootPath, out VolumeInformation volumeInfo);
+        string serialNumber = volumeInformationAvailable
             ? volumeInfo.SerialNumber
             : "取得不可";
 
-        fileSystem = string.Equals(fileSystem, "取得不可", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(volumeInfo.FileSystem)
-            ? volumeInfo.FileSystem
-            : fileSystem;
+        if (string.Equals(fileSystem, "取得不可", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(volumeInfo.FileSystem))
+        {
+            fileSystem = volumeInfo.FileSystem;
+            fileSystemUnavailable = false;
+        }
         if (string.Equals(volumeLabel, "-", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(volumeInfo.VolumeLabel))
         {
             volumeLabel = volumeInfo.VolumeLabel;
@@ -93,17 +97,48 @@ public sealed class SystemInformationService
         return new DriveInformationSnapshot(
             rootPath,
             BuildDriveDisplayName(rootPath, volumeLabel),
-            string.IsNullOrWhiteSpace(volumeLabel) ? "-" : volumeLabel,
-            driveType,
-            mediaKind,
-            serialNumber,
-            fileSystem,
+            !isReady
+                ? UiText.Get("systemInformation.drive.volumeLabelNotReady")
+                : string.IsNullOrWhiteSpace(volumeLabel) ? "-" : volumeLabel,
+            LocalizeDriveType(driveType),
+            LocalizeMediaKind(mediaKind),
+            volumeInformationAvailable ? serialNumber : UiText.Get("systemInformation.status.unavailable"),
+            fileSystemUnavailable ? UiText.Get("systemInformation.status.unavailable") : fileSystem,
             totalBytes,
             usedBytes,
             freeBytes,
             bytesPerSector,
             bytesPerCluster,
             BuildStorageHealthSnapshot(driveType, mediaKind));
+    }
+
+    private static string LocalizeDriveType(string driveType)
+    {
+        string? key = driveType switch
+        {
+            "固定" => "systemInformation.drive.type.fixed",
+            "ネットワーク" => "systemInformation.drive.type.network",
+            "光学" => "systemInformation.drive.type.optical",
+            "RAM" => "systemInformation.drive.type.ram",
+            "リムーバブル" => "systemInformation.drive.type.removable",
+            "ルートなし" => "systemInformation.drive.type.noRoot",
+            "不明" => "systemInformation.status.unknown",
+            _ => null
+        };
+
+        return key is null ? driveType : UiText.Get(key);
+    }
+
+    private static string LocalizeMediaKind(string mediaKind)
+    {
+        string? key = mediaKind switch
+        {
+            "対象外" => "systemInformation.status.notApplicable",
+            "取得不可" => "systemInformation.status.unavailable",
+            _ => null
+        };
+
+        return key is null ? mediaKind : UiText.Get(key);
     }
 
     private static StorageHealthSnapshot BuildStorageHealthSnapshot(string driveType, string mediaKind)
@@ -286,8 +321,8 @@ public sealed class SystemInformationService
                     continue;
                 }
 
-                string driverVersion = "取得不可";
-                string memory = "取得不可";
+                string driverVersion = UiText.Get("systemInformation.status.unavailable");
+                string memory = UiText.Get("systemInformation.status.unavailable");
 
                 if (TryGetGpuRegistryInfo(device.DeviceKey, out GpuRegistryInfo gpuInfo))
                 {
@@ -314,9 +349,9 @@ public sealed class SystemInformationService
         }
 
         return new GpuSummarySnapshot(
-            "取得不可",
-            "取得不可",
-            "取得不可",
+            UiText.Get("systemInformation.status.unavailable"),
+            UiText.Get("systemInformation.status.unavailable"),
+            UiText.Get("systemInformation.status.unavailable"),
             "この環境ではGPU詳細を取得できません");
     }
 
@@ -449,7 +484,7 @@ public sealed class SystemInformationService
         {
         }
 
-        return $"論理プロセッサ数: {Environment.ProcessorCount}";
+        return UiText.Format("systemInformation.cpu.nameFallback", Environment.ProcessorCount);
     }
 
     private static string GetWindowsVersion()
@@ -549,16 +584,16 @@ public sealed class SystemInformationService
     {
         if (tickCount64 < 0)
         {
-            return "取得不可";
+            return UiText.Get("systemInformation.status.unavailable");
         }
 
         TimeSpan uptime = TimeSpan.FromMilliseconds(tickCount64);
         if (uptime.TotalDays >= 1)
         {
-            return $"{(int)uptime.TotalDays}日 {uptime.Hours}時間 {uptime.Minutes}分";
+            return UiText.Format("systemInformation.uptime.daysHoursMinutes", (int)uptime.TotalDays, uptime.Hours, uptime.Minutes);
         }
 
-        return $"{uptime.Hours}時間 {uptime.Minutes}分";
+        return UiText.Format("systemInformation.uptime.hoursMinutes", uptime.Hours, uptime.Minutes);
     }
 
     private static bool TryGetVolumeInformation(string rootPath, out VolumeInformation volumeInformation)
@@ -772,13 +807,13 @@ public sealed class SystemInformationService
                 int error = Marshal.GetLastWin32Error();
                 if (error != 122) // ERROR_INSUFFICIENT_BUFFER
                 {
-                    return "取得不可";
+                    return UiText.Get("systemInformation.status.unavailable");
                 }
             }
 
             if (length == 0)
             {
-                return "取得不可";
+                return UiText.Get("systemInformation.status.unavailable");
             }
 
             IntPtr buffer = Marshal.AllocHGlobal(length);
@@ -807,7 +842,7 @@ public sealed class SystemInformationService
                         offset += size;
                     }
 
-                    return coreCount > 0 ? coreCount.ToString() : "取得不可";
+                    return coreCount > 0 ? coreCount.ToString() : UiText.Get("systemInformation.status.unavailable");
                 }
             }
             finally
@@ -820,6 +855,6 @@ public sealed class SystemInformationService
             // 例外発生時は安全に取得不可を返す
         }
 
-        return "取得不可";
+        return UiText.Get("systemInformation.status.unavailable");
     }
 }

@@ -34,6 +34,11 @@ public sealed class InputAssignmentDialog : Form
         public override string ToString() => DisplayText;
     }
 
+    private sealed class BufferedDataGridView : DataGridView
+    {
+        public BufferedDataGridView() => DoubleBuffered = true;
+    }
+
     private sealed class FunctionCommandComboBoxCell : DataGridViewComboBoxCell
     {
         public override Type EditType => typeof(FunctionCommandComboBoxEditingControl);
@@ -60,11 +65,12 @@ public sealed class InputAssignmentDialog : Form
     private readonly InputSettings _settingsDraft;
     private readonly CommandRegistry _registry;
     private readonly ComboBox _profileCombo;
+
     private readonly TabControl _tabs;
-    private readonly TabPage _featureTab = new("機能別");
-    private readonly TabPage _keyTab = new("キー別");
-    private readonly TabPage _functionTab = new("ファンクションキー/バー");
-    private readonly TabPage _gestureTab = new("マウスジェスチャー");
+    private readonly TabPage _featureTab = new(UiText.Get("dialog.input_assignment.feature_tab"));
+    private readonly TabPage _keyTab = new(UiText.Get("dialog.input_assignment.key_tab"));
+    private readonly TabPage _functionTab = new(UiText.Get("dialog.input_assignment.function_tab"));
+    private readonly TabPage _gestureTab = new(UiText.Get("dialog.input_assignment.gesture_tab"));
     private readonly DataGridView _featureGrid;
     private readonly DataGridView _keyGrid;
     private readonly Label _featureDescriptionValueLabel;
@@ -73,6 +79,38 @@ public sealed class InputAssignmentDialog : Form
     private readonly DataGridView _gestureGrid;
     private readonly Dictionary<string, CommandDefinition> _commandById;
     private bool _refreshing;
+    private readonly bool _deferInitialProjection;
+    private bool _viewsInitialized;
+    private bool _initializingViews;
+    private sealed record ViewProjection(Dictionary<string, List<string>> Shortcuts, Dictionary<string, List<string>> Functions, Dictionary<string, List<string>> Gestures, IReadOnlyDictionary<string, string> EffectiveKeys);
+
+    private ViewProjection CreateViewProjection()
+    {
+        var shortcuts = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var functions = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var gestures = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        static void Add(Dictionary<string, List<string>> map, string? id, string value)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return;
+            if (!map.TryGetValue(id, out var values)) map[id] = values = new List<string>();
+            values.Add(value);
+        }
+        var overrides = InputSettings.NormalizeBrowserKeyCommandOverrides(_settingsDraft.BrowserKeyCommandOverrides);
+        var effective = BrowserCommandBindingResolver.ResolveEffectiveKeyCommandMap(ResolveProfileValue(), overrides, _registry, _settingsDraft.CommandLauncherShortcut);
+        foreach (var pair in effective)
+            Add(shortcuts, pair.Value, _settingsDraft.EnableShiftIncrementalSearch && BrowserCommandBindingResolver.IsStrictShiftLetterGesture(pair.Key) ? UiText.Format("dialog.input_assignment.search_priority_disabled_key", pair.Key) : pair.Key);
+        foreach (var values in shortcuts.Values) values.Sort(StringComparer.OrdinalIgnoreCase);
+        var profile = string.Equals(ResolveProfileValue(), InputSettings.FdCompatibleProfileValue, StringComparison.OrdinalIgnoreCase) ? FunctionKeyProfile.FDCompatible : FunctionKeyProfile.Standard;
+        for (int slot = 1; slot <= 12; slot++)
+            foreach (var layer in new[] { FunctionLayer.Normal, FunctionLayer.Shift, FunctionLayer.Ctrl, FunctionLayer.Alt })
+                Add(functions, ResolveFunctionCommandId(profile, slot, layer), layer == FunctionLayer.Normal ? $"F{slot}" : $"{layer}+F{slot}");
+        foreach (var pair in GetEffectiveMouseGestureCommandMap()) Add(gestures, pair.Value, pair.Key);
+        foreach (var values in gestures.Values) values.Sort(StringComparer.OrdinalIgnoreCase);
+        return new ViewProjection(shortcuts, functions, gestures, effective);
+    }
+
+    private static List<string> Projected(Dictionary<string, List<string>> map, string id, string fallback)
+        => map.TryGetValue(id, out var values) && values.Count > 0 ? values : new List<string> { fallback };
     private bool _functionGridCommandDeleteDialogScheduled;
     private bool _openingFunctionDropdown;
     private bool _openingGestureDropdown;
@@ -96,14 +134,15 @@ public sealed class InputAssignmentDialog : Form
 
     public event EventHandler? ProfileChanged;
 
-    public InputAssignmentDialog(InputSettings currentSettings, CommandRegistry registry)
+    public InputAssignmentDialog(InputSettings currentSettings, CommandRegistry registry, bool deferInitialProjection = false)
     {
+        _deferInitialProjection = deferInitialProjection;
         _settingsDraft = currentSettings.Clone();
         InputSettings.NormalizeAndMigrateFunctionKeyChords(_settingsDraft);
         _registry = registry;
         _commandById = _registry.GetAll().ToDictionary(static x => x.Id, StringComparer.OrdinalIgnoreCase);
 
-        Text = "入力割り当て";
+        Text = UiText.Get("dialog.input_assignment.title");
         TopLevel = false;
         FormBorderStyle = FormBorderStyle.None;
         Dock = DockStyle.Fill;
@@ -117,7 +156,7 @@ public sealed class InputAssignmentDialog : Form
         };
         profilePanel.Controls.Add(new Label
         {
-            Text = "対象操作プロファイル:",
+            Text = UiText.Get("dialog.input_assignment.profile"),
             AutoSize = true,
             TextAlign = ContentAlignment.MiddleLeft,
             Margin = new Padding(0, 6, 8, 0)
@@ -127,8 +166,8 @@ public sealed class InputAssignmentDialog : Form
             DropDownStyle = ComboBoxStyle.DropDownList,
             Width = 180
         };
-        _profileCombo.Items.Add(new ProfileOption("MidFD標準", InputSettings.StandardProfileValue));
-        _profileCombo.Items.Add(new ProfileOption("FD/WinFD互換", InputSettings.FdCompatibleProfileValue));
+        _profileCombo.Items.Add(new ProfileOption(UiText.Get("dialog.input_assignment.profile_standard"), InputSettings.StandardProfileValue));
+        _profileCombo.Items.Add(new ProfileOption(UiText.Get("dialog.input_assignment.profile_compatible"), InputSettings.FdCompatibleProfileValue));
         _profileCombo.SelectedIndex = string.Equals(_settingsDraft.FunctionKeyProfile, InputSettings.FdCompatibleProfileValue, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         _profileCombo.SelectedIndexChanged += (_, _) =>
         {
@@ -138,6 +177,9 @@ public sealed class InputAssignmentDialog : Form
         };
         profilePanel.Controls.Add(_profileCombo);
 
+
+
+
         _tabs = new TabControl { Dock = DockStyle.Fill };
         _tabs.TabPages.AddRange(new[] { _featureTab, _keyTab, _functionTab, _gestureTab });
         ConfigureTabControlStyle(_tabs);
@@ -145,12 +187,12 @@ public sealed class InputAssignmentDialog : Form
         _featureGrid = CreateReadOnlyGrid();
         _featureGrid.Margin = Padding.Empty;
         _featureGrid.BorderStyle = BorderStyle.FixedSingle;
-        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Category", HeaderText = "分類", Width = 88, ReadOnly = true });
-        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "機能名", Width = 158, ReadOnly = true });
-        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Shortcut", HeaderText = "通常キー", Width = 158, ReadOnly = true });
-        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Function", HeaderText = "Fキー割り当て", Width = 135, ReadOnly = true });
-        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Gesture", HeaderText = "ジェスチャー", Width = 88, ReadOnly = true });
-        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Description", HeaderText = "説明", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, MinimumWidth = 260, ReadOnly = true });
+        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Category", HeaderText = UiText.Get("dialog.input_assignment.category"), Width = 124, ReadOnly = true });
+        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = UiText.Get("dialog.input_assignment.feature_name"), Width = 180, ReadOnly = true });
+        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Shortcut", HeaderText = UiText.Get("dialog.input_assignment.normal_key"), Width = 158, ReadOnly = true });
+        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Function", HeaderText = UiText.Get("dialog.input_assignment.function_key_assignment"), Width = 135, ReadOnly = true });
+        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Gesture", HeaderText = UiText.Get("dialog.input_assignment.gesture"), Width = 88, ReadOnly = true });
+        _featureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Description", HeaderText = UiText.Get("dialog.input_assignment.description"), AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, MinimumWidth = 260, ReadOnly = true });
         ApplyReadOnlyColumnStyle(_featureGrid.Columns["Category"]);
         ApplyReadOnlyColumnStyle(_featureGrid.Columns["Name"]);
         ApplyReadOnlyColumnStyle(_featureGrid.Columns["Description"]);
@@ -159,11 +201,11 @@ public sealed class InputAssignmentDialog : Form
         _featureGrid.SelectionChanged += FeatureGrid_SelectionChanged;
 
         _keyGrid = CreateReadOnlyGrid();
-        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Key", HeaderText = "キー", Width = 130, ReadOnly = true });
-        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Feature", HeaderText = "機能名", Width = 190, ReadOnly = true });
-        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Category", HeaderText = "分類", Width = 92, ReadOnly = true });
-        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "State", HeaderText = "状態", Width = 76, ReadOnly = true });
-        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Description", HeaderText = "説明", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, MinimumWidth = 220, ReadOnly = true });
+        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Key", HeaderText = UiText.Get("dialog.input_assignment.key"), Width = 130, ReadOnly = true });
+        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Feature", HeaderText = UiText.Get("dialog.input_assignment.feature_name"), Width = 190, ReadOnly = true });
+        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Category", HeaderText = UiText.Get("dialog.input_assignment.category"), Width = 124, ReadOnly = true });
+        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "State", HeaderText = UiText.Get("dialog.input_assignment.state"), Width = 76, ReadOnly = true });
+        _keyGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Description", HeaderText = UiText.Get("dialog.input_assignment.description"), AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, MinimumWidth = 220, ReadOnly = true });
         ApplyReadOnlyColumnStyle(_keyGrid.Columns["Feature"]);
         ApplyReadOnlyColumnStyle(_keyGrid.Columns["Category"]);
         ApplyReadOnlyColumnStyle(_keyGrid.Columns["State"]);
@@ -179,9 +221,9 @@ public sealed class InputAssignmentDialog : Form
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false
         };
-        var addKey = new Button { Text = "キーを追加", Width = 108, Height = 28 };
+        var addKey = new Button { Text = UiText.Get("dialog.input_assignment.add_key"), Width = 108, Height = 28 };
         addKey.Click += (_, _) => AddKeyAssignment();
-        var changeKey = new Button { Text = "選択キーの機能を変更", Width = 176, Height = 28 };
+        var changeKey = new Button { Text = UiText.Get("dialog.input_assignment.change_selected_key"), Width = 176, Height = 28 };
         changeKey.Click += (_, _) => ChangeSelectedKeyAssignment();
         keyButtons.Controls.Add(addKey);
         keyButtons.Controls.Add(changeKey);
@@ -193,7 +235,7 @@ public sealed class InputAssignmentDialog : Form
             AutoEllipsis = true,
             ForeColor = Color.DarkSlateGray,
             Font = new Font(Font.SystemFontName, 9F),
-            Text = "他のアプリが使用するグローバルショートカットと競合する場合があります。競合した場合は、MidFDまたは他のアプリ側のキー設定を変更してください。"
+            Text = UiText.Get("dialog.input_assignment.key_conflict_note")
         });
         keyFooter.Controls.Add(keyButtons);
         _keyTab.Padding = Padding.Empty;
@@ -209,7 +251,7 @@ public sealed class InputAssignmentDialog : Form
         };
         var featureDescriptionLabel = new Label
         {
-            Text = "説明:",
+            Text = UiText.Get("dialog.input_assignment.description_label"),
             AutoSize = true,
             Location = new Point(0, 10)
         };
@@ -219,7 +261,7 @@ public sealed class InputAssignmentDialog : Form
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             Location = new Point(38, 10),
             Size = new Size(920, 20),
-            Text = "(項目を選択すると説明を表示します)"
+            Text = UiText.Get("dialog.input_assignment.select_item_description")
         };
         featureDescriptionPanel.Controls.Add(featureDescriptionLabel);
         featureDescriptionPanel.Controls.Add(_featureDescriptionValueLabel);
@@ -231,9 +273,9 @@ public sealed class InputAssignmentDialog : Form
             Padding = new Padding(8, 4, 8, 4),
             FlowDirection = FlowDirection.LeftToRight
         };
-        var resetSelected = new Button { Text = "選択項目を既定に戻す", Width = 180, Height = 28 };
+        var resetSelected = new Button { Text = UiText.Get("dialog.input_assignment.reset_selected"), Width = 180, Height = 28 };
         resetSelected.Click += (_, _) => ResetSelectedAssignment();
-        var resetAll = new Button { Text = "現在の全割り当てを既定に戻す", Width = 220, Height = 28 };
+        var resetAll = new Button { Text = UiText.Get("dialog.input_assignment.reset_all"), Width = 220, Height = 28 };
         resetAll.Click += (_, _) => ResetAllAssignments();
         assignmentButtons.Controls.Add(resetSelected);
         assignmentButtons.Controls.Add(resetAll);
@@ -243,10 +285,10 @@ public sealed class InputAssignmentDialog : Form
         _featureTab.Controls.Add(featureDescriptionPanel);
 
         _functionLayerTabs = new TabControl { Dock = DockStyle.Top, Height = 52 };
-        _functionLayerTabs.TabPages.Add("通常 F1〜F12");
-        _functionLayerTabs.TabPages.Add("Shift+F1〜F12");
-        _functionLayerTabs.TabPages.Add("Ctrl+F1〜F12");
-        _functionLayerTabs.TabPages.Add("Alt+F1〜F12");
+        _functionLayerTabs.TabPages.Add(UiText.Get("dialog.input_assignment.layer_normal"));
+        _functionLayerTabs.TabPages.Add(UiText.Get("dialog.input_assignment.layer_shift"));
+        _functionLayerTabs.TabPages.Add(UiText.Get("dialog.input_assignment.layer_ctrl"));
+        _functionLayerTabs.TabPages.Add(UiText.Get("dialog.input_assignment.layer_alt"));
         _functionLayerTabs.SelectedIndexChanged += (_, _) => RefreshFunctionGrid();
         ConfigureTabControlStyle(_functionLayerTabs);
 
@@ -254,14 +296,14 @@ public sealed class InputAssignmentDialog : Form
         _functionGrid.ReadOnly = false;
         _functionGrid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         _functionGrid.EditMode = DataGridViewEditMode.EditOnEnter;
-        _functionGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Slot", HeaderText = "キー", Width = 90, ReadOnly = true });
+        _functionGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Slot", HeaderText = UiText.Get("dialog.input_assignment.key"), Width = 90, ReadOnly = true });
         var labelColumn = new DataGridViewTextBoxColumn
         {
             Name = "Label",
-            HeaderText = "表示名",
+            HeaderText = UiText.Get("dialog.input_assignment.display_name"),
             Width = 130,
             ReadOnly = false,
-            ToolTipText = "セル上で直接編集します。空欄で既定に戻します。"
+            ToolTipText = UiText.Get("dialog.input_assignment.display_name_tooltip")
         };
         if (labelColumn.CellTemplate is not null)
         {
@@ -269,19 +311,19 @@ public sealed class InputAssignmentDialog : Form
             labelColumn.CellTemplate.Style.ForeColor = Color.Black;
         }
         _functionGrid.Columns.Add(labelColumn);
-        _functionGrid.Columns.Add(CreateCommandComboColumn("Command", "機能名", 290, includeDefault: true, includeUnassigned: true, interceptDeleteBeforeNative: true));
+        _functionGrid.Columns.Add(CreateCommandComboColumn("Command", UiText.Get("dialog.input_assignment.feature_name"), 290, includeDefault: true, includeUnassigned: true, interceptDeleteBeforeNative: true));
         _functionGrid.Columns.Add(new DataGridViewTextBoxColumn
         {
             Name = "NormalKey",
-            HeaderText = "通常キー",
+            HeaderText = UiText.Get("dialog.input_assignment.normal_key"),
             Width = 158,
             ReadOnly = true,
-            ToolTipText = "通常キーはこの機能に対する共通ショートカットです。編集は機能別ビューで行います。"
+            ToolTipText = UiText.Get("dialog.input_assignment.normal_key_tooltip")
         });
         _functionGrid.Columns.Add(new DataGridViewTextBoxColumn
         {
             Name = "Description",
-            HeaderText = "説明",
+            HeaderText = UiText.Get("dialog.input_assignment.description"),
             AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
             MinimumWidth = 260,
             ReadOnly = true
@@ -306,15 +348,15 @@ public sealed class InputAssignmentDialog : Form
         _gestureGrid.ReadOnly = false;
         _gestureGrid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         _gestureGrid.EditMode = DataGridViewEditMode.EditOnEnter;
-        _gestureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Gesture", HeaderText = "ジェスチャー", Width = 130, ReadOnly = true });
+        _gestureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Gesture", HeaderText = UiText.Get("dialog.input_assignment.gesture"), Width = 130, ReadOnly = true });
         _gestureGrid.Columns.Add(CreateCommandComboColumn(
             "Command",
-            "機能名",
+            UiText.Get("dialog.input_assignment.feature_name"),
             220,
             includeDefault: false,
             includeUnassigned: true,
             commands: GetMouseGestureAssignableCommandsForDialog()));
-        _gestureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Description", HeaderText = "説明", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, ReadOnly = true });
+        _gestureGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Description", HeaderText = UiText.Get("dialog.input_assignment.description"), AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, ReadOnly = true });
         ApplyReadOnlyColumnStyle(_gestureGrid.Columns["Gesture"]);
         ApplyReadOnlyColumnStyle(_gestureGrid.Columns["Description"]);
         _gestureGrid.CellClick += GestureGrid_CellClick;
@@ -327,7 +369,7 @@ public sealed class InputAssignmentDialog : Form
             Dock = DockStyle.Bottom,
             Height = 34,
             Padding = new Padding(8, 6, 8, 4),
-            Text = "誤操作防止のため、削除などの注意操作（dangerous）は候補に表示しません。",
+            Text = UiText.Get("dialog.input_assignment.gesture_safety_note"),
             ForeColor = Color.DimGray,
             TextAlign = ContentAlignment.MiddleLeft
         };
@@ -336,7 +378,27 @@ public sealed class InputAssignmentDialog : Form
 
         Controls.Add(_tabs);
         Controls.Add(assignmentButtons);
+
         Controls.Add(profilePanel);
+        if (!_deferInitialProjection) EnsureViewsInitialized();
+    }
+
+    internal void EnsureViewsInitialized()
+    {
+        if (_viewsInitialized || _initializingViews) return;
+        _initializingViews = true;
+        try { RefreshAllViews(); _viewsInitialized = true; }
+        finally { _initializingViews = false; }
+    }
+
+    public void SetEnableShiftIncrementalSearch(bool enabled)
+    {
+        if (_settingsDraft.EnableShiftIncrementalSearch == enabled)
+        {
+            return;
+        }
+
+        _settingsDraft.EnableShiftIncrementalSearch = enabled;
         RefreshAllViews();
     }
 
@@ -346,7 +408,7 @@ public sealed class InputAssignmentDialog : Form
 
     private static DataGridView CreateReadOnlyGrid()
     {
-        var grid = new DataGridView
+        var grid = new BufferedDataGridView
         {
             Dock = DockStyle.Fill,
             ReadOnly = true,
@@ -435,11 +497,11 @@ public sealed class InputAssignmentDialog : Form
         var options = new List<CommandOption>();
         if (includeDefault)
         {
-            options.Add(new CommandOption("(既定)", "__default__"));
+            options.Add(new CommandOption(UiText.Get("dialog.input_assignment.default"), "__default__"));
         }
         if (includeUnassigned)
         {
-            options.Add(new CommandOption("(無効)", InputSettings.MouseGestureUnassignedCommandId));
+            options.Add(new CommandOption(UiText.Get("dialog.input_assignment.unassigned"), InputSettings.MouseGestureUnassignedCommandId));
         }
 
         IReadOnlyList<CommandDefinition> sourceCommands = commands ?? GetAssignableCommands();
@@ -458,37 +520,62 @@ public sealed class InputAssignmentDialog : Form
 
     private void RefreshAllViews()
     {
+        if (_deferInitialProjection && !_viewsInitialized && !_initializingViews) return;
+        bool previous = _refreshing;
         _refreshing = true;
-        RefreshFeatureGrid();
-        RefreshKeyGrid();
-        RefreshFunctionGrid();
-        RefreshGestureGrid();
-        _refreshing = false;
+        _featureGrid.SuspendLayout();
+        _keyGrid.SuspendLayout();
+        _functionGrid.SuspendLayout();
+        _gestureGrid.SuspendLayout();
+        try
+        {
+            var projection = CreateViewProjection();
+            RefreshFeatureGridProjected(projection);
+            RefreshKeyGrid(projection);
+            RefreshFunctionGridPreservingSelection(true, projection);
+            RefreshGestureGrid();
+        }
+        finally
+        {
+            _gestureGrid.ResumeLayout(true);
+            _functionGrid.ResumeLayout(true);
+            _keyGrid.ResumeLayout(true);
+            _featureGrid.ResumeLayout(true);
+            _refreshing = previous;
+        }
     }
 
-    private void RefreshKeyGrid()
+    private void RefreshKeyGrid(ViewProjection? projection = null)
     {
         string? selectedGesture = (_keyGrid.CurrentRow?.Tag as BrowserKeyAssignmentRow)?.Gesture;
         _keyGrid.Rows.Clear();
         IReadOnlyList<BrowserKeyAssignmentRow> rows = BrowserKeyAssignmentProjection.CreateRows(
             ResolveProfileValue(),
-            _settingsDraft.BrowserKeyCommandOverrides,
             _registry,
-            _settingsDraft.CommandLauncherShortcut);
+            (projection ?? CreateViewProjection()).EffectiveKeys,
+            _settingsDraft.EnableShiftIncrementalSearch);
+        var newRows = new List<DataGridViewRow>();
         foreach (BrowserKeyAssignmentRow binding in rows)
         {
-            int rowIndex = _keyGrid.Rows.Add(
+            var row = new DataGridViewRow();
+            string categoryText = TranslateCommandCategory(binding.Category);
+            string stateText = TranslateAssignmentState(binding.State);
+            CommandDefinition? command = _registry.Find(binding.CommandId);
+            row.CreateCells(_keyGrid,
                 binding.Gesture,
-                binding.FeatureName,
-                binding.Category,
-                binding.State,
-                binding.Description);
-            DataGridViewRow row = _keyGrid.Rows[rowIndex];
+                command is null ? binding.FeatureName : CommandLocalization.ResolveDisplayName(command),
+                categoryText,
+                stateText,
+                command is null ? binding.Description : CommandLocalization.ResolveDescription(command));
             row.Tag = binding;
-            row.Cells["State"].Style.ForeColor = binding.State == "カスタム"
+            row.Cells[3].Style.ForeColor = binding.State.Contains("検索優先で無効", StringComparison.Ordinal)
+                ? SystemColors.GrayText
+                : binding.State == "カスタム"
                 ? SystemColors.HotTrack
                 : SystemColors.WindowText;
+            newRows.Add(row);
         }
+        if (newRows.Count > 0) _keyGrid.Rows.AddRange(newRows.ToArray());
 
         if (_keyGrid.Rows.Count == 0)
         {
@@ -505,25 +592,38 @@ public sealed class InputAssignmentDialog : Form
     }
 
     private void RefreshFeatureGrid()
+        => RefreshFeatureGridProjected(CreateViewProjection());
+
+    private void RefreshFeatureGridProjected(ViewProjection projection)
     {
+        string? selectedCommand = _featureGrid.CurrentRow?.Tag as string;
         _featureGrid.Rows.Clear();
         IEnumerable<CommandDefinition> sortedCommands = GetFeatureCommands()
             .OrderBy(static x => GetCommandCategoryOrder(GetCommandCategoryForDisplay(x)))
             .ThenBy(static x => GetCommandDisplayOrder(x))
             .ThenBy(static x => x.DisplayName, StringComparer.Ordinal);
+        var newRows = new List<DataGridViewRow>();
         foreach (CommandDefinition command in sortedCommands)
         {
-            string category = GetCommandCategoryForDisplay(command);
-            string shortcuts = string.Join(", ", GetEffectiveShortcutKeys(command.Id));
-            string functionSlots = string.Join(", ", GetFunctionSlotsForCommand(command.Id));
-            string gestures = string.Join(", ", GetGesturesForCommand(command.Id));
-            int row = _featureGrid.Rows.Add(category, command.DisplayName, shortcuts, functionSlots, gestures, command.Description);
-            _featureGrid.Rows[row].Tag = command.Id;
+            string category = UiText.Get(GetCommandCategoryForDisplay(command));
+            string shortcuts = string.Join(", ", Projected(projection.Shortcuts, command.Id, UiText.Get("dialog.input_assignment.unassigned")));
+            string functionSlots = string.Join(", ", Projected(projection.Functions, command.Id, UiText.Get("dialog.input_assignment.none")));
+            string gestures = string.Join(", ", Projected(projection.Gestures, command.Id, UiText.Get("dialog.input_assignment.none")));
+            var row = new DataGridViewRow();
+            row.CreateCells(
+                _featureGrid,
+                category,
+                CommandLocalization.ResolveDisplayName(command),
+                shortcuts,
+                functionSlots,
+                gestures,
+                CommandLocalization.ResolveDescription(command));
+            row.Tag = command.Id;
             if (!IsEditableCommand(command.Id))
             {
                 for (int col = 2; col <= 4; col++)
                 {
-                    DataGridViewCell cell = _featureGrid.Rows[row].Cells[col];
+                    DataGridViewCell cell = row.Cells[col];
                     cell.ReadOnly = true;
                     cell.Style.BackColor = Color.FromArgb(240, 244, 248);
                     cell.Style.ForeColor = Color.DimGray;
@@ -531,27 +631,31 @@ public sealed class InputAssignmentDialog : Form
             }
             else if (!IsMouseGestureAssignableCommand(command.Id))
             {
-                DataGridViewCell gestureCell = _featureGrid.Rows[row].Cells[4];
+                DataGridViewCell gestureCell = row.Cells[4];
                 gestureCell.ReadOnly = true;
                 gestureCell.Style.BackColor = Color.FromArgb(240, 244, 248);
                 gestureCell.Style.ForeColor = Color.DimGray;
             }
+            newRows.Add(row);
         }
+        if (newRows.Count > 0) _featureGrid.Rows.AddRange(newRows.ToArray());
 
         if (_featureGrid.Rows.Count > 0)
         {
+            var selectedRow = _featureGrid.Rows.Cast<DataGridViewRow>().FirstOrDefault(row => string.Equals(row.Tag as string, selectedCommand, StringComparison.OrdinalIgnoreCase)) ?? _featureGrid.Rows[0];
             _featureGrid.ClearSelection();
-            _featureGrid.Rows[0].Selected = true;
-            _featureGrid.CurrentCell = _featureGrid.Rows[0].Cells[0];
-            UpdateFeatureDescriptionLabel(_featureGrid.Rows[0]);
+            selectedRow.Selected = true;
+            _featureGrid.CurrentCell = selectedRow.Cells[0];
+            UpdateFeatureDescriptionLabel(selectedRow);
             return;
         }
 
-        _featureDescriptionValueLabel.Text = "(項目を選択すると説明を表示します)";
+        _featureDescriptionValueLabel.Text = UiText.Get("dialog.input_assignment.select_item_description");
     }
 
     private void FeatureGrid_SelectionChanged(object? sender, EventArgs e)
     {
+        if (_refreshing) return;
         if (_featureGrid.SelectedRows.Count > 0)
         {
             UpdateFeatureDescriptionLabel(_featureGrid.SelectedRows[0]);
@@ -564,7 +668,7 @@ public sealed class InputAssignmentDialog : Form
             return;
         }
 
-        _featureDescriptionValueLabel.Text = "(項目を選択すると説明を表示します)";
+        _featureDescriptionValueLabel.Text = UiText.Get("dialog.input_assignment.select_item_description");
     }
 
     private void KeyGrid_CellDoubleClick(object? sender, DataGridViewCellEventArgs e)
@@ -601,7 +705,7 @@ public sealed class InputAssignmentDialog : Form
         }
 
         CommandDefinition? command = SelectCommandForAssignment(GetKeyboardAssignableCommands());
-        if (command == null || !AssignShortcutGestureToCommand(command.Id, normalizedGesture, "キー競合"))
+        if (command == null || !AssignShortcutGestureToCommand(command.Id, normalizedGesture, UiText.Get("dialog.input_assignment.key_conflict")))
         {
             return;
         }
@@ -622,7 +726,7 @@ public sealed class InputAssignmentDialog : Form
             return;
         }
 
-        AssignShortcutGestureToCommand(command.Id, binding.Gesture, "キー割り当ての変更");
+        AssignShortcutGestureToCommand(command.Id, binding.Gesture, UiText.Get("dialog.input_assignment.change_key_title"));
         RefreshAllViews();
     }
 
@@ -633,7 +737,7 @@ public sealed class InputAssignmentDialog : Form
             return;
         }
 
-        if (ClearShortcutGesture(binding.Gesture, "キー割り当ての解除"))
+        if (ClearShortcutGesture(binding.Gesture, UiText.Get("dialog.input_assignment.remove_key_title")))
         {
             RefreshAllViews();
         }
@@ -643,8 +747,40 @@ public sealed class InputAssignmentDialog : Form
     {
         string text = Convert.ToString(row.Cells["Description"].Value) ?? string.Empty;
         _featureDescriptionValueLabel.Text = string.IsNullOrWhiteSpace(text)
-            ? "(説明なし)"
+            ? UiText.Get("dialog.input_assignment.no_description")
             : text;
+    }
+
+    private static string TranslateCommandCategory(string category)
+    {
+        string key = category switch
+        {
+            "ファイル操作" => "dialog.input_assignment.category_file_operations",
+            "マーク" => "dialog.input_assignment.category_mark",
+            "移動 / 履歴" => "dialog.input_assignment.category_navigation_history",
+            "表示 / 一覧" => "dialog.input_assignment.category_view_list",
+            "マークスロット" => "dialog.input_assignment.category_mark_slots",
+            "外部連携" => "dialog.input_assignment.category_integrations",
+            "アプリ / ヘルプ" => "dialog.input_assignment.category_app_help",
+            "その他" => "dialog.input_assignment.category_other",
+            _ => string.Empty
+        };
+        return string.IsNullOrEmpty(key) ? category : UiText.Get(key);
+    }
+
+    private static string TranslateAssignmentState(string state)
+    {
+        if (state.Contains("検索優先で無効", StringComparison.Ordinal))
+        {
+            string gesture = state.Replace(" (検索優先で無効)", string.Empty, StringComparison.Ordinal);
+            return UiText.Format("dialog.input_assignment.search_priority_disabled_key", gesture);
+        }
+
+        return state switch
+        {
+            "カスタム" => UiText.Get("dialog.input_assignment.custom"),
+            _ => state
+        };
     }
 
     private static string GetCommandCategoryForDisplay(CommandDefinition command)
@@ -652,7 +788,7 @@ public sealed class InputAssignmentDialog : Form
         string id = command.Id;
         if (CommandIds.TryGetBrowserDriveNumber(id, out _))
         {
-            return "Drive移動";
+            return "dialog.input_assignment.category_drive";
         }
 
         if (id.Equals(CommandIds.FileCopy, StringComparison.OrdinalIgnoreCase) ||
@@ -673,13 +809,13 @@ public sealed class InputAssignmentDialog : Form
             id.Equals(CommandIds.EditRedo, StringComparison.OrdinalIgnoreCase) ||
             id.Equals(CommandIds.ArchivePack, StringComparison.OrdinalIgnoreCase))
         {
-            return "ファイル操作";
+            return "dialog.input_assignment.category_file_operations";
         }
 
         if (id.Equals(CommandIds.BrowserMarkAllFiles, StringComparison.OrdinalIgnoreCase) ||
             id.Equals(CommandIds.BrowserMarkAllItems, StringComparison.OrdinalIgnoreCase))
         {
-            return "マーク";
+            return "dialog.input_assignment.category_mark";
         }
 
         if (id.Equals(CommandIds.BrowserNavigateParent, StringComparison.OrdinalIgnoreCase) ||
@@ -701,7 +837,7 @@ public sealed class InputAssignmentDialog : Form
             id.Equals(CommandIds.BrowserTabRestoreClosed, StringComparison.OrdinalIgnoreCase) ||
             id.Equals(CommandIds.BrowserTabNew, StringComparison.OrdinalIgnoreCase))
         {
-            return "移動 / 履歴";
+            return "dialog.input_assignment.category_navigation_history";
         }
 
         if (id.Equals(CommandIds.BrowserReload, StringComparison.OrdinalIgnoreCase) ||
@@ -709,12 +845,12 @@ public sealed class InputAssignmentDialog : Form
             id.Equals(CommandIds.BrowserFilter, StringComparison.OrdinalIgnoreCase) ||
             id.Equals(CommandIds.BrowserTree, StringComparison.OrdinalIgnoreCase))
         {
-            return "表示 / 一覧";
+            return "dialog.input_assignment.category_view_list";
         }
 
         if (id.Equals(CommandIds.BrowserOpenMarkSlot, StringComparison.OrdinalIgnoreCase))
         {
-            return "マークスロット";
+            return "dialog.input_assignment.category_mark_slots";
         }
 
         if (id.Equals(CommandIds.BrowserOpenExplorer, StringComparison.OrdinalIgnoreCase) ||
@@ -726,7 +862,7 @@ public sealed class InputAssignmentDialog : Form
             id.Equals(CommandIds.BrowserPreview, StringComparison.OrdinalIgnoreCase) ||
             id.Equals(CommandIds.ArchiveUnpack, StringComparison.OrdinalIgnoreCase))
         {
-            return "外部連携";
+            return "dialog.input_assignment.category_integrations";
         }
 
         if (id.Equals(CommandIds.BrowserShowHelp, StringComparison.OrdinalIgnoreCase) ||
@@ -738,23 +874,23 @@ public sealed class InputAssignmentDialog : Form
             id.Equals(CommandIds.AppOpenCommandList, StringComparison.OrdinalIgnoreCase) ||
             id.Equals(CommandIds.AppOpenManagedTrash, StringComparison.OrdinalIgnoreCase))
         {
-            return "アプリ / ヘルプ";
+            return "dialog.input_assignment.category_app_help";
         }
 
-        return "その他";
+        return "dialog.input_assignment.category_other";
     }
 
     private static int GetCommandCategoryOrder(string category)
     {
         return category switch
         {
-            "ファイル操作" => 0,
-            "マーク" => 1,
-            "移動 / 履歴" => 2,
-            "表示 / 一覧" => 3,
-            "マークスロット" => 4,
-            "外部連携" => 5,
-            "アプリ / ヘルプ" => 6,
+            "dialog.input_assignment.category_file_operations" => 0,
+            "dialog.input_assignment.category_mark" => 1,
+            "dialog.input_assignment.category_navigation_history" => 2,
+            "dialog.input_assignment.category_view_list" => 3,
+            "dialog.input_assignment.category_mark_slots" => 4,
+            "dialog.input_assignment.category_integrations" => 5,
+            "dialog.input_assignment.category_app_help" => 6,
             _ => 9
         };
     }
@@ -997,11 +1133,13 @@ public sealed class InputAssignmentDialog : Form
 
     private void RefreshFunctionGrid()
     {
+        if (_deferInitialProjection && !_viewsInitialized && !_initializingViews) return;
         RefreshFunctionGridPreservingSelection(preserveSelection: true);
     }
 
-    private void RefreshFunctionGridPreservingSelection(bool preserveSelection)
+    private void RefreshFunctionGridPreservingSelection(bool preserveSelection, ViewProjection? projection = null)
     {
+        projection ??= CreateViewProjection();
         int? selectedSlot = null;
         int selectedColumnIndex = 0;
         if (preserveSelection && _functionGrid.CurrentRow?.Tag is ValueTuple<int, FunctionLayer, bool, bool> currentTag)
@@ -1053,12 +1191,12 @@ public sealed class InputAssignmentDialog : Form
                 ? ReservedFunctionSlotCommandId
                 : ResolveFunctionGridActiveCommandId(commandValue, effectiveCommandId);
             string baseDisplayLabel = isReserved
-                ? "Windows標準: 閉じる"
+                ? UiText.Get("dialog.input_assignment.windows_close")
                 : ResolveFunctionBarBaseDisplayLabel(profile, slot, layer);
             string displayLabel = ResolveFunctionBarDisplayLabel(profile, slot, layer, activeCommandId, labelOverrides);
-            string normalKeyText = isReserved ? "(なし)" : ResolveFunctionBarNormalKeyText(activeCommandId);
+            string normalKeyText = isReserved || string.IsNullOrWhiteSpace(activeCommandId) || string.Equals(activeCommandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase) ? UiText.Get("dialog.input_assignment.none") : string.Join(", ", Projected(projection.Shortcuts, activeCommandId, UiText.Get("dialog.input_assignment.unassigned")));
             string descriptionText = isReserved
-                ? "Windows標準の閉じる操作です。"
+                ? UiText.Get("dialog.input_assignment.windows_close_description")
                 : ResolveFunctionBarDescriptionText(activeCommandId);
             bool hasLabelOverride = !isReserved && HasFunctionBarLabelOverride(slotKey, activeCommandId, baseDisplayLabel, labelOverrides);
             int row = _functionGrid.Rows.Add(
@@ -1071,7 +1209,7 @@ public sealed class InputAssignmentDialog : Form
             {
                 reservedCell.DataSource = new[]
                 {
-                    new CommandOption("予約済み / 設定不可", ReservedFunctionSlotCommandId)
+                    new CommandOption(UiText.Get("dialog.input_assignment.reserved_unavailable"), ReservedFunctionSlotCommandId)
                 };
                 reservedCell.Value = ReservedFunctionSlotCommandId;
             }
@@ -1135,7 +1273,7 @@ public sealed class InputAssignmentDialog : Form
     {
         if (string.IsNullOrWhiteSpace(commandId) || string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            return "(未割り当て)";
+            return UiText.Get("dialog.input_assignment.unassigned");
         }
 
         if (_commandById.ContainsKey(commandId))
@@ -1268,7 +1406,7 @@ public sealed class InputAssignmentDialog : Form
             ? FunctionKeyProfile.FDCompatible
             : FunctionKeyProfile.Standard;
         string baseDisplayLabel = isReserved
-            ? "Windows標準: 閉じる"
+            ? UiText.Get("dialog.input_assignment.windows_close")
             : ResolveFunctionBarBaseDisplayLabel(profile, slot, layer);
         bool hasLabelOverride = !isReserved && HasFunctionBarLabelOverride(slotKey, activeCommandId, baseDisplayLabel, labelOverrides);
 
@@ -1306,25 +1444,25 @@ public sealed class InputAssignmentDialog : Form
 
         if (normalized.Contains(":") || normalized.Contains("："))
         {
-            errorMessage = "\":\" (コロン) は含められません。";
+            errorMessage = UiText.Get("dialog.input_assignment.label_colon_invalid");
             return false;
         }
 
         if (normalized.Contains("\n") || normalized.Contains("\r") || normalized.Contains("\t"))
         {
-            errorMessage = "改行やタブは含められません。";
+            errorMessage = UiText.Get("dialog.input_assignment.label_whitespace_invalid");
             return false;
         }
 
         if (GetFunctionBarLabelDisplayCellCount(normalized) > FunctionBarLabelMaxDisplayCells)
         {
-            errorMessage = "表示名は半角6セル、全角3文字相当まで入力できます。";
+            errorMessage = UiText.Get("dialog.input_assignment.label_too_long");
             return false;
         }
 
         if (System.Text.RegularExpressions.Regex.IsMatch(normalized, @"^(F\d+|Shift\+F\d+)\s*:?", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
         {
-            errorMessage = "キー表記 (F1: 等) の混入は禁止されています。";
+            errorMessage = UiText.Get("dialog.input_assignment.label_key_notation_invalid");
             return false;
         }
 
@@ -1410,12 +1548,12 @@ public sealed class InputAssignmentDialog : Form
         if (string.IsNullOrWhiteSpace(commandId) ||
             string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            return "(未割り当て)";
+            return UiText.Get("dialog.input_assignment.unassigned");
         }
 
         if (string.Equals(commandId, ReservedFunctionSlotCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            return "Windows標準: 閉じる";
+            return UiText.Get("dialog.input_assignment.windows_close");
         }
 
         return FunctionKeyProfileService.ResolveFunctionBarDisplayLabel(
@@ -1453,31 +1591,31 @@ public sealed class InputAssignmentDialog : Form
     {
         if (string.IsNullOrWhiteSpace(commandId) || string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            return "(なし)";
+            return UiText.Get("dialog.input_assignment.none");
         }
 
         List<string> shortcuts = GetEffectiveShortcutKeys(commandId);
-        return shortcuts.Count == 0 ? "(なし)" : string.Join(", ", shortcuts);
+        return shortcuts.Count == 0 ? UiText.Get("dialog.input_assignment.none") : string.Join(", ", shortcuts);
     }
 
     private string ResolveFunctionBarDescriptionText(string? commandId)
     {
         if (string.IsNullOrWhiteSpace(commandId) || string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            return "このスロットには機能が割り当てられていません。";
+            return UiText.Get("dialog.input_assignment.slot_unassigned_description");
         }
 
         if (string.Equals(commandId, ReservedFunctionSlotCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            return "Windows標準の閉じる操作です。";
+            return UiText.Get("dialog.input_assignment.windows_close_description");
         }
 
         if (_commandById.TryGetValue(commandId, out CommandDefinition? command))
         {
-            return command.Description;
+            return CommandLocalization.ResolveDescription(command);
         }
 
-        return $"未登録のコマンドID: {commandId}";
+        return UiText.Format("dialog.input_assignment.unknown_command_id", commandId);
     }
 
     private string? ResolveFunctionGridActiveCommandId(string? commandValue, string? defaultCommandId)
@@ -1535,8 +1673,8 @@ public sealed class InputAssignmentDialog : Form
             bool isUnassigned = string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase);
             string gestureDisplay = ToGestureDirectionLabel(gesture);
             string description = isUnassigned
-                ? "ジェスチャーを無効にします。"
-                : (command?.Description ?? string.Empty);
+                ? UiText.Get("dialog.input_assignment.gesture_disabled")
+                : command is null ? string.Empty : CommandLocalization.ResolveDescription(command);
             int row = _gestureGrid.Rows.Add(
                 gestureDisplay,
                 isUnassigned ? InputSettings.MouseGestureUnassignedCommandId : commandId,
@@ -1555,10 +1693,12 @@ public sealed class InputAssignmentDialog : Form
                 _registry,
                 _settingsDraft.CommandLauncherShortcut)
             .Where(pair => string.Equals(pair.Value, commandId, StringComparison.OrdinalIgnoreCase))
-            .Select(pair => pair.Key)
+            .Select(pair => _settingsDraft.EnableShiftIncrementalSearch && BrowserCommandBindingResolver.IsStrictShiftLetterGesture(pair.Key)
+                ? UiText.Format("dialog.input_assignment.search_priority_disabled_key", pair.Key)
+                : pair.Key)
             .OrderBy(static key => key, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        return effective.Count == 0 ? new List<string> { "(未割り当て)" } : effective;
+        return effective.Count == 0 ? new List<string> { UiText.Get("dialog.input_assignment.unassigned") } : effective;
     }
 
     private List<string> GetFunctionSlotsForCommand(string commandId)
@@ -1602,7 +1742,7 @@ public sealed class InputAssignmentDialog : Form
             .Select(kv => kv.Key)
             .OrderBy(static x => x, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        return gestures.Count == 0 ? new List<string> { "(なし)" } : gestures;
+        return gestures.Count == 0 ? new List<string> { UiText.Get("dialog.input_assignment.none") } : gestures;
     }
 
     private Dictionary<string, string> GetEffectiveMouseGestureCommandMap()
@@ -1618,7 +1758,10 @@ public sealed class InputAssignmentDialog : Form
 
     private static string ToGestureDirectionLabel(string gesture)
     {
-        return gesture.Replace("L", "左").Replace("R", "右").Replace("U", "上").Replace("D", "下");
+        return gesture.Replace("L", UiText.Get("dialog.input_assignment.direction_left"))
+            .Replace("R", UiText.Get("dialog.input_assignment.direction_right"))
+            .Replace("U", UiText.Get("dialog.input_assignment.direction_up"))
+            .Replace("D", UiText.Get("dialog.input_assignment.direction_down"));
     }
 
     private static IReadOnlyList<string> GetGestureDisplayOrder()
@@ -1667,7 +1810,7 @@ public sealed class InputAssignmentDialog : Form
     {
         if (!IsEditableCommand(commandId))
         {
-            MessageBox.Show(this, "この機能は安全性のため入力割り当てを変更できません。", "編集不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.read_only_feature"), UiText.Get("dialog.input_assignment.edit_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -1683,7 +1826,7 @@ public sealed class InputAssignmentDialog : Form
         {
             if (!IsMouseGestureAssignableCommand(commandId))
             {
-                MessageBox.Show(this, "この機能は誤操作防止のためマウスジェスチャーには割り当てできません。", "割り当て不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, UiText.Get("dialog.input_assignment.gesture_safety_restricted"), UiText.Get("dialog.input_assignment.assignment_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             OpenGestureEditor(commandId);
@@ -1716,7 +1859,7 @@ public sealed class InputAssignmentDialog : Form
 
             if (current.Count > 1)
             {
-                if (!TryDeleteShortcutGesture(command.DisplayName, current, out List<string> remainingAfterDelete))
+                if (!TryDeleteShortcutGesture(CommandLocalization.ResolveDisplayName(command), current, out List<string> remainingAfterDelete))
                 {
                     return;
                 }
@@ -1725,7 +1868,7 @@ public sealed class InputAssignmentDialog : Form
             }
             else
             {
-                if (MessageBox.Show(this, "選択機能のショートカットキー割り当てを解除しますか？", "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                if (MessageBox.Show(this, UiText.Get("dialog.input_assignment.confirm_remove_shortcut"), UiText.Get("dialog.input_assignment.confirm"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 {
                     return;
                 }
@@ -1734,7 +1877,7 @@ public sealed class InputAssignmentDialog : Form
         }
         else if (col == 3)
         {
-            if (MessageBox.Show(this, "選択機能のFunctionバー割り当てを解除しますか？", "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            if (MessageBox.Show(this, UiText.Get("dialog.input_assignment.confirm_remove_function_bar"), UiText.Get("dialog.input_assignment.confirm"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             {
                 return;
             }
@@ -1746,7 +1889,7 @@ public sealed class InputAssignmentDialog : Form
             {
                 return;
             }
-            if (MessageBox.Show(this, "選択機能のジェスチャー割り当てを解除しますか？", "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            if (MessageBox.Show(this, UiText.Get("dialog.input_assignment.confirm_remove_gesture"), UiText.Get("dialog.input_assignment.confirm"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             {
                 return;
             }
@@ -1771,14 +1914,15 @@ public sealed class InputAssignmentDialog : Form
             : (defaults.TryGetValue(commandId, out IReadOnlyList<string>? defaultForCurrent)
                 ? InputSettings.NormalizeBrowserKeyGestures(defaultForCurrent)
                 : new List<string>());
-        string currentText = current.Count == 0 ? "(未割り当て)" : string.Join(", ", current);
+        string currentText = current.Count == 0 ? UiText.Get("dialog.input_assignment.unassigned") : string.Join(", ", current);
 
         if (!_commandById.TryGetValue(commandId, out CommandDefinition? command))
         {
             return;
         }
 
-        using var dialog = new KeyCaptureDialog(command.DisplayName, currentText);
+        string commandDisplayName = CommandLocalization.ResolveDisplayName(command);
+        using var dialog = new KeyCaptureDialog(commandDisplayName, currentText);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -1787,7 +1931,7 @@ public sealed class InputAssignmentDialog : Form
         if (dialog.IsDeleted)
         {
             List<string> deleteSource = current;
-            if (!TryDeleteShortcutGesture(command.DisplayName, deleteSource, out List<string> remainingAfterDelete))
+            if (!TryDeleteShortcutGesture(commandDisplayName, deleteSource, out List<string> remainingAfterDelete))
             {
                 return;
             }
@@ -1803,13 +1947,13 @@ public sealed class InputAssignmentDialog : Form
         }
 
         bool hasExisting = current.Any();
-        string mode = hasExisting ? ChooseShortcutInsertMode(command.DisplayName, current, normalizedGesture) : "add";
+        string mode = hasExisting ? ChooseShortcutInsertMode(commandDisplayName, current, normalizedGesture) : "add";
         if (mode == "cancel")
         {
             return;
         }
 
-        if (!AssignShortcutGestureToCommand(commandId, normalizedGesture, "キー競合", mode == "replace"))
+        if (!AssignShortcutGestureToCommand(commandId, normalizedGesture, UiText.Get("dialog.input_assignment.key_conflict"), mode == "replace"))
         {
             return;
         }
@@ -1825,12 +1969,12 @@ public sealed class InputAssignmentDialog : Form
         }
         if (InputSettings.IsFunctionKeyChordGesture(normalizedGesture))
         {
-            MessageBox.Show(this, "F1〜F12（Shift/Ctrl/Alt含む）はファンクションキー/バー側で設定してください。", "入力種別", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.use_function_assignment"), UiText.Get("dialog.input_assignment.input_type"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
         if (InputSettings.IsBrowserStructuralReservedGesture(normalizedGesture))
         {
-            MessageBox.Show(this, "このキーはBrowserの表示/列操作に予約されています。", "予約キー", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.browser_reserved_key"), UiText.Get("dialog.input_assignment.reserved_key"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
@@ -1842,17 +1986,17 @@ public sealed class InputAssignmentDialog : Form
         string normalizedGesture = InputSettings.NormalizeKeyGestureText(gesture);
         if (string.IsNullOrWhiteSpace(normalizedGesture) || InputSettings.IsFunctionKeyChordGesture(normalizedGesture))
         {
-            MessageBox.Show(this, "F1〜F12（Shift/Ctrl/Alt含む）はファンクションキー/バー側で設定してください。", "入力種別", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.use_function_assignment"), UiText.Get("dialog.input_assignment.input_type"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
         if (InputSettings.IsBrowserStructuralReservedGesture(normalizedGesture))
         {
-            MessageBox.Show(this, "このキーはBrowserの表示/列操作に予約されています。", "予約キー", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.browser_reserved_key"), UiText.Get("dialog.input_assignment.reserved_key"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
         if (!_commandById.TryGetValue(targetCommandId, out CommandDefinition? targetCommand) || !IsEditableCommand(targetCommandId))
         {
-            MessageBox.Show(this, "この機能は安全性のため入力割り当てを変更できません。", "編集不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.read_only_feature"), UiText.Get("dialog.input_assignment.edit_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
@@ -1870,19 +2014,19 @@ public sealed class InputAssignmentDialog : Form
         {
             if (!IsEditableCommand(existingCommandId))
             {
-                MessageBox.Show(this, "このキーは安全性のため変更できない機能に割り当てられています。", "編集不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, UiText.Get("dialog.input_assignment.assigned_to_protected_feature"), UiText.Get("dialog.input_assignment.edit_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return false;
             }
 
             string existingName = _commandById.TryGetValue(existingCommandId, out CommandDefinition? existing)
-                ? existing.DisplayName
+                ? CommandLocalization.ResolveDisplayName(existing)
                 : existingCommandId;
             string existingDescription = _commandById.TryGetValue(existingCommandId, out CommandDefinition? existingDef)
-                ? existingDef.Description
+                ? CommandLocalization.ResolveDescription(existingDef)
                 : string.Empty;
             using var conflict = new AssignmentConflictDialog(
                 confirmTitle,
-                $"入力 '{normalizedGesture}' は既に別の機能へ割り当て済みです。\r\n新しい割り当て先: {targetCommand.DisplayName}",
+                UiText.Format("dialog.input_assignment.shortcut_conflict", normalizedGesture, CommandLocalization.ResolveDisplayName(targetCommand)),
                 existingName,
                 existingDescription);
             if (conflict.ShowDialog(this) != DialogResult.Yes)
@@ -1907,7 +2051,7 @@ public sealed class InputAssignmentDialog : Form
         }
         catch (ArgumentException)
         {
-            MessageBox.Show(this, "このキーまたは機能は通常キー割り当てに使用できません。", "入力不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.shortcut_not_allowed"), UiText.Get("dialog.input_assignment.input_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
@@ -1918,7 +2062,7 @@ public sealed class InputAssignmentDialog : Form
     {
         if (InputSettings.IsBrowserStructuralReservedGesture(gesture))
         {
-            MessageBox.Show(this, "このキーはBrowserの表示/列操作に予約されています。", "予約キー", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.browser_reserved_key"), UiText.Get("dialog.input_assignment.reserved_key"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
@@ -1937,23 +2081,23 @@ public sealed class InputAssignmentDialog : Form
         }
         if (!IsEditableCommand(existingCommandId))
         {
-            MessageBox.Show(this, "このキーは安全性のため変更できない機能に割り当てられています。", "編集不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.assigned_to_protected_feature"), UiText.Get("dialog.input_assignment.edit_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
         string existingName = _commandById.TryGetValue(existingCommandId, out CommandDefinition? existing)
-            ? existing.DisplayName
+            ? CommandLocalization.ResolveDisplayName(existing)
             : existingCommandId;
         string existingDescription = _commandById.TryGetValue(existingCommandId, out CommandDefinition? existingDef)
-            ? existingDef.Description
+            ? CommandLocalization.ResolveDescription(existingDef)
             : string.Empty;
         using var conflict = new AssignmentConflictDialog(
             confirmTitle,
-            $"入力 '{normalizedGesture}' を「{existingName}」から解除します。",
+            UiText.Format("dialog.input_assignment.remove_shortcut_confirmation", normalizedGesture, existingName),
             existingName,
             existingDescription,
             showOverwrite: false,
-            overwriteText: "解除する");
+            overwriteText: UiText.Get("dialog.input_assignment.remove"));
         if (conflict.ShowDialog(this) != DialogResult.Yes)
         {
             return false;
@@ -1971,7 +2115,7 @@ public sealed class InputAssignmentDialog : Form
         }
         catch (ArgumentException)
         {
-            MessageBox.Show(this, "このキーは通常キー割り当てに使用できません。", "入力不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.shortcut_not_allowed"), UiText.Get("dialog.input_assignment.input_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
@@ -2031,10 +2175,10 @@ public sealed class InputAssignmentDialog : Form
         string currentAssignmentsText = string.Join(", ", currentAssignments);
         if (string.IsNullOrWhiteSpace(currentAssignmentsText))
         {
-            currentAssignmentsText = "なし";
+            currentAssignmentsText = UiText.Get("dialog.input_assignment.none_label");
         }
 
-        using var dialog = new FunctionKeyCaptureDialog(command.DisplayName, currentAssignmentsText);
+        using var dialog = new FunctionKeyCaptureDialog(CommandLocalization.ResolveDisplayName(command), currentAssignmentsText);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -2093,10 +2237,10 @@ public sealed class InputAssignmentDialog : Form
                 !string.Equals(existingOnSlot, "none", StringComparison.OrdinalIgnoreCase))
             {
                 string existingName = _commandById.TryGetValue(existingOnSlot, out CommandDefinition? existing)
-                    ? existing.DisplayName
+                    ? CommandLocalization.ResolveDisplayName(existing)
                     : existingOnSlot;
                 string existingDescription = _commandById.TryGetValue(existingOnSlot, out CommandDefinition? existingDef)
-                    ? existingDef.Description
+                    ? CommandLocalization.ResolveDescription(existingDef)
                     : string.Empty;
                 string conflictKey = selectedLayer switch
                 {
@@ -2106,8 +2250,8 @@ public sealed class InputAssignmentDialog : Form
                     _ => slotKey
                 };
                 using var conflict = new AssignmentConflictDialog(
-                    "キー競合",
-                    $"キー '{conflictKey}' は既に他機能へ割り当て済みです。",
+                    UiText.Get("dialog.input_assignment.key_conflict"),
+                    UiText.Format("dialog.input_assignment.function_key_conflict", conflictKey),
                     existingName,
                     existingDescription);
                 if (conflict.ShowDialog(this) != DialogResult.Yes)
@@ -2129,7 +2273,10 @@ public sealed class InputAssignmentDialog : Form
                 string.Equals(x.Key, slotKey, StringComparison.OrdinalIgnoreCase));
             if (commandAlreadyAssigned && !sameSlotAlreadyAssignedToTarget)
             {
-                using var modeDialog = new FunctionAssignModeDialog(command.DisplayName, currentAssignments, newSlotDisplay);
+                using var modeDialog = new FunctionAssignModeDialog(
+                    CommandLocalization.ResolveDisplayName(command),
+                    currentAssignments,
+                    newSlotDisplay);
                 if (modeDialog.ShowDialog(this) != DialogResult.OK)
                 {
                     return;
@@ -2162,13 +2309,13 @@ public sealed class InputAssignmentDialog : Form
     {
         if (!IsMouseGestureAssignableCommand(commandId))
         {
-            MessageBox.Show(this, "この機能は誤操作防止のためマウスジェスチャーには割り当てできません。", "割り当て不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.gesture_safety_restricted"), UiText.Get("dialog.input_assignment.assignment_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         Dictionary<string, string> map = InputSettings.NormalizeMouseGestureCommandMap(_settingsDraft.MouseGestureCommandMap);
         string commandName = _commandById.TryGetValue(commandId, out CommandDefinition? command)
-            ? command.DisplayName
+            ? CommandLocalization.ResolveDisplayName(command)
             : commandId;
         using var dialog = new GestureCaptureOverlay(commandName);
         if (dialog.ShowDialog(this) != DialogResult.OK)
@@ -2193,14 +2340,14 @@ public sealed class InputAssignmentDialog : Form
                 !string.Equals(existingCommandId, commandId, StringComparison.OrdinalIgnoreCase))
             {
                 string existingName = _commandById.TryGetValue(existingCommandId, out CommandDefinition? existing)
-                    ? existing.DisplayName
+                    ? CommandLocalization.ResolveDisplayName(existing)
                     : existingCommandId;
                 string existingDescription = _commandById.TryGetValue(existingCommandId, out CommandDefinition? existingDef)
-                    ? existingDef.Description
+                    ? CommandLocalization.ResolveDescription(existingDef)
                     : string.Empty;
                 using var conflict = new AssignmentConflictDialog(
-                    "ジェスチャー競合",
-                    $"ジェスチャー '{dialog.ResultGesture}' は既に他機能へ割り当て済みです。",
+                    UiText.Get("dialog.input_assignment.gesture_conflict_title"),
+                    UiText.Format("dialog.input_assignment.gesture_conflict", dialog.ResultGesture),
                     existingName,
                     existingDescription);
                 if (conflict.ShowDialog(this) != DialogResult.Yes)
@@ -2591,7 +2738,7 @@ public sealed class InputAssignmentDialog : Form
 
         if (string.Equals(selected, ReservedFunctionSlotCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            MessageBox.Show(this, "予約済み値は Alt+F4 以外に設定できません。", "入力不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.reserved_value_alt_f4_only"), UiText.Get("dialog.input_assignment.input_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             RefreshFunctionGrid();
             return;
         }
@@ -2726,7 +2873,7 @@ public sealed class InputAssignmentDialog : Form
             _ => commandSlotKey
         };
 
-        DialogResult result = MessageBox.Show(this, $"{targetLabel} の割り当てを解除しますか？", "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        DialogResult result = MessageBox.Show(this, UiText.Format("dialog.input_assignment.confirm_remove_function_slot", targetLabel), UiText.Get("dialog.input_assignment.confirm"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (result != DialogResult.Yes)
         {
             return;
@@ -2791,7 +2938,7 @@ public sealed class InputAssignmentDialog : Form
             CommandDefinition? definition = _registry.Find(selected);
             if (definition == null || (definition.InputSurfaces & CommandInputSurface.MouseGesture) == 0)
             {
-                MessageBox.Show(this, "この機能はマウスジェスチャーには割り当てできません。", "割り当て不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, UiText.Get("dialog.input_assignment.gesture_assignment_not_allowed"), UiText.Get("dialog.input_assignment.assignment_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 RefreshGestureGrid();
                 return;
             }
@@ -2819,7 +2966,7 @@ public sealed class InputAssignmentDialog : Form
 
         string gesture = rowTag.Item1;
         string gestureLabel = ToGestureDirectionLabel(gesture);
-        if (MessageBox.Show(this, $"{gestureLabel} の割り当てを解除しますか？", "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        if (MessageBox.Show(this, UiText.Format("dialog.input_assignment.confirm_remove_gesture_label", gestureLabel), UiText.Get("dialog.input_assignment.confirm"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
             return;
         }
@@ -2836,7 +2983,7 @@ public sealed class InputAssignmentDialog : Form
     {
         using var dialog = new Form
         {
-            Text = "機能名選択",
+            Text = UiText.Get("dialog.input_assignment.choose_feature_title"),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MinimizeBox = false,
@@ -2854,8 +3001,8 @@ public sealed class InputAssignmentDialog : Form
         };
         const int commandNameColumnWidth = 220;
         const int minimumDescriptionColumnWidth = 240;
-        list.Columns.Add("機能名", commandNameColumnWidth, HorizontalAlignment.Left);
-        list.Columns.Add("説明", minimumDescriptionColumnWidth, HorizontalAlignment.Left);
+        list.Columns.Add(UiText.Get("dialog.input_assignment.feature_name"), commandNameColumnWidth, HorizontalAlignment.Left);
+        list.Columns.Add(UiText.Get("dialog.input_assignment.description"), minimumDescriptionColumnWidth, HorizontalAlignment.Left);
         void ResizeDescriptionColumn()
         {
             int availableWidth = list.ClientSize.Width - commandNameColumnWidth -
@@ -2874,18 +3021,18 @@ public sealed class InputAssignmentDialog : Form
             .ToArray();
         foreach (IGrouping<string, CommandDefinition> category in categories)
         {
-            var group = new ListViewGroup(category.Key, HorizontalAlignment.Left);
+            var group = new ListViewGroup(UiText.Get(category.Key), HorizontalAlignment.Left);
             list.Groups.Add(group);
             foreach (CommandDefinition command in category
                          .OrderBy(GetCommandDisplayOrder)
                          .ThenBy(static item => item.DisplayName, StringComparer.Ordinal))
             {
-                var item = new ListViewItem(command.DisplayName)
+                var item = new ListViewItem(CommandLocalization.ResolveDisplayName(command))
                 {
                     Tag = command,
                     Group = group
                 };
-                item.SubItems.Add(command.Description ?? string.Empty);
+                item.SubItems.Add(CommandLocalization.ResolveDescription(command));
                 list.Items.Add(item);
             }
         }
@@ -2897,8 +3044,8 @@ public sealed class InputAssignmentDialog : Form
             WrapContents = false,
             Padding = new Padding(8, 6, 8, 6)
         };
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Enabled = false, Width = 88 };
-        var cancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Width = 88 };
+        var ok = new Button { Text = UiText.Get("dialog.input_assignment.ok"), DialogResult = DialogResult.OK, Enabled = false, Width = 88 };
+        var cancel = new Button { Text = UiText.Get("dialog.input_assignment.cancel"), DialogResult = DialogResult.Cancel, Width = 88 };
         buttons.Controls.Add(ok);
         buttons.Controls.Add(cancel);
 
@@ -2972,7 +3119,7 @@ public sealed class InputAssignmentDialog : Form
         }
         if (!IsEditableCommand(commandId))
         {
-            MessageBox.Show(this, "この機能は安全性のため入力割り当てを変更できません。", "編集不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.input_assignment.read_only_feature"), UiText.Get("dialog.input_assignment.edit_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         _settingsDraft.BrowserKeyCommandOverrides.Remove(commandId);
@@ -3049,7 +3196,7 @@ public sealed class InputAssignmentDialog : Form
 
     private void ResetAllAssignments()
     {
-        if (MessageBox.Show(this, "現在のタブに対応する割り当てを既定に戻しますか？", "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        if (MessageBox.Show(this, UiText.Get("dialog.input_assignment.confirm_reset_tab_assignments"), UiText.Get("dialog.input_assignment.confirm"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
             return;
         }
@@ -3264,18 +3411,18 @@ public sealed class KeyCaptureDialog : Form
 
     public KeyCaptureDialog(string commandDisplayName, string currentKeyText)
         : this(
-            "キー割り当ての変更",
-            $"「{commandDisplayName}」に割り当てるキーを押してください。\r\n\r\nEsc: キャンセル / Delete・Backspace: 解除",
-            string.IsNullOrEmpty(currentKeyText) ? "(未割り当て)" : currentKeyText,
+            UiText.Get("dialog.input_assignment.change_key_title"),
+            UiText.Format("dialog.input_assignment.change_key_prompt", commandDisplayName),
+            string.IsNullOrEmpty(currentKeyText) ? UiText.Get("dialog.input_assignment.unassigned") : currentKeyText,
             deleteOrBackspaceRemovesAssignment: true)
     {
     }
 
     public KeyCaptureDialog()
         : this(
-            "キーを追加",
-            "追加するキーを押してください。\r\n\r\nEsc: キャンセル",
-            "入力後に機能を選択します",
+            UiText.Get("dialog.input_assignment.add_key_title"),
+            UiText.Get("dialog.input_assignment.add_key_prompt"),
+            UiText.Get("dialog.input_assignment.select_feature_after_key"),
             deleteOrBackspaceRemovesAssignment: false)
     {
     }
@@ -3330,7 +3477,7 @@ public sealed class KeyCaptureDialog : Form
 
         var helpLabel = new Label
         {
-            Text = "Ctrl, Shift, Alt などの修飾キーを組み合わせることができます。",
+            Text = UiText.Get("dialog.input_assignment.key_capture_help"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 9.5F),
@@ -3399,7 +3546,7 @@ public sealed class FunctionKeyCaptureDialog : Form
 
     public FunctionKeyCaptureDialog(string commandDisplayName, string currentAssignmentsText)
     {
-        Text = "ファンクションキー/バー割り当て";
+        Text = UiText.Get("dialog.input_assignment.function_capture_title");
         Size = new Size(700, 400);
         MinimumSize = new Size(680, 380);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3424,7 +3571,7 @@ public sealed class FunctionKeyCaptureDialog : Form
 
         var promptLabel = new Label
         {
-            Text = $"ファンクションバーの入力\r\n\r\n対象: {commandDisplayName}\r\n現在: {currentAssignmentsText}\r\n\r\nF1〜F12 / Shift+F1〜F12 / Ctrl+F1〜F12 / Alt+F1〜F12: 登録",
+            Text = UiText.Format("dialog.input_assignment.function_capture_prompt", commandDisplayName, currentAssignmentsText),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 10.5F)
@@ -3433,7 +3580,7 @@ public sealed class FunctionKeyCaptureDialog : Form
 
         var captureLabel = new Label
         {
-            Text = "(キー入力を待っています)",
+            Text = UiText.Get("dialog.input_assignment.waiting_key"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 17F, FontStyle.Bold),
@@ -3443,7 +3590,7 @@ public sealed class FunctionKeyCaptureDialog : Form
 
         var helpLabel = new Label
         {
-            Text = "Ctrl/Shift/Alt + F1〜F12: 登録、Delete / Backspace: 解除、Esc: キャンセル",
+            Text = UiText.Get("dialog.input_assignment.function_capture_help"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 9.5F),
@@ -3461,7 +3608,7 @@ public sealed class FunctionKeyCaptureDialog : Form
         buttonPanel.Padding = new Padding(0);
         buttonPanel.Margin = new Padding(0);
         buttonPanel.Anchor = AnchorStyles.None;
-        var cancelButton = new Button { Text = "キャンセル", Width = 126, Height = 34 };
+        var cancelButton = new Button { Text = UiText.Get("dialog.input_assignment.cancel"), Width = 126, Height = 34 };
         cancelButton.Margin = new Padding(8, 0, 8, 0);
         cancelButton.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         buttonPanel.Controls.Add(cancelButton);
@@ -3499,7 +3646,7 @@ public sealed class FunctionKeyCaptureDialog : Form
             }
             if (modifier == Keys.Alt && e.KeyCode == Keys.F4)
             {
-                MessageBox.Show(this, "Alt+F4 は Windows 標準の閉じる操作のため、MidFD の割り当てには使用できません。", "入力不可", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, UiText.Get("dialog.input_assignment.alt_f4_reserved"), UiText.Get("dialog.input_assignment.input_unavailable"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             CapturedFKey = e.KeyCode | modifier;
@@ -3510,7 +3657,7 @@ public sealed class FunctionKeyCaptureDialog : Form
                 Keys.Alt => "Alt+",
                 _ => string.Empty
             };
-            captureLabel.Text = $"選択中: {prefix}{e.KeyCode}";
+            captureLabel.Text = UiText.Format("dialog.input_assignment.captured_key", $"{prefix}{e.KeyCode}");
             captureLabel.ForeColor = Color.Crimson;
             DialogResult = DialogResult.OK;
             Close();
@@ -3524,7 +3671,7 @@ public sealed class FunctionAssignModeDialog : Form
 
     public FunctionAssignModeDialog(string commandDisplayName, IReadOnlyList<string> currentSlots, string newSlot)
     {
-        Text = "ファンクションキー登録方法";
+        Text = UiText.Get("dialog.input_assignment.function_assignment_mode_title");
         Size = new Size(560, 280);
         MinimumSize = new Size(540, 260);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3550,7 +3697,7 @@ public sealed class FunctionAssignModeDialog : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font(Font.SystemFontName, 10F),
-            Text = $"対象: {commandDisplayName}\r\n現在: {string.Join(", ", currentSlots)}\r\n新規: {newSlot}\r\n\r\n既存スロットを残して追加するか、置き換えるかを選択してください。"
+            Text = UiText.Format("dialog.input_assignment.function_assignment_mode_prompt", commandDisplayName, string.Join(", ", currentSlots), newSlot)
         }, 0, 0);
 
         layout.Controls.Add(new Label
@@ -3558,13 +3705,13 @@ public sealed class FunctionAssignModeDialog : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Color.DimGray,
-            Text = "追加: 既存スロットを維持 / 置換: 新規スロットのみ残す"
+            Text = UiText.Get("dialog.input_assignment.function_assignment_mode_note")
         }, 0, 1);
 
         var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
-        var cancel = new Button { Text = "キャンセル", Width = 112, Height = 32 };
-        var replace = new Button { Text = "置き換える", Width = 112, Height = 32 };
-        var add = new Button { Text = "追加する", Width = 112, Height = 32 };
+        var cancel = new Button { Text = UiText.Get("dialog.input_assignment.cancel"), Width = 112, Height = 32 };
+        var replace = new Button { Text = UiText.Get("dialog.input_assignment.replace"), Width = 112, Height = 32 };
+        var add = new Button { Text = UiText.Get("dialog.input_assignment.add"), Width = 112, Height = 32 };
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         replace.Click += (_, _) => { SelectedMode = "replace"; DialogResult = DialogResult.OK; Close(); };
         add.Click += (_, _) => { SelectedMode = "add"; DialogResult = DialogResult.OK; Close(); };
@@ -3583,7 +3730,7 @@ public sealed class AssignmentConflictDialog : Form
         string assignedFeatureName,
         string assignedFeatureDescription,
         bool showOverwrite = true,
-        string overwriteText = "上書きする")
+        string overwriteText = "")
     {
         Text = title;
         Size = new Size(560, 300);
@@ -3611,7 +3758,7 @@ public sealed class AssignmentConflictDialog : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font(Font.SystemFontName, 10F),
-            Text = $"{message}\r\n\r\n現在の割り当て: {assignedFeatureName}\r\n説明: {assignedFeatureDescription}"
+            Text = UiText.Format("dialog.input_assignment.conflict_detail", message, assignedFeatureName, assignedFeatureDescription)
         };
         layout.Controls.Add(messageLabel, 0, 0);
 
@@ -3621,7 +3768,7 @@ public sealed class AssignmentConflictDialog : Form
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Color.DimGray,
             Font = new Font(Font.SystemFontName, 9.5F),
-            Text = showOverwrite ? "このまま適用すると現在の割り当ては置き換わります。" : "解除を実行すると現在の割り当ては外れます。"
+            Text = UiText.Get(showOverwrite ? "dialog.input_assignment.conflict_overwrite_note" : "dialog.input_assignment.conflict_remove_note")
         };
         layout.Controls.Add(noteLabel, 0, 1);
 
@@ -3631,17 +3778,17 @@ public sealed class AssignmentConflictDialog : Form
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false
         };
-        var cancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Width = 112, Height = 32 };
+        var cancel = new Button { Text = UiText.Get("dialog.input_assignment.cancel"), DialogResult = DialogResult.Cancel, Width = 112, Height = 32 };
         buttonPanel.Controls.Add(cancel);
         if (showOverwrite)
         {
-            var overwrite = new Button { Text = overwriteText, DialogResult = DialogResult.Yes, Width = 112, Height = 32 };
+            var overwrite = new Button { Text = string.IsNullOrWhiteSpace(overwriteText) ? UiText.Get("dialog.input_assignment.overwrite") : overwriteText, DialogResult = DialogResult.Yes, Width = 112, Height = 32 };
             buttonPanel.Controls.Add(overwrite);
             AcceptButton = overwrite;
         }
         else
         {
-            var apply = new Button { Text = overwriteText, DialogResult = DialogResult.Yes, Width = 112, Height = 32 };
+            var apply = new Button { Text = string.IsNullOrWhiteSpace(overwriteText) ? UiText.Get("dialog.input_assignment.overwrite") : overwriteText, DialogResult = DialogResult.Yes, Width = 112, Height = 32 };
             buttonPanel.Controls.Add(apply);
             AcceptButton = apply;
         }
@@ -3656,7 +3803,7 @@ public sealed class ShortcutInsertModeDialog : Form
 
     public ShortcutInsertModeDialog(string commandDisplayName, IReadOnlyList<string> currentKeys, string newGesture)
     {
-        Text = "ショートカット登録方法";
+        Text = UiText.Get("dialog.input_assignment.shortcut_assignment_mode_title");
         Size = new Size(560, 280);
         MinimumSize = new Size(540, 260);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3682,7 +3829,7 @@ public sealed class ShortcutInsertModeDialog : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font(Font.SystemFontName, 10F),
-            Text = $"対象: {commandDisplayName}\r\n現在: {string.Join(", ", currentKeys)}\r\n新規: {newGesture}\r\n\r\n既存キーを残して追加するか、上書きするか選択してください。"
+            Text = UiText.Format("dialog.input_assignment.shortcut_assignment_mode_prompt", commandDisplayName, string.Join(", ", currentKeys), newGesture)
         };
         layout.Controls.Add(text, 0, 0);
 
@@ -3691,13 +3838,13 @@ public sealed class ShortcutInsertModeDialog : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Color.DimGray,
-            Text = "追加: 既存キーを維持 / 上書き: 新規キーのみ残す"
+            Text = UiText.Get("dialog.input_assignment.shortcut_assignment_mode_note")
         }, 0, 1);
 
         var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
-        var cancel = new Button { Text = "キャンセル", Width = 112, Height = 32 };
-        var replace = new Button { Text = "上書きする", Width = 112, Height = 32 };
-        var add = new Button { Text = "追加する", Width = 112, Height = 32 };
+        var cancel = new Button { Text = UiText.Get("dialog.input_assignment.cancel"), Width = 112, Height = 32 };
+        var replace = new Button { Text = UiText.Get("dialog.input_assignment.overwrite"), Width = 112, Height = 32 };
+        var add = new Button { Text = UiText.Get("dialog.input_assignment.add"), Width = 112, Height = 32 };
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         replace.Click += (_, _) => { SelectedMode = "replace"; DialogResult = DialogResult.OK; Close(); };
         add.Click += (_, _) => { SelectedMode = "add"; DialogResult = DialogResult.OK; Close(); };
@@ -3715,7 +3862,7 @@ public sealed class ShortcutDeleteDialog : Form
 
     public ShortcutDeleteDialog(string commandDisplayName, IReadOnlyList<string> currentKeys)
     {
-        Text = "ショートカット削除";
+        Text = UiText.Get("dialog.input_assignment.shortcut_delete_title");
         Size = new Size(500, 340);
         MinimumSize = new Size(480, 320);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3740,7 +3887,7 @@ public sealed class ShortcutDeleteDialog : Form
         {
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
-            Text = $"対象: {commandDisplayName}\r\n削除するキーを選択するか、全削除を選んでください。"
+            Text = UiText.Format("dialog.input_assignment.shortcut_delete_prompt", commandDisplayName)
         }, 0, 0);
 
         var list = new ListBox { Dock = DockStyle.Fill };
@@ -3752,9 +3899,9 @@ public sealed class ShortcutDeleteDialog : Form
         layout.Controls.Add(list, 0, 1);
 
         var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
-        var cancel = new Button { Text = "キャンセル", Width = 112, Height = 32 };
-        var removeAll = new Button { Text = "全削除", Width = 112, Height = 32 };
-        var removeOne = new Button { Text = "選択を削除", Width = 112, Height = 32 };
+        var cancel = new Button { Text = UiText.Get("dialog.input_assignment.cancel"), Width = 112, Height = 32 };
+        var removeAll = new Button { Text = UiText.Get("dialog.input_assignment.remove_all"), Width = 112, Height = 32 };
+        var removeOne = new Button { Text = UiText.Get("dialog.input_assignment.remove_selected"), Width = 112, Height = 32 };
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         removeAll.Click += (_, _) => { DeleteAll = true; DialogResult = DialogResult.OK; Close(); };
         removeOne.Click += (_, _) =>
@@ -3784,7 +3931,7 @@ public sealed class GestureCaptureOverlay : Form
 
     public GestureCaptureOverlay(string commandName)
     {
-        Text = "マウスジェスチャーの入力";
+        Text = UiText.Get("dialog.input_assignment.gesture_capture_title");
         Size = new Size(740, 420);
         MinimumSize = new Size(700, 390);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3809,7 +3956,7 @@ public sealed class GestureCaptureOverlay : Form
 
         var statusLabel = new Label
         {
-            Text = $"マウスジェスチャーの入力\r\n\r\n対象: {commandName}\r\n\r\n右ボタンを押したままドラッグしてください。\r\n例: 左 / 右 / 上 / 下 / 上下",
+            Text = UiText.Format("dialog.input_assignment.gesture_capture_prompt", commandName),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 11F),
@@ -3819,7 +3966,7 @@ public sealed class GestureCaptureOverlay : Form
 
         _gestureLabel = new Label
         {
-            Text = "(右ドラッグを開始してください)",
+            Text = UiText.Get("dialog.input_assignment.start_right_drag"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 17F, FontStyle.Bold),
@@ -3829,7 +3976,7 @@ public sealed class GestureCaptureOverlay : Form
 
         var helpLabel = new Label
         {
-            Text = "Esc: キャンセル、Delete / Backspace: 割り当て解除",
+            Text = UiText.Get("dialog.input_assignment.gesture_capture_help"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font.SystemFontName, 9.5F),
@@ -3872,7 +4019,7 @@ public sealed class GestureCaptureOverlay : Form
 
         _recognizer.Begin(PointToClient(Cursor.Position));
         _isRightDragging = true;
-        _gestureLabel.Text = "右ドラッグ中...";
+        _gestureLabel.Text = UiText.Get("dialog.input_assignment.right_dragging");
         _gestureLabel.ForeColor = Color.Crimson;
     }
 
@@ -3887,7 +4034,7 @@ public sealed class GestureCaptureOverlay : Form
         string text = _recognizer.GestureText;
         if (!string.IsNullOrEmpty(text))
         {
-            _gestureLabel.Text = $"入力: {text}";
+            _gestureLabel.Text = UiText.Format("dialog.input_assignment.gesture_input", text);
         }
     }
 
@@ -3908,7 +4055,7 @@ public sealed class GestureCaptureOverlay : Form
             return;
         }
 
-        _gestureLabel.Text = "(右ドラッグを開始してください)";
+        _gestureLabel.Text = UiText.Get("dialog.input_assignment.start_right_drag");
         _gestureLabel.ForeColor = Color.DarkBlue;
     }
 }

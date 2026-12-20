@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 using MidFD.Commands;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -19,7 +20,7 @@ public sealed class CommandListDialog : Form
         ArgumentNullException.ThrowIfNull(commands);
         _commands = commands.ToArray();
 
-        Text = "コマンド一覧";
+        Text = UiText.Get("dialog.command_list.title");
         Size = new Size(980, 560);
         MinimumSize = new Size(760, 420);
         StartPosition = FormStartPosition.CenterParent;
@@ -46,7 +47,7 @@ public sealed class CommandListDialog : Form
         var descriptionLabel = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "登録済みコマンドをカテゴリ別に表示します。検索は全カテゴリを対象にします。",
+            Text = UiText.Get("dialog.command_list.description"),
             TextAlign = ContentAlignment.MiddleLeft,
             Margin = new Padding(0)
         };
@@ -64,14 +65,14 @@ public sealed class CommandListDialog : Form
         var searchLabel = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "全カテゴリ検索",
+            Text = UiText.Get("dialog.command_list.search_all_categories"),
             TextAlign = ContentAlignment.MiddleLeft,
             Margin = new Padding(0)
         };
         _searchBox = new TextBox
         {
             Dock = DockStyle.Fill,
-            AccessibleName = "全カテゴリ検索",
+            AccessibleName = UiText.Get("dialog.command_list.search_all_categories"),
             Margin = new Padding(0, 3, 0, 3)
         };
         searchLayout.Controls.Add(searchLabel, 0, 0);
@@ -83,17 +84,16 @@ public sealed class CommandListDialog : Form
             Dock = DockStyle.Fill,
             Margin = new Padding(0)
         };
-        foreach (string category in _commands
-                     .Select(static command => command.Category)
-                     .Where(static category => !string.IsNullOrWhiteSpace(category))
-                     .Distinct(StringComparer.Ordinal)
-                     .Order(StringComparer.Ordinal))
+        foreach (IGrouping<string, CommandDefinition> category in _commands
+                     .Where(static command => !string.IsNullOrWhiteSpace(command.Category))
+                     .GroupBy(static command => command.Category, StringComparer.Ordinal)
+                     .OrderBy(static group => group.Key, StringComparer.Ordinal))
         {
-            _categoryTabs.TabPages.Add(new TabPage(category) { Tag = category });
+            _categoryTabs.TabPages.Add(new TabPage(CommandLocalization.ResolveCategory(category.First())) { Tag = category.Key });
         }
         if (_categoryTabs.TabPages.Count == 0)
         {
-            _categoryTabs.TabPages.Add(new TabPage("その他") { Tag = "その他" });
+            _categoryTabs.TabPages.Add(new TabPage(UiText.Get("dialog.command_list.other_category")) { Tag = "その他" });
         }
         rootLayout.Controls.Add(_categoryTabs, 0, 2);
 
@@ -110,7 +110,10 @@ public sealed class CommandListDialog : Form
             ColumnHeadersHeight = 28,
             MultiSelect = false,
             SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            AllowUserToResizeColumns = true,
             AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
+            ScrollBars = ScrollBars.Both,
+            ShowCellToolTips = true,
             AutoGenerateColumns = false,
             EditMode = DataGridViewEditMode.EditProgrammatically,
             StandardTab = true,
@@ -123,13 +126,13 @@ public sealed class CommandListDialog : Form
         _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Color.FromArgb(31, 78, 121);
         _grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = Color.White;
         _grid.ColumnHeadersDefaultCellStyle.Font = new Font(_grid.Font, FontStyle.Bold);
-        AddTextColumn("カテゴリ", "Category", 118);
-        AddTextColumn("表示名", "DisplayName", 180);
-        AddTextColumn("スコープ", "Scope", 90);
-        AddTextColumn("説明", "Description", 310);
-        AddTextColumn("カスタマイズ可", "Customizable", 110);
-        AddTextColumn("注意操作", "Caution", 90);
-        AddTextColumn("ID", "Id", 240);
+        AddTextColumn(UiText.Get("dialog.command_list.column_category"), "Category", 150, 130);
+        AddTextColumn(UiText.Get("dialog.command_list.column_display_name"), "DisplayName", 190, 165);
+        AddTextColumn(UiText.Get("dialog.command_list.column_scope"), "Scope", 76, 65);
+        AddTextColumn(UiText.Get("dialog.command_list.column_description"), "Description", 320, 250);
+        AddTextColumn(UiText.Get("dialog.command_list.column_customizable"), "Customizable", 132, 110);
+        AddTextColumn(UiText.Get("dialog.command_list.column_caution"), "Caution", 88, 72);
+        AddTextColumn("ID", "Id", 190, 140);
         rootLayout.Controls.Add(_grid, 0, 3);
 
         var bottomPanel = new Panel
@@ -141,7 +144,7 @@ public sealed class CommandListDialog : Form
 
         var closeButton = new Button
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.command_list.close"),
             DialogResult = DialogResult.Cancel,
             Width = 100,
             Height = 30,
@@ -170,13 +173,15 @@ public sealed class CommandListDialog : Form
         RefreshRows();
     }
 
-    private void AddTextColumn(string header, string name, int width)
+    private void AddTextColumn(string header, string name, int preferredWidth, int minimumWidth)
     {
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
             HeaderText = header,
             Name = name,
-            Width = width,
+            Width = preferredWidth,
+            MinimumWidth = minimumWidth,
+            Resizable = DataGridViewTriState.True,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
     }
@@ -193,9 +198,7 @@ public sealed class CommandListDialog : Form
         else
         {
             filtered = filtered.Where(command =>
-                command.Id.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                command.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                command.Description.Contains(query, StringComparison.OrdinalIgnoreCase));
+                CommandLocalization.ResolveSearchTerms(command).Contains(query, StringComparison.OrdinalIgnoreCase));
         }
 
         _grid.SuspendLayout();
@@ -204,14 +207,18 @@ public sealed class CommandListDialog : Form
             _grid.Rows.Clear();
             foreach (CommandDefinition command in filtered.OrderBy(static command => command.DisplayName, StringComparer.Ordinal))
             {
-                _grid.Rows.Add(
-                    command.Category,
-                    command.DisplayName,
-                    command.Scope.ToString(),
-                    command.Description,
+                int rowIndex = _grid.Rows.Add(
+                    CommandLocalization.ResolveCategory(command),
+                    CommandLocalization.ResolveDisplayName(command),
+                    UiText.Get($"dialog.command_list.scope_{command.Scope.ToString().ToLowerInvariant()}"),
+                    CommandLocalization.ResolveDescription(command),
                     FormatBoolean(command.IsCustomizable),
                     FormatBoolean(command.IsDangerous),
                     command.Id);
+                foreach (DataGridViewCell cell in _grid.Rows[rowIndex].Cells)
+                {
+                    cell.ToolTipText = Convert.ToString(cell.Value) ?? string.Empty;
+                }
             }
         }
         finally
@@ -222,6 +229,6 @@ public sealed class CommandListDialog : Form
 
     private static string FormatBoolean(bool value)
     {
-        return value ? "はい" : "いいえ";
+        return UiText.Get(value ? "dialog.command_list.yes" : "dialog.command_list.no");
     }
 }

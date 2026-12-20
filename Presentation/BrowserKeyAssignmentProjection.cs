@@ -20,15 +20,26 @@ internal static class BrowserKeyAssignmentProjection
         string? profileValue,
         Dictionary<string, List<string>>? overrides,
         CommandRegistry registry,
-        string? legacyCommandLauncherShortcut = null)
+        string? legacyCommandLauncherShortcut = null,
+        bool enableShiftIncrementalSearch = false)
     {
         ArgumentNullException.ThrowIfNull(registry);
-        IReadOnlyDictionary<string, IReadOnlyList<string>> defaults = InputSettings.GetDefaultBrowserKeyCommandMap(profileValue);
         Dictionary<string, string> effective = BrowserCommandBindingResolver.ResolveEffectiveKeyCommandMap(
             profileValue,
             overrides,
             registry,
             legacyCommandLauncherShortcut);
+
+        return CreateRows(profileValue, registry, effective, enableShiftIncrementalSearch);
+    }
+
+    internal static IReadOnlyList<BrowserKeyAssignmentRow> CreateRows(
+        string? profileValue, CommandRegistry registry, IReadOnlyDictionary<string, string> effective,
+        bool enableShiftIncrementalSearch = false)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(effective);
+        IReadOnlyDictionary<string, IReadOnlyList<string>> defaults = InputSettings.GetDefaultBrowserKeyCommandMap(profileValue);
 
         return SortRows(effective
             .Where(pair => !string.IsNullOrWhiteSpace(pair.Key) &&
@@ -47,12 +58,17 @@ internal static class BrowserKeyAssignmentProjection
                                      InputSettings.NormalizeKeyGestureText(gesture),
                                      pair.Key,
                                      StringComparison.OrdinalIgnoreCase));
+                string state = isDefault ? "既定" : "カスタム";
+                if (enableShiftIncrementalSearch && BrowserCommandBindingResolver.IsStrictShiftLetterGesture(pair.Key))
+                {
+                    state += " (検索優先で無効)";
+                }
                 return new BrowserKeyAssignmentRow(
                     InputSettings.NormalizeKeyGestureText(pair.Key),
                     command.Id,
                     FunctionKeyProfileService.ResolveCommandDisplayText(command),
                     command.Scope.ToString(),
-                    isDefault ? "既定" : "カスタム",
+                    state,
                     command.Description);
             })
             .Where(static row => row != null)

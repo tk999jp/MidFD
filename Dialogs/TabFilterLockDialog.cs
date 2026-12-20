@@ -40,7 +40,7 @@ public sealed class TabFilterLockDialog : Form
 
     private void InitializeComponent()
     {
-        Text = "現在タブのフィルタロック";
+        Text = UiText.Get("dialog.tab_filter_lock.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -48,29 +48,29 @@ public sealed class TabFilterLockDialog : Form
         AutoScaleMode = AutoScaleMode.Font;
         ClientSize = new Size(560, 420);
 
-        _enabledCheckBox.Text = "フィルタロックを有効にする";
+        _enabledCheckBox.Text = UiText.Get("dialog.tab_filter_lock.enabled");
         _enabledCheckBox.SetBounds(16, 16, 300, 24);
 
         var extensionLabel = new Label
         {
-            Text = "対象拡張子",
+            Text = UiText.Get("dialog.tab_filter_lock.extensions"),
             AutoSize = true,
             Location = new Point(16, 54)
         };
         _extensionTextBox.SetBounds(16, 76, 520, 24);
         var extensionHelpLabel = new Label
         {
-            Text = "例: .cs;.md;.json / 空欄なら拡張子では絞り込みません",
+            Text = UiText.Get("dialog.tab_filter_lock.extensions_help"),
             AutoSize = true,
             ForeColor = SystemColors.GrayText,
             Location = new Point(16, 104)
         };
 
-        _modifiedGroupBox.Text = "更新日時";
+        _modifiedGroupBox.Text = UiText.Get("dialog.tab_filter_lock.modified_date");
         _modifiedGroupBox.SetBounds(16, 134, 520, 150);
 
         // From
-        _fromCheckBox.Text = "開始日時を指定する";
+        _fromCheckBox.Text = UiText.Get("dialog.tab_filter_lock.from_enabled");
         _fromCheckBox.SetBounds(16, 24, 200, 24);
         _fromDatePicker.Format = DateTimePickerFormat.Custom;
         _fromDatePicker.CustomFormat = "yyyy/MM/dd";
@@ -79,10 +79,10 @@ public sealed class TabFilterLockDialog : Form
         _fromTimePicker.CustomFormat = "HH:mm";
         _fromTimePicker.ShowUpDown = true;
         _fromTimePicker.SetBounds(174, 50, 80, 24);
-        var fromLabel = new Label { Text = "以降のファイル", AutoSize = true, Location = new Point(262, 54) };
+        var fromLabel = new Label { Text = UiText.Get("dialog.tab_filter_lock.from_label"), AutoSize = true, Location = new Point(262, 54) };
 
         // To
-        _toCheckBox.Text = "終了日時を指定する";
+        _toCheckBox.Text = UiText.Get("dialog.tab_filter_lock.to_enabled");
         _toCheckBox.SetBounds(16, 84, 200, 24);
         _toDatePicker.Format = DateTimePickerFormat.Custom;
         _toDatePicker.CustomFormat = "yyyy/MM/dd";
@@ -91,7 +91,7 @@ public sealed class TabFilterLockDialog : Form
         _toTimePicker.CustomFormat = "HH:mm";
         _toTimePicker.ShowUpDown = true;
         _toTimePicker.SetBounds(174, 110, 80, 24);
-        var toLabel = new Label { Text = "以前のファイル", AutoSize = true, Location = new Point(262, 114) };
+        var toLabel = new Label { Text = UiText.Get("dialog.tab_filter_lock.to_label"), AutoSize = true, Location = new Point(262, 114) };
 
         _modifiedGroupBox.Controls.AddRange(new Control[]
         {
@@ -101,11 +101,11 @@ public sealed class TabFilterLockDialog : Form
 
         _gitGroupBox.Text = "Git";
         _gitGroupBox.SetBounds(16, 294, 520, 74);
-        _gitUnignoredOnlyCheckBox.Text = "Gitで無視されていない項目のみ表示";
+        _gitUnignoredOnlyCheckBox.Text = UiText.Get("dialog.tab_filter_lock.git_unignored_only");
         _gitUnignoredOnlyCheckBox.SetBounds(16, 22, 320, 24);
         var gitHelpLabel = new Label
         {
-            Text = "Git管理下のフォルダでのみ有効です。",
+            Text = UiText.Get("dialog.tab_filter_lock.git_help"),
             AutoSize = true,
             ForeColor = SystemColors.GrayText,
             Location = new Point(36, 48)
@@ -119,11 +119,11 @@ public sealed class TabFilterLockDialog : Form
         _okButton.SetBounds(258, 380, 80, 30);
         _okButton.Click += (_, _) => Accept();
 
-        _cancelButton.Text = "キャンセル";
+        _cancelButton.Text = UiText.Get("dialog.tab_filter_lock.cancel");
         _cancelButton.SetBounds(344, 380, 80, 30);
         _cancelButton.DialogResult = DialogResult.Cancel;
 
-        _clearButton.Text = "条件をクリア";
+        _clearButton.Text = UiText.Get("dialog.tab_filter_lock.clear");
         _clearButton.SetBounds(430, 380, 106, 30);
         _clearButton.Click += (_, _) =>
         {
@@ -188,7 +188,7 @@ public sealed class TabFilterLockDialog : Form
         string extensionText = _extensionTextBox.Text.Trim();
         if (extensionText.Contains('*') || extensionText.Contains('?'))
         {
-            MessageBox.Show(this, "ワイルドカードや正規表現は今回のフィルタロックでは使えません。", "フィルタロック", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.tab_filter_lock.wildcards_not_supported"), UiText.Get("dialog.tab_filter_lock.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -210,7 +210,7 @@ public sealed class TabFilterLockDialog : Form
 
         if (from.HasValue && to.HasValue && from.Value > to.Value)
         {
-            MessageBox.Show(this, "更新日時の「以降」が「以前」より後になっています。", "フィルタロック", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.tab_filter_lock.invalid_date_range"), UiText.Get("dialog.tab_filter_lock.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 

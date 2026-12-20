@@ -30,15 +30,21 @@ public static class BreadcrumbPathModel
         if (value.StartsWith(@"\\", StringComparison.Ordinal))
         {
             string[] parts = value[2..].TrimEnd('\\', '/').Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 2)
+            if (parts.Length == 0)
             {
-                return [new BreadcrumbPathSegment(value, value, true, true)];
+                return [new BreadcrumbPathSegment(value, value, true, true, IsNavigable: false)];
             }
 
-            string shareRoot = $@"\\{parts[0]}\{parts[1]}";
+            string serverRoot = $@"\\{parts[0]}";
+            if (parts.Length == 1)
+            {
+                return [new BreadcrumbPathSegment(parts[0], serverRoot, true, true, IsNavigable: true)];
+            }
+
+            string shareRoot = $@"{serverRoot}\{parts[1]}";
             var segments = new List<BreadcrumbPathSegment>
             {
-                new(parts[0], shareRoot, true, false, IsNavigable: false),
+                new(parts[0], serverRoot, true, false, IsNavigable: true),
                 new(parts[1], shareRoot, false, parts.Length == 2)
             };
             string current = shareRoot;

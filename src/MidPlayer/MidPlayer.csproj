@@ -9,7 +9,7 @@
     <AssemblyName>MidPlayer</AssemblyName>
     <RootNamespace>MidFD</RootNamespace>
     <PlatformTarget Condition="'$(PlatformTarget)' == ''">x64</PlatformTarget>
-    <MidPlayerIncludeLibVlc Condition="'$(MidPlayerIncludeLibVlc)' == ''">true</MidPlayerIncludeLibVlc>
+    <MidPlayerIncludeFull Condition="'$(MidPlayerIncludeFull)' == ''">true</MidPlayerIncludeFull>
     <OutputPath Condition="'$(MidPlayerBuildRoot)' != ''">$(MidPlayerBuildRoot)\Standalone\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\</OutputPath>
     <IntermediateOutputPath Condition="'$(MidPlayerBuildRoot)' != ''">$(MidPlayerBuildRoot)\obj\Standalone\$(Configuration)\$(TargetFramework)\$(PlatformTarget)\$(RuntimeIdentifier)\</IntermediateOutputPath>
     <AppendTargetFrameworkToOutputPath Condition="'$(MidPlayerBuildRoot)' != ''">false</AppendTargetFrameworkToOutputPath>
@@ -22,6 +22,11 @@
     <Compile Include="ImageViewerIpcClient.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="AssemblyForwarders.cs" />
+    <Content Include="../../Localization/Lang/*.json"
+             Link="Lang/%(Filename)%(Extension)"
+             TargetPath="Lang\%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -29,8 +34,12 @@
       <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
       <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
     </ProjectReference>
+    <ProjectReference Include="MidPlayer.Playback.csproj">
+      <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
+      <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
+    </ProjectReference>
     <ProjectReference Include="MidPlayer.Full.csproj"
-                      Condition="'$(MidPlayerIncludeLibVlc)' == 'true'">
+                      Condition="'$(MidPlayerIncludeFull)' == 'true'">
       <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
       <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
     </ProjectReference>

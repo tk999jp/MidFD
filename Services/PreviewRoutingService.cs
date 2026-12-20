@@ -15,9 +15,6 @@ public static class PreviewRoutingService
         return Route(path, rawKind);
     }
 
-    public static PreviewRoutingResult Route(string path, string? videoToolDirectory)
-        => Route(path);
-
     public static PreviewRoutingResult Route(string path, PreviewKind rawKind)
     {
         return new PreviewRoutingResult
@@ -27,7 +24,4 @@ public static class PreviewRoutingService
             Reason = "default-mapping"
         };
     }
-
-    public static PreviewRoutingResult Route(string path, PreviewKind rawKind, string? videoToolDirectory)
-        => Route(path, rawKind);
 }

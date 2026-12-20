@@ -304,13 +304,28 @@ namespace MidFD.Services
                 string fileName = fileNames[i];
                 string destPath = Path.Combine(targetDir, fileName);
 
-                bool destExists = File.Exists(destPath) || Directory.Exists(destPath);
-                if (destExists)
+                ObjectProbeResult destProbe = VerifiedFileSystemOperations.Probe(destPath);
+                if (destProbe.Presence == ObjectPresence.Unknown)
                 {
-                    if (Directory.Exists(destPath))
+                    failureCount++;
+                    LogService.Warn($"[OutlookDrop] Destination state is unknown: {destPath} ({destProbe.ErrorMessage})");
+                    showCopyFailure(fileName, new IOException(destProbe.ErrorMessage ?? $"保存先の状態を確認できません: {destPath}"));
+                    continue;
+                }
+
+                DestinationExpectation destExpectation;
+                if (destProbe.Presence == ObjectPresence.Present && destProbe.Stamp is { } existingStamp)
+                {
+                    if (existingStamp.IsDirectory)
                     {
                         failureCount++;
                         showTypeMismatch(destPath);
+                        continue;
+                    }
+                    if (existingStamp.IsReparsePoint)
+                    {
+                        failureCount++;
+                        showCopyFailure(fileName, new IOException($"再解析ポイントの既存ファイルは安全な置換方式を保証できません: {destPath}"));
                         continue;
                     }
 
@@ -327,11 +342,17 @@ namespace MidFD.Services
                         LogService.Info($"[OutlookDrop] Skipped file: {fileName}");
                         continue;
                     }
+                    destExpectation = DestinationExpectation.ExpectExisting(destPath, existingStamp, replaceApproved: true);
+                }
+                else
+                {
+                    destExpectation = DestinationExpectation.ExpectMissing(destPath);
                 }
 
                 string temporaryPath = Path.Combine(
                     targetDir,
                     $".midfd-outlook-attachment-{Guid.NewGuid():N}.tmp");
+                VerifiedObjectStamp? temporaryStamp = null;
                 bool ownsTemporaryFile = false;
                 try
                 {
@@ -342,6 +363,7 @@ namespace MidFD.Services
                         FileAccess.Write,
                         FileShare.None))
                     {
+                        temporaryStamp = VerifiedFileSystemOperations.CaptureFromHandle(temporaryFile.SafeFileHandle, temporaryPath);
                         ownsTemporaryFile = true;
                     }
 
@@ -359,7 +381,26 @@ namespace MidFD.Services
                     }
 
                     cancellationToken.ThrowIfCancellationRequested();
-                    PromoteTemporaryAttachment(temporaryPath, destPath, destExists);
+                    if (temporaryStamp is not { } preparedStamp)
+                    {
+                        throw new IOException($"一時添付ファイルの所有権identityを確認できません: {temporaryPath}");
+                    }
+
+                    CommitPreparedResult commit = VerifiedFileSystemOperations.CommitPrepared(
+                        temporaryPath,
+                        preparedStamp,
+                        destExpectation,
+                        cancellationToken);
+                    if (commit.State == MidFD.Runtime.TransferItemExecutionState.Uncertain)
+                    {
+                        ownsTemporaryFile = false;
+                        throw new IOException($"添付ファイルの確定状態が不明なため残存一時ファイルを保持しました: {destPath} — {commit.ErrorMessage}");
+                    }
+                    if (commit.State != MidFD.Runtime.TransferItemExecutionState.DestinationCommitted)
+                    {
+                        ownsTemporaryFile = false;
+                        throw new IOException(commit.ErrorMessage ?? $"添付ファイルの確定に失敗しました ({commit.State}): {destPath}");
+                    }
                     ownsTemporaryFile = false;
                     successCount++;
                     savedFileNames.Add(fileName);
@@ -382,7 +423,7 @@ namespace MidFD.Services
                 {
                     if (ownsTemporaryFile)
                     {
-                        TryDeleteTemporaryAttachment(temporaryPath);
+                        VerifiedFileSystemOperations.TryDeleteOwned(temporaryPath, temporaryStamp);
                     }
                 }
             }

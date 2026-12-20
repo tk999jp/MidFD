@@ -5,6 +5,7 @@ using System.Text;
 using MidFD.Configuration;
 using MidFD.Helpers;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Presentation;
 
@@ -128,7 +129,7 @@ internal static class BrowserTabNavigationProjection
                 .ToArray();
             result.Add(new BrowserTabNavigationCategoryItem(
                 category.Id,
-                string.IsNullOrWhiteSpace(category.DisplayName) ? "既定" : category.DisplayName,
+                BrowserTabPresentationHelper.ResolveCategoryDisplayName(category),
                 BrowserTabPresentationHelper.BuildCategoryToolTip(category),
                 projectedTabs,
                 SearchChild: categorySearchChild,
@@ -140,8 +141,8 @@ internal static class BrowserTabNavigationProjection
         {
             result.Add(new BrowserTabNavigationCategoryItem(
                 BrowserTabStrip.ManageCategoriesEntryId,
-                "＋カテゴリ",
-                "新しいカテゴリを追加します。",
+                UiText.Get("browser.tabs.addCategory"),
+                UiText.Get("browser.tabs.addCategory.tooltip"),
                 Array.Empty<BrowserTabStripItem>(),
                 BrowserTabStripCategoryItemKind.ManageEntry));
         }

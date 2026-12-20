@@ -177,24 +177,30 @@ public static class LargeFileLineReaderService
         int count,
         Encoding encoding,
         CancellationToken token,
-        int maxLineReadBytes = int.MaxValue)
+        int maxLineReadBytes = int.MaxValue,
+        bool requireFullLineRead = false)
     {
         return await Task.Run(() =>
         {
             var lines = new List<string>();
             if (state.LineOffsets.Count == 0) return lines;
 
-            int endLine = Math.Min(startLine + count, state.LineOffsets.Count);
+            int safeStart = Math.Max(0, startLine);
+            int safeCount = Math.Max(0, count);
+            int endLine = (int)Math.Min((long)safeStart + safeCount, state.LineOffsets.Count);
             using var fs = new FileStream(state.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
 
-            for (int i = startLine; i < endLine; i++)
+            for (int i = safeStart; i < endLine; i++)
             {
                 token.ThrowIfCancellationRequested();
 
                 long startOffset = state.LineOffsets[i];
                 long nextOffset = (i + 1 < state.LineOffsets.Count) ? state.LineOffsets[i + 1] : state.TotalBytes;
-                int lineByteLen = (int)(nextOffset - startOffset);
-                if (maxLineReadBytes > 0 && lineByteLen > maxLineReadBytes)
+                long lineByteLenLong = nextOffset - startOffset;
+                if (!requireFullLineRead && maxLineReadBytes > 0 && lineByteLenLong > maxLineReadBytes) lineByteLenLong = maxLineReadBytes;
+                if (lineByteLenLong > int.MaxValue) throw new IOException($"Line byte length exceeds supported allocation limit: {lineByteLenLong}");
+                int lineByteLen = (int)lineByteLenLong;
+                if (!requireFullLineRead && maxLineReadBytes > 0 && lineByteLen > maxLineReadBytes)
                 {
                     lineByteLen = maxLineReadBytes;
                 }
@@ -208,6 +214,11 @@ public static class LargeFileLineReaderService
                 byte[] lineBuf = new byte[lineByteLen];
                 fs.Seek(startOffset, SeekOrigin.Begin);
                 int bytesRead = ReadFully(fs, lineBuf, lineByteLen);
+                if (requireFullLineRead && bytesRead < lineByteLen)
+                {
+                    throw new IOException(
+                        $"元ファイルが保存中に変更されたため保存を中止しました。読み取り予定 {lineByteLen:N0} バイトに対し {bytesRead:N0} バイトしか読み取れませんでした。");
+                }
                 if (bytesRead < lineBuf.Length)
                 {
                     Array.Resize(ref lineBuf, bytesRead);

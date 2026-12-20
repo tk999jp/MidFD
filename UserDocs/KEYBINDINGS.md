@@ -1,5 +1,7 @@
 # キーバインド
 
+[English](en/KEYBINDINGS.md) · [トップ](../README.md)
+
 MidFDの主なキー操作です。Browser画面のkeybindは設定から変更できます。Viewerや各Dialogには、それぞれ固有のkey契約があります。
 
 ## 操作方式
@@ -78,7 +80,7 @@ Functionバーは、操作方式（profile）・modifier・slotごとに個別�
 
 FilterとSearchはdialog内の別pageで、draftを共有しません。Searchはfilenameに初期focusし、`Tab`でcontentへ移動します。`Ctrl+G`は既定未割当です。`Alt+F`はFilter filename、`Alt+S`はSearch filename、`Alt+C`はSearch content、`Alt+N`はactive pageのfilename、`Alt+E`はactive pageの拡張子欄へfocusします。`Enter`でactive pageを実行し、`Esc`でdialogを閉じます。
 
-SearchのRegex checkboxは入力済みfilename/contentの両方へ適用します。filenameとcontentのcase-sensitive設定は独立しています。拡張子は`cs, md, txt`のように指定でき、カンマ、セミコロン、空白、tab、改行で区切れます。内容検索の文字コードはAuto／UTF-8／Shift_JIS／UTF-16 LE／UTF-16 BEから選べます。AutoはUTF-8とBOM付きUTF-16を扱い、Shift_JISを自動推定しません。正規表現の詳細は[USER_GUIDE.md](USER_GUIDE.md)を参照してください。
+SearchのRegex checkboxは入力済みfilename/contentの両方へ適用します。filenameとcontentのcase-sensitive設定は独立しています。拡張子は`cs, md, txt`のように指定でき、カンマ、セミコロン、空白、tab、改行で区切れます。内容検索の文字コードはAuto／UTF-8／Shift_JIS／UTF-16 LE／UTF-16 BE／Windows-1252／Windows-1251／GBK／GB18030／Big5／CP949から選べます。AutoはUTF-8とBOM付きUTF-16を扱い、Shift_JISを自動推定しません。正規表現の詳細は[USER_GUIDE.md](USER_GUIDE.md)を参照してください。
 
 ### 検索結果の操作
 
@@ -106,6 +108,19 @@ PreviewからViewerの`Enter`／`Esc`で同じ検索結果へ戻り、選択file
 
 検索中も到着済み内容hitはPreviewできます。通常完了後、またはpartial終端snapshot確定後は、MainForm Function Barの**Output**または`Ctrl+Shift+O`から一覧をUTF-8 BOMなしの一時fileへ出力し、設定済み外部Editorで開けます。通常完了では全snapshotを、partial結果では受理済みhitと不完全理由を出力し、record除外がある場合は除外件数も出力します。record除外による0件のpartial snapshotも除外情報を出力できます。Editor未設定時は既存方針でnotepadを使用します。名前検索はfull path、内容検索は`fullPath:line:column:lineText`形式です。
 
+### インクリメンタルサーチ
+
+| 操作 | キー |
+|---|---|
+| インクリメンタルサーチ（@ キー方式） | `@` の後に検索文字を入力（Browser一覧focus時、複数文字・同一文字巡回・空待機無期限・非空約3秒自動終了） |
+| インクリメンタルサーチ（Shift＋英字方式） | `Shift+A〜Z`（検索優先時）、`@` で通常コマンド優先と切替 |
+
+FD系の @ キー検索と卓駆★を意識した Shift＋英字検索が由来です。検索方式は操作Profileとは独立し、卓駆★の全操作との互換性を意味しません。設定場所は [PROFILES.md](PROFILES.md) を参照してください。
+
+「@ キー」方式ではBrowser一覧focus時に`@`を押すとインクリメンタルサーチ待機を開始し、ヘッダー下端の境界罫線上に`@ Search : 文字入力待ち`と表示します。続いて入力した表示可能な文字（英数字・記号・空白を含む複数文字）で現在一覧の表示順を大文字・小文字を区別せずに前方一致検索し、同じ文字を連続入力すると一致項目の巡回（wrap）を行います。`..`は対象外で、Filter／Mark／sortは変更しません。`Backspace`で末尾文字を削除して再検索できます。空の待機中は時間制限がなく、1文字以上入力した後は最終入力（`Backspace`含む）から約3秒経過すると自動終了して通常操作へ戻ります（`Backspace`で空へ戻った場合も再び無期限待機になります）。検索有効中の`Enter`／`Esc`は検索だけを終了します。
+
+「Shift＋英字」方式ではBrowser一覧にフォーカスがある状態でShift+A〜Zを入力して前方一致・巡回検索し、Shiftを離すと検索を終了します。約1秒以上間隔が空くと次の入力で検索文字列をやり直します。@ は検索優先（Shift: 検索）と通常コマンド優先（Shift: コマンド）を切り替え、次の @ まで保持します。JIS配列・US配列・AltGrを含むキーボードレイアウトを問わず `@` の入力に対応します。この方式の @ は検索開始キーではありません。Shift+Tなどは通常コマンド優先時に元の割り当てで動作します。メニュー等の別入口は維持されます。再帰検索はCtrl+F / F7を使用します。
+
 ## file・folder操作
 
 | 操作 | キー |
@@ -117,6 +132,8 @@ PreviewからViewerの`Enter`／`Esc`で同じ検索結果へ戻り、選択file
 | 外部editor | E |
 | copy Dialog | C / F3 |
 | move Dialog | M |
+| コピー・移動管理 | Shift+T（既定） |
+| MarkをZIP化してclipboardへcopy | Ctrl+Shift+M |
 | 名前変更／複数対象のBatch Rename | R |
 | 削除 | D / Delete |
 | 新規folder | K |
@@ -132,6 +149,8 @@ PreviewからViewerの`Enter`／`Esc`で同じ検索結果へ戻り、選択file
 | Redo | Ctrl+Y / Alt+Y |
 
 複数directoryの「新しいtabで開く」が成功すると、ひとまとまりのUndo／Redo操作として記録され、対応するfile操作と共通の時系列履歴に入ります。
+
+通常C／Mは宛先確定後に即時実行します。管理登録はBrowser右クリック・Manager新規登録・ManagerへのD&Dを使い、Shift+C／Shift+Mは専用の登録キーではありません。転送中のEscは安全停止後に中止／続行を確認します（BrowserのFilter／Mark解除や他の入力画面固有のEscが優先されます）。登録画面のEscは未確定編集から戻る操作で、転送停止には接続しません。Shift＋英字方式で検索優先の場合は @ で通常コマンド優先に切り替えて Shift+T を使うか、メニューから開いてください。
 
 ### 削除確認DialogのAlt+Y
 
@@ -182,6 +201,8 @@ PreviewからViewerの`Enter`／`Esc`で同じ検索結果へ戻り、選択file
 | Command一覧 | F12（MidFD標準） |
 | system情報 | I |
 
+Windowsシェルメニュー、「ショートカットを作成」、「プレイリストに追加」の対象と条件は [USER_GUIDE.md](USER_GUIDE.md) を参照してください。
+
 ## tab・category
 
 | 操作 | キー |
@@ -206,11 +227,12 @@ ContextMenuのdirectory項目では「新しいtabで開く」を選べます。
 
 Workspace Snapshotのshortcutはありません。Fullでは既定有効で、設定または基本セットアップから個別に有効／無効を変更できます。有効時はtabの右クリックmenuから「現在のWorkspaceをスナップショット保存...」を選べます。右クリックしたtabへ切り替えず、現在のWorkspace全体を保存します。
 
+通常tabは縦型で別カテゴリ・Group・tab行へ、横型で別カテゴリ見出しへD&Dできます。既存tab状態を保持し、検索結果など移動できない状態があります。
+
 ## 表示mode
 
 | 操作 | キー |
 |---|---|
-| 頭文字ジャンプ | `@`の後に1文字入力（Browser一覧focus時） |
 | file名のみ | Standard: Ctrl+1 / Ctrl+NumPad1。FDCompatibleではCtrl+1／Ctrl+NumPad1がDrive Aの既定キー |
 | file名＋size | Standard: Ctrl+2 / Ctrl+NumPad2。FDCompatibleではCtrl+2／Ctrl+NumPad2がDrive Bの既定キー |
 | file名＋size＋更新日時 | Standard: Ctrl+3 / Ctrl+NumPad3。FDCompatibleではCtrl+3／Ctrl+NumPad3がDrive Cの既定キー |
@@ -225,8 +247,6 @@ WinFD公式helpは`1〜9`を列数変更、`Ctrl+1〜9`をDrive A〜Iへの直�
 ## Drive A〜Z
 
 FDCompatible profileではCtrl+1〜9とCtrl+NumPad1〜9でDrive A〜Iへ移動します。Drive commandは`A:`〜`Z:`をMidFDの既存navigation経路へ渡すため、最終訪問directoryがあればそこへ、なければdrive rootへ解決します。これはMidFD側のnavigation動作です。A〜Zは「入力割り当て」の「機能別」または「キー別」から割り当てできます。J〜Zに既定キーはありません。
-
-Browser一覧focus時に`@`を押すとone-shot待機を開始します。次に入力した表示可能な1文字で現在一覧の表示順を大文字・小文字を区別せずに検索し、matchした場合だけcursorを移動して、その時点でジャンプ待機を終了します。`..`は対象外です。Filter／Mark／sortは変更しません。文字入力前のEnter／Escはcommandを実行せず、ジャンプ待機だけを終了します。複数文字で名前を探す場合は`Ctrl+F` / `F7`のSearchを使います。
 
 ## Viewer共通
 
@@ -248,11 +268,11 @@ Browser一覧focus時に`@`を押すとone-shot待機を開始します。次に
 | 全選択 | Ctrl+A |
 | copy | Ctrl+C |
 | 閉じる | Esc |
-| 文字コード切替（Text） | L |
+| 文字コード循環切替（Text: Auto→UTF-8→Shift_JIS） | L |
 | 折り返し切替（Text） | W |
 
 LargeText Viewerでは、大容量file向けの表示経路を使います。通常選択、Shift+click範囲選択、Ctrl+A、Ctrl+Cに対応します。
-TextのStatusStripには`[L:文字コード]`と`[W:折り返し]`が表示されます。LはAuto→UTF-8→Shift_JISを切り替えます。LargeTextは検出文字コード・行・hitを表示します。BrowserのL（Logdsk）やCtrl+L（パス入力）とは別のViewer操作です。
+TextのStatusStripには`[L:文字コード]`と`[W:折り返し]`が表示されます。`L`は既存のAuto→UTF-8→Shift_JISの3種類循環で切り替えます。11種類（Auto／UTF-8／Shift_JIS／UTF-16 LE／UTF-16 BE／Windows-1252／Windows-1251／GBK／GB18030／Big5／CP949）を明示的に選ぶ場合は、テキスト表示領域の右クリックメニュー「文字コードの選択」から開くdialogを使用します。LargeTextは検出文字コード・行・hitを表示します。BrowserのL（Logdsk）やCtrl+L（パス入力）とは別のViewer操作です。
 
 ## 画像Viewer
 
@@ -275,7 +295,9 @@ Hosted画像ViewerではStatusStripの「固定: OFF（追従）／固定: ON」
 | Ctrl+Enter（単一画像） | 通常画像とSusie対応画像を、既存の「再生モードで開く」routeでMidPlayerの固定ONとして開きます。 |
 | Enter（動画） | 内蔵MidPlayerで再生。PreviewFollowから始まり、再生中／一時停止中は自動で表示を固定します。 |
 | Ctrl+Enter（動画） | 既存の動画再生routeで内蔵MidPlayerを開きます。保存済みの旧外部再生設定値にかかわらず、動画はPreviewFollowから始まります。 |
-| Enter／Ctrl+Enter（対応音声） | ffplayで外部再生します。ffplay未検出時はWindowsの関連付けを使います。 |
+| Enter（内蔵対象の音楽・MIDI・CUE） | 内蔵MidPlayerで再生します。 |
+| Enter（内蔵対象外の対応音声） | Windowsの関連付けで開きます。 |
+| Ctrl+Enter（音声・MIDI・CUE） | 未割当です。 |
 
 旧`VideoEnterPlaysExternal`設定は保存済み設定の互換用に読み書きされますが、動画Enterの動作は切り替えません。通常動画はEnter／Ctrl+Enterで内蔵MidPlayerを開きます。Browserの`V`は内容probeによる明示Previewで、通常動画はBinary表示です。Windows関連付け起動はBrowserの`Z`を使います。
 
@@ -290,9 +312,17 @@ pluginの登録・検査、bitness別runtime、decoder選択は[PROFILES.md](PRO
 | 一時停止／再開 | Space |
 | 固定ONで再生中／一時停止中の動画を設定秒数戻す／進める | ← / → |
 | 固定ONで再生中／一時停止中の動画の音量を5%下げる／上げる | ↓ / ↑ |
+| 動画再生中／一時停止中の対応速度を上げる／下げる | Ctrl+↑ / Ctrl+↓ |
+| 再生コントロール・進捗欄上の音量調整 | マウスホイール（1ノッチ5%、速度リスト展開中を除く） |
 | 固定OFF中にBrowser選択を移動（動画再生中を含む） | ← / → / ↑ / ↓ |
 
 動画は常に選択追従表示（PreviewFollow）で開き、再生中／一時停止中は自動で表示を固定します。停止／終了／ErrorではPreviewFollowへ戻ります。保存済みの画像表示設定や「再生モードで開く」の要求は動画の開始状態を変えず、Close／Hide後の再OpenもPreviewFollowから始まります。画像Viewerは保存済み既定modeまたは明示Open modeを使い、Hosted動画のlock buttonで固定ON／OFFを手動切替できます。固定ON中の矢印は動画seek／音量、固定OFFへ手動解除した後の矢印は動画再生中でもBrowser選択を移動します。動画中は再生・停止・skip button、seek／volume、速度controlにfocusがあってもSpace／矢印を現在modeの操作へ使います。focus中buttonのSpaceではbuttonを実行しません。メニュー、編集欄、開いた速度リストではその操作を優先します。
+
+速度変更は対応する動画の再生中／一時停止中に利用できます。メニュー、入力欄、Playlist入力、速度リスト展開中はその入力を優先します。
+
+## 音楽／MIDI Playback
+
+再生画面のSpaceで一時停止／再開、再生・停止・前後移動・seek・音量等は再生メニュー／下部操作欄から利用できます。適用できる操作はメディア・音源によって異なります。EQ／DSP／VIS／LISTは下部の直接ボタンとメニューから選択できます。開いたメニューや編集欄では、その操作が優先されます。VISのEscはまずポップアップを閉じます。
 
 ## 標準Functionキー
 

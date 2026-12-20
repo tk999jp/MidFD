@@ -30,13 +30,13 @@ namespace MidFD.Helpers
         /// <summary>
         /// フォントに基づき各種パネルの高さを計算する。
         /// </summary>
-        public static HeaderMetrics CalculateMetrics(Font font, int padding = 4)
+        public static HeaderMetrics CalculateMetrics(Font font, int padding = 4, int separatorHeight = 1)
         {
             int lineHeight = GetMeasuredLineHeight(font, padding);
 
-            // 3段目〜4段目 (topPanel): Path, Name の2行
+            // 3段目〜4段目 (topPanel): Path, Name の2行 + 境界領域 (sepAfterRow4)
             int topPanelRowCount = 2;
-            int topPanelSeparatorCount = 1; // sepAfterRow4 (一覧領域との境界) のみ維持
+            int topPanelSeparatorCount = Math.Max(1, separatorHeight);
             int topPanelHeight = (lineHeight * topPanelRowCount) + topPanelSeparatorCount;
 
             return new HeaderMetrics

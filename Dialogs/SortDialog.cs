@@ -3,6 +3,8 @@ using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 
+using MidFD.Services;
+
 namespace MidFD.Dialogs;
 
 public static class SortDialog
@@ -23,7 +25,7 @@ public static class SortDialog
         {
             ClientSize = new Size(420, 290),
             FormBorderStyle = FormBorderStyle.FixedDialog,
-            Text = "Sort",
+            Text = UiText.Get("dialog.sort.title"),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = false,
@@ -33,7 +35,7 @@ public static class SortDialog
 
         Label lblHeader = new()
         {
-            Text = "ソート条件を選択して下さい",
+            Text = UiText.Get("dialog.sort.choose_criteria"),
             TextAlign = ContentAlignment.MiddleCenter,
             Dock = DockStyle.Top,
             Height = 40,
@@ -44,7 +46,7 @@ public static class SortDialog
         int outerMargin = 12;
         GroupBox grpKind = new()
         {
-            Text = "条件",
+            Text = UiText.Get("dialog.sort.criteria"),
             Left = outerMargin,
             Top = lblHeader.Bottom + 12,
             Width = 240,
@@ -52,15 +54,15 @@ public static class SortDialog
             Font = new Font("Meiryo UI", 9F)
         };
 
-        RadioButton rbName = new() { Text = "名前(&N)", Left = 12, Top = 24, Width = 100, AutoSize = true };
-        RadioButton rbExt = new() { Text = "拡張子(&E)", Left = 120, Top = 24, Width = 100, AutoSize = true };
-        RadioButton rbSize = new() { Text = "サイズ(&S)", Left = 12, Top = 56, Width = 100, AutoSize = true };
-        RadioButton rbDate = new() { Text = "日時(&T)", Left = 120, Top = 56, Width = 100, AutoSize = true };
+        RadioButton rbName = new() { Text = UiText.Get("dialog.sort.name"), Left = 12, Top = 24, Width = 100, AutoSize = true };
+        RadioButton rbExt = new() { Text = UiText.Get("dialog.sort.extension"), Left = 120, Top = 24, Width = 100, AutoSize = true };
+        RadioButton rbSize = new() { Text = UiText.Get("dialog.sort.size"), Left = 12, Top = 56, Width = 100, AutoSize = true };
+        RadioButton rbDate = new() { Text = UiText.Get("dialog.sort.date"), Left = 120, Top = 56, Width = 100, AutoSize = true };
         grpKind.Controls.AddRange(new Control[] { rbName, rbExt, rbSize, rbDate });
 
         GroupBox grpOrder = new()
         {
-            Text = "順番",
+            Text = UiText.Get("dialog.sort.order"),
             Left = grpKind.Right + 12,
             Top = grpKind.Top,
             Width = 144,
@@ -68,13 +70,13 @@ public static class SortDialog
             Font = new Font("Meiryo UI", 9F)
         };
 
-        RadioButton rbAsc = new() { Text = "昇り順(&U)", Left = 12, Top = 24, Width = 120, AutoSize = true };
-        RadioButton rbDesc = new() { Text = "降り順(&D)", Left = 12, Top = 56, Width = 120, AutoSize = true };
+        RadioButton rbAsc = new() { Text = UiText.Get("dialog.sort.ascending"), Left = 12, Top = 24, Width = 120, AutoSize = true };
+        RadioButton rbDesc = new() { Text = UiText.Get("dialog.sort.descending"), Left = 12, Top = 56, Width = 120, AutoSize = true };
         grpOrder.Controls.AddRange(new Control[] { rbAsc, rbDesc });
 
         GroupBox grpDateKind = new()
         {
-            Text = "日時種別",
+            Text = UiText.Get("dialog.sort.date_type"),
             Left = outerMargin,
             Top = grpKind.Bottom + 10,
             Width = form.ClientSize.Width - (outerMargin * 2),
@@ -91,14 +93,14 @@ public static class SortDialog
         };
         cmbDateKind.Items.AddRange(new object[]
         {
-            "更新日時",
-            "作成日時",
-            "最終アクセス日時"
+            UiText.Get("dialog.sort.date_type.modified"),
+            UiText.Get("dialog.sort.date_type.created"),
+            UiText.Get("dialog.sort.date_type.accessed")
         });
         grpDateKind.Controls.Add(cmbDateKind);
 
-        Button btnOk = new() { Text = "OK(&O)", DialogResult = DialogResult.OK };
-        Button btnCancel = new() { Text = "Cancel(&C)", DialogResult = DialogResult.Cancel };
+        Button btnOk = new() { Text = UiText.Get("dialog.sort.ok"), DialogResult = DialogResult.OK };
+        Button btnCancel = new() { Text = UiText.Get("dialog.sort.cancel"), DialogResult = DialogResult.Cancel };
 
         form.Controls.AddRange(new Control[] { grpKind, grpOrder, grpDateKind, btnOk, btnCancel, pnlLine, lblHeader });
 

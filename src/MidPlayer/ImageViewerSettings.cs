@@ -4,6 +4,7 @@ namespace MidFD;
 
 public sealed class ImageViewerSettings
 {
+    public string? ResolvedUiLanguage { get; set; }
     public bool ReuseOnUserClose { get; set; } = true;
     public int InitialFitLimitWidth { get; set; } = 1920;
     public int InitialFitLimitHeight { get; set; } = 1080;

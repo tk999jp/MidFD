@@ -17,4 +17,10 @@
   <PropertyGroup Condition="'$(MidPlayerBuildRoot)' == '' and '$(MSBuildProjectName)' == 'MidPlayer'">
     <MSBuildProjectExtensionsPath>$(MSBuildThisFileDirectory)obj\Standalone\</MSBuildProjectExtensionsPath>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(MidPlayerBuildRoot)' != '' and '$(MSBuildProjectName)' == 'MidPlayer.Playback'">
+    <MSBuildProjectExtensionsPath>$(MidPlayerBuildRoot)\obj\Playback\</MSBuildProjectExtensionsPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MidPlayerBuildRoot)' == '' and '$(MSBuildProjectName)' == 'MidPlayer.Playback'">
+    <MSBuildProjectExtensionsPath>$(MSBuildThisFileDirectory)obj\Playback\</MSBuildProjectExtensionsPath>
+  </PropertyGroup>
 </Project>

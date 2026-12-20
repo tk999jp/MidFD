@@ -2,19 +2,40 @@ using System.Globalization;
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 using System.Text;
 using MidFD.Configuration;
+using MidFD.Localization;
 
 namespace MidFD;
 
+internal interface IStandalonePlayerPaletteTarget
+{
+    void ApplyPalette(Color background, Color primaryText, Color secondaryText, Color accent, bool highContrast);
+}
+
+internal interface IStandalonePreferredHeightControl
+{
+    event EventHandler? PreferredHeightChanged;
+    int GetPreferredHeight(int availableWidth);
+}
+
 internal sealed class EmbeddedVideoPlayerControl : UserControl
 {
+    private const int WmMouseWheel = 0x020A;
+
+    private sealed class PlaybackControlWheelMessageFilter(EmbeddedVideoPlayerControl owner) : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message message) => owner.TryHandlePlaybackControlWheel(ref message);
+    }
+
     private sealed record PlaybackRateChoice(double Rate)
     {
         public override string ToString() => $"{Rate:0.##}x";
     }
 
     private const int DetailsPanelExpandedHeight = 130;
+    private const int StandaloneDetailsRowHeight = 24;
     private const int StatusRowHeight = 24;
     private const int VideoSurfaceSeparatorHeight = 1;
     private const int ProgressRowHeight = 31;
@@ -40,21 +61,31 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
     private readonly Label _audioDetailsValueLabel = new() { Text = "—", AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label _playbackDetailsValueLabel = new() { Text = "—", AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label _engineDetailsLabel = new() { Text = "再生エンジン", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly Label _engineDetailsValueLabel = new() { Text = "LibVLC", Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly Label _engineDetailsValueLabel = new() { Text = "Media Foundation", Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label _selectionDetailsLabel = new() { Text = "選択理由", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label _selectionDetailsValueLabel = new() { Text = "—", Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly Label _compatibilityNoticeLabel = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Visible = false };
     private readonly MediaChromeButton _detailsButton = new() { Icon = MediaChromeIcon.Info };
-    private readonly MediaPlaybackRateComboBox _playbackRateCombo = new();
+    private readonly MediaThemedComboBox _playbackRateCombo = new();
+    private readonly Label _playbackRateValueLabel = new() { Text = "1x", TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+    private readonly Button _audioOptionsButton = new() { Text = "DSP" };
+    private readonly Button _equalizerButton = new() { Text = "EQ" };
+    private readonly Button _visualizerButton = new() { Text = "VIS" };
+    private readonly Button _playlistToggleButton = new() { Text = "LIST" };
+    private Button[] _standaloneTools = [];
+    private int _transportRows = 1;
+    private int TransportHeight => TransportRowHeight + (_transportRows - 1) * 36;
     private readonly MediaChromeButton _presentationLockButton = new() { Icon = MediaChromeIcon.Unlock, Visible = false };
     private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 200 };
     private readonly ToolTip _controlToolTip = new();
+    private readonly IMessageFilter _playbackControlWheelFilter;
     private readonly HashSet<Control> _mediaDropTargets = new();
     private readonly TableLayoutPanel _rootLayout;
     private readonly TableLayoutPanel _progressPanel;
     private readonly TableLayoutPanel _controlsPanel;
     private readonly FlowLayoutPanel _transportGroup;
     private readonly FlowLayoutPanel _secondaryGroup;
-    private readonly Panel _transportSpacer = new() { Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly FlowLayoutPanel _transportSpacer = new() { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false };
     private readonly Panel _detailsPanel;
     private readonly TableLayoutPanel _detailsLayout;
     private Font? _ownedChromeFont;
@@ -81,6 +112,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
     internal string VideoPlaybackBackend { get => _backendKind; set => _backendKind = VideoPlaybackBackendKind.Normalize(value); }
     internal string ActiveBackendKind => _backend?.BackendKind ?? _backendKind;
     internal long PositionMilliseconds => _userStopped ? _userStoppedPositionMilliseconds : Math.Max(0, _backend?.Position ?? 0);
+    internal long DurationMilliseconds => Math.Max(0, _backend?.Duration ?? 0);
     private Task _pendingCleanupTask = Task.CompletedTask;
     private bool _updatingSeekBar;
     private bool _updatingPlaybackRateCombo;
@@ -96,6 +128,28 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
     private bool _loadInProgress;
     private bool _playbackIsPlayingUi;
     private bool _detailsExpanded;
+    private bool _standaloneControlsHidden;
+    private bool _playbackControlWheelFilterInstalled;
+    private int _playbackControlWheelRemainder;
+    private bool _standaloneTransportConfigured;
+    private bool _standaloneExternalTransportState;
+    private IReadOnlyList<double>? _standaloneExternalPlaybackRates;
+    private double _standaloneExternalPlaybackRate = 1d;
+    private Action<double>? _standaloneExternalPlaybackRateRequested;
+    private bool _standaloneExternalHasMedia;
+    private bool _standaloneExternalCanSeek;
+    private bool _standaloneExternalIsPlaying;
+    private double _standaloneExternalPositionSeconds;
+    private double _standaloneExternalDurationSeconds;
+    private Action? _standalonePlayPauseRequested;
+    private Action? _standaloneStopRequested;
+    private Action<double>? _standaloneSeekRequested;
+    private Action<int>? _standaloneSkipRequested;
+    private Action? _standaloneToggleEqualizer;
+    private Action? _standaloneTogglePlaylist;
+    private Action? _standaloneToggleDsp;
+    private Action<Control>? _standaloneShowVisualizer;
+    private Control? _standaloneViewerViewport;
     private VideoPlaybackState _lastPublishedPlaybackState = VideoPlaybackState.Empty;
     private IVideoPlaybackBackend? _lastPublishedPlaybackBackend;
     private bool _hasPublishedPlaybackState;
@@ -110,8 +164,8 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
     internal Func<string, int, int, bool, CancellationToken, Task<bool>>? LoadAsyncOverride { get; set; }
     internal bool VideoViewHandleCreated => _videoView.IsHandleCreated;
     internal bool VideoViewVisible => _videoView.Visible;
-    internal int PlaybackControlsHeight => ScaleLogical(VideoSurfaceSeparatorHeight + ProgressRowHeight + TransportRowHeight)
-        + (_detailsPanel.Visible ? ScaleLogical(DetailsPanelExpandedHeight) : 0)
+    internal int PlaybackControlsHeight => (_standaloneControlsHidden ? 0 : ScaleLogical(VideoSurfaceSeparatorHeight + ProgressRowHeight + TransportHeight))
+        + (_detailsPanel.Visible ? GetExpandedDetailsHeight() : 0)
         + (_statusPanel.Visible ? ScaleLogical(StatusRowHeight) : 0);
     internal bool DetailsExpanded => _detailsPanel.Visible;
     internal int VolumePercent => _volumePercent;
@@ -125,13 +179,178 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         || _seekBar.ContainsFocus
         || _volumeBar.ContainsFocus
         || _playbackRateCombo.ContainsFocus
+        || _transportSpacer.ContainsFocus
         || _presentationLockButton.ContainsFocus;
     internal double PlaybackRate => _backend?.PlaybackRate ?? 1d;
+    internal IReadOnlyList<double> SupportedPlaybackRates
+        => _backend?.SupportedPlaybackRates ?? VideoPlaybackRateContract.NormalOnly;
     internal MidFD.ViewerIpc.ViewerVideoPlaybackState CurrentPlaybackState
         => ToViewerPlaybackState(GetCurrentPlaybackState());
     internal event Action<double>? PlaybackRateRequested;
     internal event Action? PresentationLockToggleRequested;
     internal event Action<int>? UserVolumeChanged;
+    internal event Action<string?>? StandaloneStatusMessageChanged;
+    internal event Action? PlaybackControlsHeightChanged;
+    internal void SetStandaloneControlsHidden(bool hidden)
+    {
+        _standaloneControlsHidden = hidden;
+        _videoSurfaceSeparator.Visible = !hidden;
+        _progressPanel.Visible = !hidden;
+        _controlsPanel.Visible = !hidden;
+        ApplyDpiMetrics();
+        PerformLayout();
+    }
+
+    internal void ConfigureStandaloneTransport(
+        Action? playPause,
+        Action? stop,
+        Action<double>? seek,
+        Action<int>? skip,
+        Action? toggleEqualizer = null,
+        Action? togglePlaylist = null,
+        Action? toggleDsp = null,
+        Action<Control>? showVisualizer = null)
+    {
+        _standaloneTransportConfigured = true;
+        _standalonePlayPauseRequested = playPause;
+        _standaloneStopRequested = stop;
+        _standaloneSeekRequested = seek;
+        _standaloneSkipRequested = skip;
+        _standaloneToggleEqualizer = toggleEqualizer;
+        _standaloneTogglePlaylist = togglePlaylist;
+        _standaloneToggleDsp = toggleDsp;
+        _standaloneShowVisualizer = showVisualizer;
+        ConfigureStandaloneDetailsLayout();
+        _standaloneTools = [_equalizerButton, _audioOptionsButton, _visualizerButton, _playlistToggleButton];
+        _transportSpacer.Controls.AddRange(_standaloneTools);
+        foreach (Button tool in _standaloneTools) tool.FlatStyle = FlatStyle.Flat;
+        SetStandalonePlaylistButtonState(false);
+        SetStandaloneEqualizerAvailable(false);
+        SetStandaloneToolState(false, false, false, false);
+        UpdatePlaybackRatePresentation();
+        UpdateTransportLayout();
+        _statusPanel.Visible = false;
+        _rootLayout.RowStyles[6].Height = 0;
+        _rootLayout.PerformLayout();
+    }
+
+    internal void SetStandalonePlaylistButtonState(bool isOpen) =>
+        ProjectTool(_playlistToggleButton, isOpen, "player.menu.togglePlaylist");
+
+    internal void SetStandaloneEqualizerAvailable(bool available)
+    {
+        _equalizerButton.Enabled = available && _standaloneToggleEqualizer != null;
+        _audioOptionsButton.Enabled = available && _standaloneToggleDsp != null;
+    }
+
+    internal void SetStandaloneToolState(bool eqSelected, bool dspSelected, bool visAvailable, bool visSelected)
+    {
+        ProjectTool(_equalizerButton, eqSelected, "player.audio.equalizerAccessibleName");
+        ProjectTool(_audioOptionsButton, dspSelected, "player.transport.dsp");
+        _visualizerButton.Enabled = visAvailable && _standaloneShowVisualizer != null;
+        ProjectTool(_visualizerButton, visSelected, visAvailable ? "player.visualizer.title" : "player.visualizer.unavailable");
+        // Disabled buttons don't receive mouse messages.
+        string reason = visAvailable ? string.Empty : _visualizerButton.AccessibleName ?? string.Empty;
+        if (_controlToolTip.GetToolTip(_transportSpacer) != reason)
+            _controlToolTip.SetToolTip(_transportSpacer, reason);
+    }
+
+    private void ProjectTool(Button button, bool selected, string key)
+    {
+        string label = AppLocalization.Current.Get(key);
+        if (button.AccessibleName != label)
+        {
+            button.AccessibleName = button.AccessibleDescription = label;
+            _controlToolTip.SetToolTip(button, label);
+        }
+        if (button.Tag is bool previous && previous == selected) return;
+        button.Tag = selected;
+        ApplyStandaloneToolButtonAppearance(button);
+    }
+
+    internal void AttachStandaloneViewerViewport(Control viewport)
+    {
+        ArgumentNullException.ThrowIfNull(viewport);
+        if (viewport.Parent is not null) viewport.Parent.Controls.Remove(viewport);
+        viewport.Dock = DockStyle.Fill;
+        viewport.Visible = true;
+        _videoView.Controls.Add(viewport);
+        viewport.BringToFront();
+        _standaloneViewerViewport = viewport;
+    }
+
+    internal void SetStandaloneViewerViewportVisible(bool visible)
+    {
+        if (_standaloneViewerViewport is null) return;
+
+        if (visible)
+        {
+            // Native Media Foundation child windows keep their z-order when the
+            // enclosing panel is merely hidden/shown. Hide the old video surface
+            // before restoring the standalone image/audio/MIDI viewport.
+            if (_backend is { } backend)
+                backend.RenderSurface.Visible = false;
+            _standaloneViewerViewport.Visible = true;
+            _standaloneViewerViewport.BringToFront();
+        }
+        else
+        {
+            _standaloneViewerViewport.Visible = false;
+            if (_mediaReady && _backend is { } backend)
+            {
+                backend.RenderSurface.Visible = true;
+                backend.RenderSurface.BringToFront();
+            }
+        }
+    }
+
+    internal void SetStandaloneTransportState(
+        bool useExternalState,
+        bool hasMedia,
+        bool isPlaying,
+        bool canSeek,
+        double positionSeconds,
+        double durationSeconds,
+        string? status)
+    {
+        _standaloneExternalTransportState = useExternalState;
+        if (!useExternalState)
+        {
+            UpdatePlaybackRatePresentation();
+            UpdatePlaybackControlState();
+            return;
+        }
+
+        _standaloneExternalHasMedia = hasMedia;
+        _standaloneExternalIsPlaying = isPlaying;
+        _standaloneExternalCanSeek = canSeek && durationSeconds > 0;
+        _standaloneExternalPositionSeconds = Math.Max(0, positionSeconds);
+        _standaloneExternalDurationSeconds = Math.Max(0, durationSeconds);
+        SetPlaybackUiState(isPlaying);
+        RefreshStandaloneExternalTransportDisplay();
+        SetStatusMessage(status);
+        UpdatePlaybackRatePresentation();
+        UpdatePlaybackControlState();
+    }
+
+    internal void SetStandaloneExternalPlaybackRateState(IReadOnlyList<double>? rates, double currentRate,
+        Action<double>? setRate)
+    {
+        bool ratesChanged = (_standaloneExternalPlaybackRates is null) != (rates is null)
+            || (_standaloneExternalPlaybackRates is not null && rates is not null
+                && !_standaloneExternalPlaybackRates.SequenceEqual(rates));
+        bool selectionChanged = Math.Abs(_standaloneExternalPlaybackRate - currentRate) > 0.001d;
+        bool callbackChanged = _standaloneExternalPlaybackRateRequested != setRate;
+        _standaloneExternalPlaybackRates = rates;
+        _standaloneExternalPlaybackRate = double.IsFinite(currentRate) ? Math.Clamp(currentRate, 0.25, 3d) : 1d;
+        _standaloneExternalPlaybackRateRequested = setRate;
+        if (ratesChanged || selectionChanged || callbackChanged) RefreshPlaybackRateChoices();
+        UpdatePlaybackControlState();
+    }
+
+    internal void SetUserVolumeForStandalone(int value) => SetUserVolume(Math.Clamp(value, 0, 100));
+
+    internal void ToggleDetailsExpanded() => SetDetailsExpanded(!_detailsExpanded);
     internal event EventHandler<DragEventArgs>? VideoMediaDragEnter;
     internal event EventHandler<DragEventArgs>? VideoMediaDragDrop;
     internal event Action? NativeVideoSurfaceSpaceRequested;
@@ -192,6 +411,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
 
     public EmbeddedVideoPlayerControl()
     {
+        _playbackControlWheelFilter = new PlaybackControlWheelMessageFilter(this);
         BackColor = Color.FromArgb(24, 26, 31);
         Margin = Padding.Empty;
         _ownedChromeFont = CreatePreferredChromeFont(Font);
@@ -250,6 +470,11 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _playbackRateCombo.Margin = new Padding(0, 0, 4, 0);
         _playbackRateCombo.AccessibleName = "再生速度";
         _playbackRateCombo.AccessibleDescription = "動画の再生速度を選択します。新しい動画は1.0倍速で始まります。";
+        _playbackRateValueLabel.Size = new Size(ScaleLogical(54), ScaleLogical(26));
+        _playbackRateValueLabel.MinimumSize = new Size(ScaleLogical(48), ScaleLogical(24));
+        _playbackRateValueLabel.Margin = new Padding(0, 0, ScaleLogical(4), 0);
+        _playbackRateValueLabel.AccessibleName = "再生速度";
+        _playbackRateValueLabel.AccessibleDescription = "音声は1倍速で再生します。";
         _detailsButton.Size = new Size(ScaleLogical(36), ScaleLogical(34));
         _detailsButton.MinimumSize = new Size(ScaleLogical(32), ScaleLogical(32));
         _detailsButton.Margin = new Padding(3, 0, 0, 0);
@@ -259,10 +484,20 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _presentationLockButton.Size = _detailsButton.Size;
         _presentationLockButton.Margin = _detailsButton.Margin;
         _presentationLockButton.Click += (_, _) => PresentationLockToggleRequested?.Invoke();
-        _secondaryGroup.Controls.AddRange([_playbackRateCombo, _volumeIcon, _volumeBar, _volumeValueLabel, _presentationLockButton, _detailsButton]);
+        _equalizerButton.Click += (_, _) => _standaloneToggleEqualizer?.Invoke();
+        _audioOptionsButton.Click += (_, _) => _standaloneToggleDsp?.Invoke();
+        _visualizerButton.Click += (_, _) => _standaloneShowVisualizer?.Invoke(_visualizerButton);
+        _playlistToggleButton.Click += (_, _) => _standaloneTogglePlaylist?.Invoke();
+        _secondaryGroup.Controls.AddRange([_playbackRateCombo, _playbackRateValueLabel, _volumeIcon, _volumeBar,
+            _volumeValueLabel, _presentationLockButton, _detailsButton]);
         _controlsPanel.Controls.Add(_transportGroup, 0, 0);
         _controlsPanel.Controls.Add(_transportSpacer, 1, 0);
         _controlsPanel.Controls.Add(_secondaryGroup, 2, 0);
+        _controlsPanel.VisibleChanged += (_, _) =>
+        {
+            if (_standaloneTransportConfigured && _controlsPanel.Visible && !Disposing)
+                UpdateTransportLayout();
+        };
 
         _progressPanel = new TableLayoutPanel
         {
@@ -319,7 +554,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         {
             _detailsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 5f));
         }
-        foreach (Label label in new[] { _videoDetailsLabel, _audioDetailsLabel, _playbackDetailsLabel, _engineDetailsLabel, _selectionDetailsLabel })
+        foreach (Label label in new[] { _videoDetailsLabel, _audioDetailsLabel, _playbackDetailsLabel, _engineDetailsLabel, _selectionDetailsLabel, _compatibilityNoticeLabel })
         {
             label.ForeColor = Color.FromArgb(180, 184, 190);
             label.BackColor = _detailsPanel.BackColor;
@@ -352,7 +587,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 6,
+            RowCount = 7,
             Padding = Padding.Empty,
             Margin = Padding.Empty,
             GrowStyle = TableLayoutPanelGrowStyle.FixedSize,
@@ -361,16 +596,17 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _rootLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _rootLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, ScaleLogical(VideoSurfaceSeparatorHeight)));
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, ScaleLogical(ProgressRowHeight)));
         _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, ScaleLogical(TransportRowHeight)));
         _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         _rootLayout.Controls.Add(_videoView, 0, 0);
         _rootLayout.Controls.Add(_videoSurfaceSeparator, 0, 1);
-        _rootLayout.Controls.Add(_progressPanel, 0, 2);
-        _rootLayout.Controls.Add(_controlsPanel, 0, 3);
-        _rootLayout.Controls.Add(_detailsPanel, 0, 4);
-        _rootLayout.Controls.Add(_statusPanel, 0, 5);
+        _rootLayout.Controls.Add(_progressPanel, 0, 3);
+        _rootLayout.Controls.Add(_controlsPanel, 0, 4);
+        _rootLayout.Controls.Add(_detailsPanel, 0, 5);
+        _rootLayout.Controls.Add(_statusPanel, 0, 6);
         Controls.Add(_rootLayout);
         RegisterMediaDropTarget(this);
         RegisterMediaDropTarget(_videoView);
@@ -389,16 +625,41 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _controlToolTip.SetToolTip(_volumeValueLabel, "音量");
         _controlToolTip.SetToolTip(_detailsButton, "詳細");
 
-        _playPauseButton.Click += async (_, _) => await TogglePlaybackAsync();
-        _stopButton.Click += async (_, _) => await StopCurrentMediaAsync();
-        _skipBackButton.Click += async (_, _) => await SeekBySecondsAsync(-VideoSeekStepSeconds);
-        _skipForwardButton.Click += async (_, _) => await SeekBySecondsAsync(VideoSeekStepSeconds);
+        _playPauseButton.Click += async (_, _) =>
+        {
+            if (_standaloneExternalTransportState) _standalonePlayPauseRequested?.Invoke();
+            else await TogglePlaybackAsync();
+        };
+        _stopButton.Click += async (_, _) =>
+        {
+            if (_standaloneExternalTransportState) _standaloneStopRequested?.Invoke();
+            else await StopCurrentMediaAsync();
+        };
+        _skipBackButton.Click += async (_, _) =>
+        {
+            if (_standaloneExternalTransportState) _standaloneSkipRequested?.Invoke(-VideoSeekStepSeconds);
+            else await SeekBySecondsAsync(-VideoSeekStepSeconds);
+        };
+        _skipForwardButton.Click += async (_, _) =>
+        {
+            if (_standaloneExternalTransportState) _standaloneSkipRequested?.Invoke(VideoSeekStepSeconds);
+            else await SeekBySecondsAsync(VideoSeekStepSeconds);
+        };
         _seekBar.MouseDown += (_, _) => _seekDragging = true;
-        _seekBar.Scroll += async (_, _) => await SeekToBarPositionAsync();
+        _seekBar.Scroll += async (_, _) =>
+        {
+            if (_standaloneExternalTransportState)
+                _standaloneSeekRequested?.Invoke((double)_seekBar.Value / _seekBar.Maximum);
+            else
+                await SeekToBarPositionAsync();
+        };
         _seekBar.MouseUp += (_, _) =>
         {
             _seekDragging = false;
-            _ = SeekToBarPositionAsync();
+            if (_standaloneExternalTransportState)
+                _standaloneSeekRequested?.Invoke((double)_seekBar.Value / _seekBar.Maximum);
+            else
+                _ = SeekToBarPositionAsync();
             RefreshPlaybackPosition();
         };
         _detailsButton.Click += (_, _) => SetDetailsExpanded(!_detailsExpanded);
@@ -407,15 +668,14 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         {
             if (_updatingPlaybackRateCombo || _playbackRateCombo.SelectedItem is not PlaybackRateChoice choice) return;
             RefreshPlaybackRateChoices();
-            if (_mediaReady && HasMedia) PlaybackRateRequested?.Invoke(choice.Rate);
+            if (_standaloneExternalTransportState)
+            {
+                if (_standaloneExternalHasMedia) _standaloneExternalPlaybackRateRequested?.Invoke(choice.Rate);
+            }
+            else if (_mediaReady && HasMedia) PlaybackRateRequested?.Invoke(choice.Rate);
         };
         _uiTimer.Tick += (_, _) =>
         {
-            // Native LibVLC output HWNDs can be created asynchronously after playback starts.
-            // Refresh the child-window bridge while media is active so the real output surface
-            // remains covered even when LibVLC does not send WM_PARENTNOTIFY to its host.
-            if (_mediaReady && string.Equals(_backend?.BackendKind, VideoPlaybackBackendKind.LibVLC, StringComparison.Ordinal))
-                _nativeSurfaceClickBridge?.RefreshNativeWindows();
             RefreshPlaybackPosition();
         };
         SizeChanged += (_, _) => UpdateTransportLayout();
@@ -425,6 +685,85 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         UpdatePlaybackControlState();
         UpdateTransportLayout();
     }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (_playbackControlWheelFilterInstalled) return;
+        Application.AddMessageFilter(_playbackControlWheelFilter);
+        _playbackControlWheelFilterInstalled = true;
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        RemovePlaybackControlWheelFilter();
+        base.OnHandleDestroyed(e);
+    }
+
+    private void RemovePlaybackControlWheelFilter()
+    {
+        if (!_playbackControlWheelFilterInstalled) return;
+        Application.RemoveMessageFilter(_playbackControlWheelFilter);
+        _playbackControlWheelFilterInstalled = false;
+        _playbackControlWheelRemainder = 0;
+    }
+
+    internal bool TryHandlePlaybackControlWheel(ref Message message)
+    {
+        if (message.Msg != WmMouseWheel) return false;
+        Point screenPoint = new(
+            unchecked((short)(message.LParam.ToInt64() & 0xffff)),
+            unchecked((short)((message.LParam.ToInt64() >> 16) & 0xffff)));
+        if (!TryApplyPlaybackControlWheel(screenPoint,
+            unchecked((short)((message.WParam.ToInt64() >> 16) & 0xffff))))
+            return false;
+        message.Result = IntPtr.Zero;
+        return true;
+    }
+
+    internal bool TryApplyPlaybackControlWheel(Point screenPoint, int delta)
+    {
+        if (IsDisposed || _playbackRateCombo.DroppedDown || delta == 0
+            || !IsPointOverVisiblePanel(_progressPanel, screenPoint)
+                && !IsPointOverVisiblePanel(_controlsPanel, screenPoint))
+            return false;
+
+        _playbackControlWheelRemainder += delta;
+        int notches = _playbackControlWheelRemainder / SystemInformation.MouseWheelScrollDelta;
+        _playbackControlWheelRemainder -= notches * SystemInformation.MouseWheelScrollDelta;
+        if (notches != 0)
+            SetUserVolume(Math.Clamp(_volumePercent + (notches * 5), 0, 100));
+        return true;
+    }
+
+    private static bool IsPointOverVisiblePanel(Control panel, Point screenPoint)
+    {
+        if (panel.IsDisposed || !panel.Visible || !panel.IsHandleCreated) return false;
+
+        IntPtr target = WindowFromPoint(new NativePoint(screenPoint));
+        return target != IntPtr.Zero
+            && (target == panel.Handle || IsChild(panel.Handle, target));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+
+        public NativePoint(Point point)
+        {
+            X = point.X;
+            Y = point.Y;
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(IntPtr parent, IntPtr child);
 
     internal static (
         Color Background,
@@ -488,11 +827,17 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
     {
         if (_rootLayout is null) return;
         int Scale(int value) => ScaleLogical(value);
-        _rootLayout.RowStyles[1].Height = Scale(VideoSurfaceSeparatorHeight);
-        _rootLayout.RowStyles[2].Height = Scale(ProgressRowHeight);
-        _rootLayout.RowStyles[3].Height = Scale(TransportRowHeight);
-        _rootLayout.RowStyles[4].Height = _detailsPanel.Visible ? Scale(DetailsPanelExpandedHeight) : 0;
-        _rootLayout.RowStyles[5].Height = _statusPanel.Visible ? Scale(StatusRowHeight) : 0;
+        _rootLayout.RowStyles[1].Height = _standaloneControlsHidden ? 0 : Scale(VideoSurfaceSeparatorHeight);
+        _rootLayout.RowStyles[3].Height = _standaloneControlsHidden ? 0 : Scale(ProgressRowHeight);
+        _rootLayout.RowStyles[4].Height = _standaloneControlsHidden ? 0 : Scale(TransportHeight);
+        _rootLayout.RowStyles[5].Height = _detailsPanel.Visible ? GetExpandedDetailsHeight() : 0;
+        _rootLayout.RowStyles[6].Height = _statusPanel.Visible ? Scale(StatusRowHeight) : 0;
+        if (_standaloneTransportConfigured && _detailsLayout.RowStyles.Count > 3)
+        {
+            for (int row = 0; row < 3; row++)
+                _detailsLayout.RowStyles[row].Height = Scale(StandaloneDetailsRowHeight);
+            _detailsLayout.RowStyles[3].Height = _compatibilityNoticeLabel.Visible ? Scale(StandaloneDetailsRowHeight) : 0;
+        }
         _controlsPanel.Padding = new Padding(Scale(10), Scale(5), Scale(10), Scale(5));
         _progressPanel.Padding = new Padding(Scale(8), 0, Scale(8), 0);
         _progressPanel.ColumnStyles[0].Width = Scale(72);
@@ -500,7 +845,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _detailsPanel.Padding = new Padding(Scale(10), Scale(8), Scale(10), Scale(8));
         _statusPanel.Padding = new Padding(Scale(10), 0, Scale(10), 0);
         _detailsLayout.ColumnStyles[0].Width = Scale(90);
-        _detailsPanel.Height = Scale(DetailsPanelExpandedHeight);
+        _detailsPanel.Height = GetExpandedDetailsHeight();
         _seekBar.MinimumSize = new Size(Scale(80), Scale(24));
         _seekBar.Height = Scale(27);
         _currentTimeLabel.Width = Scale(68);
@@ -539,6 +884,9 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _secondaryGroup.BackColor = _chromePalette.Background;
         _playbackRateCombo.ItemHeight = ScaleLogical(20);
         _playbackRateCombo.ApplyPalette(_chromePalette.SecondaryBackground, _chromePalette.PrimaryText, _chromePalette.Separator, _chromePalette.HighContrast);
+        _playbackRateValueLabel.BackColor = _chromePalette.SecondaryBackground;
+        _playbackRateValueLabel.ForeColor = _chromePalette.PrimaryText;
+        foreach (Button tool in _standaloneTools) ApplyStandaloneToolButtonAppearance(tool);
         _progressPanel.BackColor = _chromePalette.Background;
         _videoSurfaceSeparator.BackColor = _chromePalette.Separator;
         _videoView.BackColor = Color.Black;
@@ -584,6 +932,18 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
             _chromePalette.PrimaryText,
             _chromePalette.DisabledText);
         _detailsPanel.Invalidate();
+    }
+
+    private void ApplyStandaloneToolButtonAppearance(Button button)
+    {
+        button.UseVisualStyleBackColor = false;
+        bool selected = button.Tag is true;
+        button.BackColor = selected ? _chromePalette.Accent : _chromePalette.SecondaryBackground;
+        button.ForeColor = selected ? (_chromePalette.HighContrast ? SystemColors.HighlightText : Color.White) : _chromePalette.PrimaryText;
+        button.FlatAppearance.BorderColor = _chromePalette.HighContrast ? SystemColors.ControlDark : _chromePalette.Separator;
+        button.FlatAppearance.BorderSize = _chromePalette.HighContrast ? 1 : 0;
+        button.FlatAppearance.MouseOverBackColor = _chromePalette.HighContrast ? SystemColors.ControlLight : Color.FromArgb(45, 51, 60);
+        button.FlatAppearance.MouseDownBackColor = _chromePalette.HighContrast ? SystemColors.ControlDark : Color.FromArgb(55, 63, 74);
     }
 
     private void ApplyButtonAppearance(MediaChromeButton button, bool primary)
@@ -754,9 +1114,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
                 if (generation + 1 == _loadGeneration) PublishPlaybackState(VideoPlaybackState.Error);
                 return false;
             }
-            // LibVLC creates its native video child HWND during playback startup, after the
-            // initial bridge is attached to RenderSurface. Refresh now so clicks and wheel
-            // messages from the actual output window are observed as well.
+            // Refresh the native child HWND list after the selected media backend has loaded.
             _nativeSurfaceClickBridge?.RefreshNativeWindows();
             _mediaReady = true; PlaybackLoadedOverrideForTests = null;
             _loadInProgress = false;
@@ -1144,6 +1502,11 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _ = SeekToTimeAsync(Math.Max(0L, seconds) * 1000L);
     }
 
+    internal void SeekToMilliseconds(long milliseconds)
+    {
+        _ = SeekToTimeAsync(Math.Max(0L, milliseconds));
+    }
+
     internal async Task<bool> StopCurrentMediaAsync()
     {
         var backend = _backend; var stopOverride = StopCommandOverrideForTests;
@@ -1255,6 +1618,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         if (disposing)
         {
             _uiTimer.Stop();
+            RemovePlaybackControlWheelFilter();
             _nativeSurfaceClickBridge?.Dispose();
             _nativeSurfaceClickBridge = null;
             _nativeSurfaceClickRoot = null;
@@ -1263,6 +1627,13 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
             _backend = null;
             if (backend != null) _ = DisposeBackendAsync(cleanup, backend);
             _uiTimer.Dispose(); _controlToolTip.Dispose();
+            if (!_standaloneTransportConfigured)
+            {
+                _audioOptionsButton.Dispose();
+                _equalizerButton.Dispose();
+                _visualizerButton.Dispose();
+                _playlistToggleButton.Dispose();
+            }
             _ownedChromeFont?.Dispose(); _ownedChromeFont = null;
         }
         base.Dispose(disposing);
@@ -1336,6 +1707,8 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _playbackRateCombo.MinimumSize = new Size(ScaleLogical(ultraCompact ? 54 : compact ? 62 : 70), ScaleLogical(24));
         _playbackRateCombo.Size = new Size(playbackRateWidth, ScaleLogical(26));
         _playbackRateCombo.Margin = new Padding(0, 0, ScaleLogical(compact ? 2 : 4), 0);
+        _playbackRateValueLabel.Size = new Size(ScaleLogical(ultraCompact ? 46 : compact ? 50 : 54), ScaleLogical(26));
+        _playbackRateValueLabel.Margin = new Padding(0, 0, ScaleLogical(compact ? 2 : 4), 0);
         _volumeBar.MinimumSize = new Size(volumeWidth, ScaleLogical(24));
         _volumeBar.Size = new Size(volumeWidth, ScaleLogical(24));
         _volumeIcon.Margin = new Padding(0, 0, ScaleLogical(compact ? 1 : 2), 0);
@@ -1343,6 +1716,11 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _volumeValueLabel.Size = new Size(ScaleLogical(compact ? 36 : 40), ScaleLogical(28));
         _volumeValueLabel.Margin = new Padding(ScaleLogical(ultraCompact ? 1 : 2), 0, ScaleLogical(ultraCompact ? 1 : 2), 0);
         Size detailsSize = new(ScaleLogical(ultraCompact ? 30 : compact ? 32 : 36), buttonHeight);
+        foreach (Button tool in _standaloneTools)
+        {
+            tool.Size = new Size(MeasureButtonWidth(tool, tool.Text, ScaleLogical(ultraCompact ? 38 : compact ? 44 : 50)), ScaleLogical(32));
+            tool.Margin = new Padding(ScaleLogical(2), 0, ScaleLogical(2), 0);
+        }
         _detailsButton.MinimumSize = detailsSize;
         _detailsButton.Size = detailsSize;
         _presentationLockButton.MinimumSize = detailsSize;
@@ -1368,6 +1746,34 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         UpdateTransportLayout();
     }
 
+    private void ArrangeStandaloneRows()
+    {
+        int space = _controlsPanel.ClientSize.Width - _controlsPanel.Padding.Horizontal;
+        int tools = _standaloneTools.Sum(b => b.Width + b.Margin.Horizontal);
+        int playback = _transportGroup.PreferredSize.Width + _secondaryGroup.PreferredSize.Width;
+        int rows = space >= playback + tools ? 1 : space >= playback ? 2 : 3;
+        if (_transportRows == rows) return;
+        _transportRows = rows;
+        _controlsPanel.SuspendLayout();
+        try
+        {
+            _controlsPanel.RowCount = 3;
+            while (_controlsPanel.RowStyles.Count < 3) _controlsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
+            for (int i = 0; i < 3; i++)
+            {
+                _controlsPanel.RowStyles[i].SizeType = i < rows ? SizeType.Percent : SizeType.Absolute;
+                _controlsPanel.RowStyles[i].Height = i < rows ? 100f / rows : 0;
+            }
+            _controlsPanel.SetCellPosition(_transportSpacer, rows == 1 ? new(1, 0) : new(0, rows - 1));
+            _controlsPanel.SetColumnSpan(_transportSpacer, rows == 1 ? 1 : 3);
+            _controlsPanel.SetCellPosition(_secondaryGroup, rows == 3 ? new(0, 1) : new(2, 0));
+            _controlsPanel.SetColumnSpan(_secondaryGroup, rows == 3 ? 3 : 1);
+            _rootLayout.RowStyles[4].Height = _standaloneControlsHidden ? 0 : ScaleLogical(TransportHeight);
+        }
+        finally { _controlsPanel.ResumeLayout(true); }
+        PlaybackControlsHeightChanged?.Invoke();
+    }
+
     private void UpdateTransportLayout()
     {
         if (_controlsPanel == null || _controlsPanel.IsDisposed || _updatingTransportLayout) return;
@@ -1381,6 +1787,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
             int requiredWidth = _transportGroup.PreferredSize.Width
                 + _secondaryGroup.PreferredSize.Width
                 + _controlsPanel.Padding.Horizontal;
+            requiredWidth += _standaloneTools.Sum(b => b.Width + b.Margin.Horizontal);
             bool compact = _controlsPanel.ClientSize.Width > 0 && _controlsPanel.ClientSize.Width < requiredWidth;
             _compactTransport = compact;
             if (compact)
@@ -1392,6 +1799,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
                 requiredWidth = _transportGroup.PreferredSize.Width
                     + _secondaryGroup.PreferredSize.Width
                     + _controlsPanel.Padding.Horizontal;
+                requiredWidth += _standaloneTools.Sum(b => b.Width + b.Margin.Horizontal);
                 bool ultraCompact = _controlsPanel.ClientSize.Width > 0 && _controlsPanel.ClientSize.Width < requiredWidth;
                 _ultraCompactTransport = ultraCompact;
                 if (ultraCompact)
@@ -1406,6 +1814,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
             {
                 _ultraCompactTransport = false;
             }
+            if (_standaloneTransportConfigured) ArrangeStandaloneRows();
         }
         finally
         {
@@ -1420,8 +1829,11 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _volumePercent = Math.Clamp(value, 0, 100);
         if (_volumeBar.Value != _volumePercent) _volumeBar.Value = _volumePercent;
         _volumeValueLabel.Text = $"{_volumePercent}%";
-        try { _backend?.SetVolume(_volumePercent); }
-        catch (Exception error) { SetStatusMessage(error.Message); PlaybackFailed?.Invoke(error.Message); }
+        if (!_standaloneExternalTransportState)
+        {
+            try { _backend?.SetVolume(_volumePercent); }
+            catch (Exception error) { SetStatusMessage(error.Message); PlaybackFailed?.Invoke(error.Message); }
+        }
         VideoInputTrace.Record("volume-ui", $"value={_volumePercent} label={_volumeValueLabel.Text}");
     }
 
@@ -1456,9 +1868,13 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
     {
         if (_playbackRateCombo.IsDisposed) return;
         IVideoPlaybackBackend? backend = _backend;
-        IReadOnlyList<double> rates = backend?.SupportedPlaybackRates ?? VideoPlaybackRateContract.NormalOnly;
+        IReadOnlyList<double> rates = _standaloneExternalTransportState && _standaloneExternalPlaybackRates is not null
+            ? _standaloneExternalPlaybackRates
+            : backend?.SupportedPlaybackRates ?? VideoPlaybackRateContract.NormalOnly;
         if (rates.Count == 0) rates = VideoPlaybackRateContract.NormalOnly;
-        double currentRate = backend?.PlaybackRate ?? 1d;
+        double currentRate = _standaloneExternalTransportState
+            ? _standaloneExternalPlaybackRate
+            : backend?.PlaybackRate ?? 1d;
         _updatingPlaybackRateCombo = true;
         try
         {
@@ -1478,7 +1894,7 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
             }
             if (_playbackRateCombo.Items.Count > 0) _playbackRateCombo.SelectedIndex = selected;
             bool ready = _mediaReady && HasMedia;
-            _playbackRateCombo.Enabled = ready && rates.Count > 1;
+            _playbackRateCombo.Enabled = (_standaloneExternalTransportState ? _standaloneExternalHasMedia : ready) && rates.Count > 1;
             string? restriction = backend?.PlaybackRateRestrictionReason;
             _controlToolTip.SetToolTip(_playbackRateCombo,
                 !string.IsNullOrWhiteSpace(restriction)
@@ -1490,6 +1906,39 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
             _playbackRateCombo.EndUpdate();
             _updatingPlaybackRateCombo = false;
         }
+        UpdatePlaybackRatePresentation();
+    }
+
+    private void UpdatePlaybackRatePresentation()
+    {
+        bool showCombo = !_standaloneTransportConfigured;
+        bool showReadOnlyValue = false;
+        if (_standaloneTransportConfigured)
+        {
+            if (_standaloneExternalTransportState)
+            {
+                IReadOnlyList<double>? rates = _standaloneExternalPlaybackRates;
+                if (_standaloneExternalHasMedia && rates is not null)
+                {
+                    if (_standaloneExternalPlaybackRateRequested is null && rates.Count == 1)
+                        showReadOnlyValue = true;
+                    else if (_standaloneExternalPlaybackRateRequested is not null && rates.Count > 1)
+                        showCombo = true;
+                }
+            }
+            else
+            {
+                bool ready = (_mediaReady || PlaybackLoadedOverrideForTests == true) && HasMedia;
+                showCombo = ready;
+            }
+        }
+
+        double rate = _standaloneExternalTransportState ? _standaloneExternalPlaybackRate : _backend?.PlaybackRate ?? 1d;
+        _playbackRateValueLabel.Text = $"{rate:0.##}x";
+        bool changed = _playbackRateCombo.Visible != showCombo || _playbackRateValueLabel.Visible != showReadOnlyValue;
+        _playbackRateCombo.Visible = showCombo;
+        _playbackRateValueLabel.Visible = showReadOnlyValue;
+        if (changed) UpdateTransportLayout();
     }
 
     internal bool AdjustVolume(int deltaPercent)
@@ -1559,6 +2008,12 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
 
     private void RefreshPlaybackPosition()
     {
+        if (_standaloneExternalTransportState)
+        {
+            RefreshStandaloneExternalTransportDisplay();
+            UpdatePlaybackControlState();
+            return;
+        }
         var backend = _backend;
         if (backend == null || IsDisposed)
         {
@@ -1651,9 +2106,49 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         }
     }
 
+    private void RefreshStandaloneExternalTransportDisplay()
+    {
+        double position = Math.Clamp(_standaloneExternalPositionSeconds, 0, _standaloneExternalDurationSeconds);
+        double duration = _standaloneExternalDurationSeconds;
+        if (!_seekDragging && !_seekCommandInProgress)
+        {
+            _updatingSeekBar = true;
+            try
+            {
+                _seekBar.Value = duration <= 0
+                    ? 0
+                    : Math.Clamp((int)Math.Round(position / duration * _seekBar.Maximum), _seekBar.Minimum, _seekBar.Maximum);
+            }
+            finally { _updatingSeekBar = false; }
+        }
+        string current = FormatTime((long)Math.Round(position * 1000));
+        string total = FormatOptionalTime((long)Math.Round(duration * 1000));
+        if (!string.Equals(_currentTimeLabel.Text, current, StringComparison.Ordinal)) _currentTimeLabel.Text = current;
+        if (!string.Equals(_durationLabel.Text, total, StringComparison.Ordinal)) _durationLabel.Text = total;
+    }
+
     private void UpdatePlaybackControlState()
     {
         if (_controlsPanel.IsDisposed) return;
+        if (_standaloneExternalTransportState)
+        {
+            bool externalReady = _standaloneExternalHasMedia;
+            bool externalSeekable = externalReady && _standaloneExternalCanSeek;
+            _playPauseButton.Enabled = externalReady;
+            _stopButton.Enabled = externalReady;
+            _skipBackButton.Enabled = externalSeekable;
+            _skipForwardButton.Enabled = externalSeekable;
+            _seekBar.Enabled = externalSeekable;
+            _volumeBar.Enabled = true;
+            _volumeIcon.Enabled = true;
+            _volumeValueLabel.ForeColor = _chromePalette.PrimaryText;
+            _detailsButton.Enabled = false;
+            _playbackRateCombo.Enabled = externalReady
+                && _standaloneExternalPlaybackRateRequested is not null
+                && _standaloneExternalPlaybackRates is { Count: > 1 };
+            _presentationLockButton.Enabled = false;
+            return;
+        }
         IVideoPlaybackBackend? player = _backend;
         bool ready = (_mediaReady || PlaybackLoadedOverrideForTests == true) && HasMedia;
         bool busy = _pauseCommandInProgress || _stopCommandInProgress;
@@ -1675,20 +2170,56 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         bool changed = _detailsPanel.Visible != expanded;
         _detailsExpanded = expanded;
         _detailsPanel.Visible = expanded;
-        _rootLayout.RowStyles[4].Height = expanded ? ScaleLogical(DetailsPanelExpandedHeight) : 0;
+        int detailsHeight = expanded ? GetExpandedDetailsHeight() : 0;
+        _detailsPanel.Height = expanded ? detailsHeight : GetExpandedDetailsHeight();
+        _rootLayout.RowStyles[5].Height = detailsHeight;
         _rootLayout.PerformLayout();
         ApplyDetailsButtonAppearance();
         if (changed)
         {
-            DetailsExpandedChanged?.Invoke(expanded, expanded ? ScaleLogical(DetailsPanelExpandedHeight) : 0);
+            DetailsExpandedChanged?.Invoke(expanded, detailsHeight);
         }
         RefreshPlaybackDetails(_backend);
+    }
+
+    private void ConfigureStandaloneDetailsLayout()
+    {
+        _detailsLayout.SuspendLayout();
+        try
+        {
+            _detailsLayout.Controls.Remove(_engineDetailsLabel);
+            _detailsLayout.Controls.Remove(_engineDetailsValueLabel);
+            _detailsLayout.Controls.Remove(_selectionDetailsLabel);
+            _detailsLayout.Controls.Remove(_selectionDetailsValueLabel);
+            _detailsLayout.RowCount = 4;
+            _detailsLayout.RowStyles.Clear();
+            for (int row = 0; row < 3; row++)
+                _detailsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, ScaleLogical(StandaloneDetailsRowHeight)));
+            _detailsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
+            _compatibilityNoticeLabel.Margin = new Padding(2, 0, 4, 0);
+            _compatibilityNoticeLabel.ForeColor = _chromePalette.SecondaryText;
+            _compatibilityNoticeLabel.BackColor = _chromePalette.SecondaryBackground;
+            _detailsLayout.Controls.Add(_compatibilityNoticeLabel, 0, 3);
+            _detailsLayout.SetColumnSpan(_compatibilityNoticeLabel, 2);
+        }
+        finally
+        {
+            _detailsLayout.ResumeLayout(performLayout: true);
+        }
+    }
+
+    private int GetExpandedDetailsHeight()
+    {
+        if (!_standaloneTransportConfigured)
+            return ScaleLogical(DetailsPanelExpandedHeight);
+        int rows = 3 + (_compatibilityNoticeLabel.Visible ? 1 : 0);
+        return ScaleLogical(rows * StandaloneDetailsRowHeight + 16);
     }
 
     internal void SetStatusMessage(string? message)
     {
         string text = string.IsNullOrWhiteSpace(message) ? string.Empty : message.Trim();
-        bool visible = text.Length > 0;
+        bool visible = !_standaloneTransportConfigured && text.Length > 0;
         if (string.Equals(_statusLabel.Text, text, StringComparison.Ordinal)
             && _statusPanel.Visible == visible)
         {
@@ -1698,11 +2229,13 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _statusLabel.Text = text;
         _controlToolTip.SetToolTip(_statusLabel, text);
         _statusPanel.Visible = visible;
-        if (_rootLayout != null && _rootLayout.RowStyles.Count > 5)
+        if (_rootLayout != null && _rootLayout.RowStyles.Count > 6)
         {
-            _rootLayout.RowStyles[5].Height = visible ? ScaleLogical(StatusRowHeight) : 0;
+            _rootLayout.RowStyles[6].Height = visible ? ScaleLogical(StatusRowHeight) : 0;
             _rootLayout.PerformLayout();
         }
+        if (_standaloneTransportConfigured)
+            StandaloneStatusMessageChanged?.Invoke(text.Length == 0 ? null : text);
     }
 
     private void RefreshPlaybackDetails(IVideoPlaybackBackend? player, long? currentTime = null, long? duration = null, bool? seekable = null)
@@ -1718,6 +2251,27 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         _selectionDetailsValueLabel.Text = _selection?.Reason ?? "—";
         _controlToolTip.SetToolTip(_engineDetailsValueLabel, _selection?.ToolTip ?? metadata.Notice ?? engineName);
         _controlToolTip.SetToolTip(_selectionDetailsValueLabel, _selection?.ToolTip ?? "—");
+        string diagnostics = $"再生エンジン: {_engineDetailsValueLabel.Text}{Environment.NewLine}選択理由: {_selectionDetailsValueLabel.Text}";
+        _detailsButton.AccessibleDescription = $"映像・音声・再生の詳細を表示します。{Environment.NewLine}{diagnostics}";
+        _controlToolTip.SetToolTip(_detailsButton, diagnostics);
+        if (_standaloneTransportConfigured)
+        {
+            bool noticeVisible = !string.IsNullOrWhiteSpace(metadata.Notice);
+            bool noticeChanged = _compatibilityNoticeLabel.Visible != noticeVisible;
+            _compatibilityNoticeLabel.Text = noticeVisible ? metadata.Notice! : string.Empty;
+            _compatibilityNoticeLabel.Visible = noticeVisible;
+            _controlToolTip.SetToolTip(_compatibilityNoticeLabel, noticeVisible ? metadata.Notice : string.Empty);
+            if (_detailsLayout.RowStyles.Count > 3)
+                _detailsLayout.RowStyles[3].Height = noticeVisible ? ScaleLogical(StandaloneDetailsRowHeight) : 0;
+            if (noticeChanged && _detailsPanel.Visible)
+            {
+                int height = GetExpandedDetailsHeight();
+                _detailsPanel.Height = height;
+                _rootLayout.RowStyles[5].Height = height;
+                _rootLayout.PerformLayout();
+                DetailsExpandedChanged?.Invoke(true, height);
+            }
+        }
         if (player == null) { _playbackDetailsValueLabel.Text = "—"; return; }
         long current = _userStopped ? _userStoppedPositionMilliseconds : currentTime ?? player.Position;
         long total = duration ?? player.Duration;
@@ -1758,63 +2312,8 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
         SeekBackward,
         SeekForward,
         Lock,
-        Unlock
-    }
-
-    private sealed class MediaPlaybackRateComboBox : ComboBox
-    {
-        private Color _border = SystemColors.ControlDark;
-        private bool _highContrast;
-
-        public MediaPlaybackRateComboBox()
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList;
-            DrawMode = DrawMode.OwnerDrawFixed;
-        }
-
-        public void ApplyPalette(Color background, Color foreground, Color border, bool highContrast)
-        {
-            _highContrast = highContrast;
-            FlatStyle = highContrast ? FlatStyle.Standard : FlatStyle.Flat;
-            BackColor = highContrast ? SystemColors.Window : background;
-            ForeColor = highContrast ? SystemColors.WindowText : foreground;
-            _border = highContrast ? SystemColors.WindowFrame : border;
-            Invalidate();
-        }
-
-        protected override void OnDrawItem(DrawItemEventArgs e)
-        {
-            bool selected = (e.State & DrawItemState.Selected) != 0;
-            bool disabled = !Enabled || (e.State & DrawItemState.Disabled) != 0;
-            Color background = selected ? SystemColors.Highlight : BackColor;
-            Color foreground = disabled ? SystemColors.GrayText : selected ? SystemColors.HighlightText : ForeColor;
-            using var brush = new SolidBrush(background);
-            e.Graphics.FillRectangle(brush, e.Bounds);
-            string text = (e.Index >= 0 && e.Index < Items.Count ? GetItemText(Items[e.Index]) : Text) ?? string.Empty;
-            TextRenderer.DrawText(e.Graphics, text, Font, e.Bounds, foreground,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
-            e.DrawFocusRectangle();
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            base.WndProc(ref m);
-            // Keep the native combo/dropdown/keyboard behavior; theme only the closed arrow and border.
-            if (!_highContrast && m.Msg is 0x000F or 0x0318 && IsHandleCreated)
-            {
-                using Graphics graphics = m.Msg == 0x0318 && m.WParam != IntPtr.Zero
-                    ? Graphics.FromHdc(m.WParam) : Graphics.FromHwnd(Handle);
-                int width = Math.Max(16, (int)Math.Round(18 * DeviceDpi / 96d));
-                Rectangle arrow = new(Width - width - 1, 1, width, Height - 2);
-                using var brush = new SolidBrush(BackColor);
-                graphics.FillRectangle(brush, arrow);
-                using var pen = new Pen(Enabled ? ForeColor : SystemColors.GrayText, Math.Max(1, DeviceDpi / 96f));
-                int x = arrow.Left + arrow.Width / 2, y = arrow.Top + arrow.Height / 2;
-                graphics.DrawLines(pen, [new Point(x - 3, y - 1), new Point(x, y + 2), new Point(x + 3, y - 1)]);
-                using var border = new Pen(_border);
-                graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
-            }
-        }
+        Unlock,
+        Playlist
     }
 
     private sealed class MediaChromeButton : Button
@@ -2057,6 +2556,14 @@ internal sealed class EmbeddedVideoPlayerControl : UserControl
                 graphics.DrawEllipse(pen, left + side * 0.08f, top + side * 0.08f, side * 0.84f, side * 0.84f);
                 graphics.FillEllipse(brush, left + side * 0.46f, top + side * 0.25f, side * 0.1f, side * 0.1f);
                 graphics.DrawLine(pen, left + side * 0.51f, top + side * 0.46f, left + side * 0.51f, top + side * 0.74f);
+                break;
+            case MediaChromeIcon.Playlist:
+                for (int row = 0; row < 3; row++)
+                {
+                    float y = top + side * (0.23f + row * 0.27f);
+                    graphics.FillEllipse(brush, left + side * 0.12f, y - side * 0.045f, side * 0.09f, side * 0.09f);
+                    graphics.DrawLine(pen, left + side * 0.34f, y, left + side * 0.88f, y);
+                }
                 break;
             case MediaChromeIcon.Volume:
                 graphics.FillPolygon(brush, [

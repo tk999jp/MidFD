@@ -46,10 +46,10 @@ public sealed class QuickAccessLocationDialog : Form
         int contentWidth = 720;
         int dialogWidth = contentWidth + (horizontalMargin * 2);
         int buttonHorizontalPadding = 18;
-        int currentPathButtonWidth = Math.Max(96, TextRenderer.MeasureText("現在地を入れる", Font).Width + buttonHorizontalPadding);
-        int browseButtonWidth = Math.Max(128, TextRenderer.MeasureText("フォルダを選ぶ...", Font).Width + buttonHorizontalPadding);
-        int okButtonWidth = Math.Max(88, TextRenderer.MeasureText("保存", Font).Width + buttonHorizontalPadding);
-        int cancelButtonWidth = Math.Max(96, TextRenderer.MeasureText("キャンセル", Font).Width + buttonHorizontalPadding);
+        int currentPathButtonWidth = Math.Max(96, TextRenderer.MeasureText(UiText.Get("dialog.quick_access_location.use_current_path"), Font).Width + buttonHorizontalPadding);
+        int browseButtonWidth = Math.Max(128, TextRenderer.MeasureText(UiText.Get("dialog.quick_access_location.browse_folder"), Font).Width + buttonHorizontalPadding);
+        int okButtonWidth = Math.Max(88, TextRenderer.MeasureText(UiText.Get("dialog.quick_access_location.save"), Font).Width + buttonHorizontalPadding);
+        int cancelButtonWidth = Math.Max(96, TextRenderer.MeasureText(UiText.Get("dialog.quick_access_location.cancel"), Font).Width + buttonHorizontalPadding);
         int pathTextWidth = contentWidth - currentPathButtonWidth - browseButtonWidth - (controlSpacing * 2);
         int bottomButtonsWidth = okButtonWidth + cancelButtonWidth + controlSpacing;
 
@@ -58,7 +58,7 @@ public sealed class QuickAccessLocationDialog : Form
             Left = horizontalMargin,
             Top = verticalMargin,
             Width = contentWidth,
-            Text = "表示名"
+            Text = UiText.Get("dialog.quick_access_location.display_name")
         };
         _displayNameTextBox = new TextBox
         {
@@ -73,7 +73,7 @@ public sealed class QuickAccessLocationDialog : Form
             Left = horizontalMargin,
             Top = _displayNameTextBox.Bottom + rowGap,
             Width = contentWidth,
-            Text = "カテゴリ"
+            Text = UiText.Get("dialog.quick_access_location.category")
         };
         _categoryComboBox = new ComboBox
         {
@@ -91,7 +91,7 @@ public sealed class QuickAccessLocationDialog : Form
             Left = horizontalMargin,
             Top = _categoryComboBox.Bottom + rowGap,
             Width = contentWidth,
-            Text = "移動先フォルダ"
+            Text = UiText.Get("dialog.quick_access_location.destination_folder")
         };
         _pathTextBox = new TextBox
         {
@@ -106,7 +106,7 @@ public sealed class QuickAccessLocationDialog : Form
             Top = _pathTextBox.Top - 1,
             Width = currentPathButtonWidth,
             Height = 27,
-            Text = "現在地を入れる"
+            Text = UiText.Get("dialog.quick_access_location.use_current_path")
         };
         var browseButton = new Button
         {
@@ -114,7 +114,7 @@ public sealed class QuickAccessLocationDialog : Form
             Top = currentPathButton.Top,
             Width = browseButtonWidth,
             Height = 27,
-            Text = "フォルダを選ぶ..."
+            Text = UiText.Get("dialog.quick_access_location.browse_folder")
         };
 
         _useForTabTitleCheckBox = new CheckBox
@@ -122,7 +122,7 @@ public sealed class QuickAccessLocationDialog : Form
             Left = horizontalMargin,
             Top = _pathTextBox.Bottom + rowGap + 4,
             Width = contentWidth,
-            Text = "この表示名をタブ見出しにも使う",
+            Text = UiText.Get("dialog.quick_access_location.use_display_name_for_tab"),
             Checked = initialUseForTabTitle
         };
 
@@ -137,7 +137,7 @@ public sealed class QuickAccessLocationDialog : Form
 
         var okButton = new Button
         {
-            Text = "保存",
+            Text = UiText.Get("dialog.quick_access_location.save"),
             Left = dialogWidth - horizontalMargin - bottomButtonsWidth,
             Width = okButtonWidth,
             Top = _summaryLabel.Bottom + 12,
@@ -146,7 +146,7 @@ public sealed class QuickAccessLocationDialog : Form
         };
         var cancelButton = new Button
         {
-            Text = "キャンセル",
+            Text = UiText.Get("dialog.quick_access_location.cancel"),
             Left = okButton.Right + controlSpacing,
             Width = cancelButtonWidth,
             Top = okButton.Top,
@@ -257,14 +257,14 @@ public sealed class QuickAccessLocationDialog : Form
     private void UpdateSummaryText()
     {
         string pathSummary = string.IsNullOrWhiteSpace(_pathTextBox.Text)
-            ? "パス未入力"
+            ? UiText.Get("dialog.quick_access_location.path_empty")
             : _pathTextBox.Text.Trim();
         string displayNameSummary = _displayNameTextBox.Text.Trim().Length == 0
-            ? "(空なら末端ディレクトリ名)"
+            ? UiText.Get("dialog.quick_access_location.display_name_empty")
             : _displayNameTextBox.Text.Trim();
-        string categorySummary = string.IsNullOrWhiteSpace(CategoryNameValue) ? "未分類" : CategoryNameValue;
-        string tabTitleText = _useForTabTitleCheckBox.Checked ? "はい" : "いいえ";
-        _summaryLabel.Text = $"表示名: {displayNameSummary} / カテゴリ: {categorySummary} / タブ見出しにも使う: {tabTitleText}\r\n移動先: {pathSummary}";
+        string categorySummary = string.IsNullOrWhiteSpace(CategoryNameValue) ? UiText.Get("dialog.quick_access.uncategorized") : CategoryNameValue;
+        string tabTitleText = UiText.Get(_useForTabTitleCheckBox.Checked ? "dialog.quick_access_location.yes" : "dialog.quick_access_location.no");
+        _summaryLabel.Text = UiText.Format("dialog.quick_access_location.summary", displayNameSummary, categorySummary, tabTitleText, pathSummary);
     }
 
     public static QuickAccessLocationDialogResult? ShowEditor(

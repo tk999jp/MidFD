@@ -582,7 +582,14 @@ internal sealed class RipgrepContentSearchEngine(string executable, IContentSear
         {
             ContentSearchEncodingMode.Auto => "auto", ContentSearchEncodingMode.Utf8 => "utf-8",
             ContentSearchEncodingMode.ShiftJis => "shift_jis", ContentSearchEncodingMode.Utf16Le => "utf-16le",
-            ContentSearchEncodingMode.Utf16Be => "utf-16be", _ => throw new ArgumentOutOfRangeException(nameof(request))
+            ContentSearchEncodingMode.Utf16Be => "utf-16be",
+            ContentSearchEncodingMode.Windows1252 => "windows-1252",
+            ContentSearchEncodingMode.Windows1251 => "windows-1251",
+            ContentSearchEncodingMode.Gbk => "gbk",
+            ContentSearchEncodingMode.Gb18030 => "gb18030",
+            ContentSearchEncodingMode.Big5 => "big5",
+            ContentSearchEncodingMode.Cp949 => "euc-kr",
+            _ => throw new ArgumentOutOfRangeException(nameof(request))
         };
         foreach (string argument in new[] { "--no-config", "--json", "--engine", "default", "--encoding", encoding,
             "--hidden", "--no-ignore", "--no-follow", "--line-buffered", "--no-mmap",

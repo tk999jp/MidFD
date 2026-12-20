@@ -27,12 +27,22 @@ internal static class BrowserMenuProjection
                 if (!snapshot.IsIdle)
                 {
                     enabled &= item.Rule.CommandId is { } busyCommandId
-                        && CommandBusyPolicy.IsEnabledWhileBusy(busyCommandId);
+                        && CommandBusyPolicy.CanExecute(
+                            busyCommandId,
+                            CommandBusyPolicy.GetBehavior(busyCommandId),
+                            !snapshot.IsIdle,
+                            snapshot.CanQueueTransfers,
+                            snapshot.TransferQueueActive);
                 }
             }
             if (enabled && !snapshot.IsIdle && item.Rule.CommandId is { } commandId)
             {
-                enabled &= CommandBusyPolicy.IsEnabledWhileBusy(commandId);
+                enabled &= CommandBusyPolicy.CanExecute(
+                    commandId,
+                    CommandBusyPolicy.GetBehavior(commandId),
+                    !snapshot.IsIdle,
+                    snapshot.CanQueueTransfers,
+                    snapshot.TransferQueueActive);
             }
             if (enabled && item.Rule.RequiresSelection) enabled &= snapshot.HasSelection;
             if (enabled && item.Rule.RequiresFile) enabled &= snapshot.HasFileSelection;

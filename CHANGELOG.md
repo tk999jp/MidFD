@@ -2,6 +2,53 @@
 
 利用者向けの主な変更概要です。内部の開発ログやtest追加は原則として記載しません。
 
+## v2026.12.20 — 転送管理・内蔵メディア再生・Windows連携・多言語対応
+
+### Browser・ナビゲーション
+- 縦型／横型タブでカテゴリ間のD&D移動に対応。パス・選択・Mark・履歴等を保持します。
+- UNCサーバールートの共有一覧を非同期取得し、共有へ直接移動できるようにしました。
+- Logdskとコピー・移動先入力の履歴選択操作を統一。初回のメインウィンドウは1280×800を基準に作業領域内で表示します。
+
+### ファイル操作・転送管理
+- コピー・移動管理（Shift+T）を追加。対象・宛先の事前登録、D&Dでの追加、実行・待機・停止・中止・再開、履歴を管理できます。宛先未設定で登録可能です。
+- 通常C／Mは対象一覧・宛先を確認して即時実行。対象除外、管理転送への優先割込みと残作業の自動再開に対応します。停止・中止・画面退避を区別し、成立済み分のUndo／Redoを扱います。再起動後のタスク自動実行は行いません。
+- D&Dのディレクトリ行解決・同一ドライブ既定Move（異ドライブ／CtrlはCopy、ShiftはMove）、衝突・中止確認Dialogの進捗ウィンドウ前面表示を改善。転送上書き・設定DB・展開・管理ゴミ箱台帳失敗時のデータ保護を強化しました。
+
+### Windows連携
+- Windows標準シェルメニューを統合。MidFD固有項目をサブメニュー／上部直接表示から選べます。MidFD独自項目（`MidFDメニュー(M)`／`MidFD Menu(M)`等）はMidFDの表示言語に従い、Windows Shell・外部拡張由来の項目はOS側の表示言語に従います。SendTo連携を改善し、選択対象へのショートカット作成を追加しました。
+
+### 圧縮・ZIP連携
+- MidFD簡易圧縮Dialogでまとめて圧縮／個別圧縮、対象種別、出力プレビューに対応。形式に応じた圧縮レベル・分割指定と書庫単位の進捗表示を改善し、7-Zip異常時はUI言語に合わせた概要と終了コード・詳細を表示します。
+- Drag ZIPの外部受け渡しに加え、Ctrl+Shift+MでMark対象をZIP化してファイルクリップボードへコピーできます。Drag ZIPはMarkあり時にMark対象のみを収録し、未Markの掴んだ項目を自動追加しないよう是正しました（Markなし・項目上はその項目のみ、Markなし・空白は実行しません）。
+
+### 検索・入力
+- 従来のFD系 @ キー検索に加え、卓駆★を意識した Shift＋英字検索を選べます。後者では @ が検索優先／通常コマンド優先の切替となり、次の @ まで保持します（JIS／US／AltGr配列対応）。操作Profileや保存済みキー割当は変更しません。
+- 内容検索で指定した文字コードを検索結果からのViewerプレビューへ引き継ぎ、CSV／TSVプレビューでも表形式を保った文字コード切替に対応しました。
+
+### 内蔵MidPlayer
+- 対応音楽・MIDI・KAR・CUEのEnterを内蔵再生へ統一し、音声Ctrl+Enterと従来のffplay専用連携を廃止。内蔵対象外音声はWindows関連付け、動画はMedia Foundationを使用します。Zと一般外部ツール登録は維持します。
+- BrowserからPlaylistへファイル・フォルダーを直接追加でき、直下／再帰追加、M3U／M3U8読込・保存、従来文字コードのPlaylist／CUE自動判定と候補選択、編集Playlistと再生順管理に対応します。動画・MIDIの対応速度設定、再生・音量操作を改善しました。
+- 10バンドEQ、DSP、ReplayGain、7種類のVisualizerと3段階の演出強度を利用できます。EQ／DSP／VIS／LIST直接ボタン、共通EQ／DSPパネルを整備しました。
+- MIDIの鍵盤・ピアノロール・落下ノーツ・MelodyTap、SoundFont／SFZ／外部MIDI出力、SF2音量自動補正、ソフトウェアMIDIの実PCM表示切替に対応します。
+
+### 設定・多言語
+- 日本語／英語UI（「表示 → 言語」の自動／English／日本語、または設定画面）、自動言語選択、OS地域設定との独立、追加言語pack、保存後の再起動による言語反映、およびOS表示言語・文字体系に応じた等幅フォント自動選択・試用欄・実効／代替フォント名表示に対応しました。OS言語変更時も保存済み明示フォント名を保持します。
+- 初回・基本セットアップを一画面構成へ再編（「注意が必要な機能」カテゴリ廃止、ツールバー新規既定ON、表示言語の最上部配置、2列均衡レイアウト）。
+- 設定画面を左階層メニュー・6大カテゴリの連続ページへ再構成。中カテゴリへの移動、可変サイズ、スクロール操作、内蔵メディア設定の一元化を改善し、選択不能な動画エンジン欄を削除しました。
+
+### 保存・互換性
+- QuickAccess、MarkSlot、外部ツール定義、Command Palette利用履歴を共用ユーザーデータDB（SQLite）へ移行。旧JSONは正常取込後に退避し、失敗時は保全します。既存の設定・Workspace・管理ゴミ箱DBとは別です。
+- 更新前に実行フォルダーと使用中の設定・データをバックアップしてください。旧版へ戻す場合は更新前のバックアップを使用します。
+
+### 応答性・不具合修正
+- Browser右クリック表示、転送進捗集計・履歴検索、設定画面初期化・描画、再生トラック切替を改善しました。
+- CP932のText／Binary判定、転送終了時の状態管理、Workspace保存保護、圧縮・解凍中止時のデータ保護等を改善しました。
+
+### 配布・公開情報
+- Windows x64のStandard FDD ZIPを維持し、共有MidPlayer.Playbackと再生依存DLL、第三者ライセンス・Noticeおよび対応するTagLibSharpソース提供資料を同梱します。.NET 10 Desktop Runtimeは別導入です。
+- Standalone実行ファイル、Full追加DLL、LibVLC／SkiaSharp、SoundFont／SFZ音源は同梱しません。
+- 日英利用者文書と公式サイト英語入口、日英での不具合・要望報告案内を整備しました。
+
 ## v2026.11.09 — コマンド体系の統合・画像／動画表示とファイル操作の改善
 
 ### 追加・操作変更
@@ -37,8 +84,8 @@
 
 ### 配布・必要環境
 
-- 本配布ではMidFD内でMidPlayer.Lite.dllを使用します。単独起動用MidPlayer.exeは含まず、Susie Hostはx86／x64別processです。MidFD用.NET Desktop Runtime x64が必要で、32-bit SPI pluginには追加でx86 runtimeが必要です。
-- 動画再生はWindows Media Foundationのみです。LibVLC backendは採用せず、LibVLCとSkiaSharpの依存fileを含みません。外部字幕には対応しません。WebPはPreviewの既定形式ではありませんが、対応するSusie pluginの登録でBrowser Enterから利用できます。Susie Hostはx86／x64別processです。ffplayは音声外部再生用の任意toolで、動画再生にffmpeg／ffprobeは必要ありません。
+- v2026.11.09のStandard配布はMidPlayer Lite DLLをMidFD内で使います。Full追加DLLとMidFDなしで起動できるMidPlayer.exeはStandard配布に含みません。Susie Hostはx86／x64別processです。MidFD用.NET Desktop Runtime x64が必要で、32-bit `.spi` pluginには追加でx86 runtimeが必要です。
+- 標準配布はMedia Foundationを使い、LibVLCおよびSkiaSharp依存を含みません。外部字幕は利用できません。WebPは標準Preview形式ではありませんが、対応するSusie pluginを登録すればBrowser Enterで利用できます。SusieHostはx86／x64別processです。ffplayは音声外部再生用の任意toolで、動画再生にffmpeg／ffprobeは必要ありません。
 
 ## v2026.10.05 — 内容検索・Browser操作・一覧表示の改善
 
@@ -54,7 +101,7 @@
 
 ### 修正
 - 未対応settings payloadと読込失敗dataの上書き保護、Snapshot同名importの保護。
-- 多量Markのタブ復元、KDSL_RESULT「変更なし」のMark保持、filesystem rootを指定する取込。
+- 多量Markのタブ復元を改善。
 - 自己／子孫へのcopy・move拒否、外部FileDropの一時source保持、Outlook添付dropの部分結果反映、管理ゴミ箱の復元cancel・maintenance競合。
 - Text PreviewのURL処理、LargeTextの超長行・境界hit検索、検索変更後の古い結果、画像切替後の減色結果と動画Preview終了処理。
 

@@ -486,6 +486,15 @@ internal sealed class BrowserTabWorkflowApplicationCoordinator
         }
 
         IReadOnlyCollection<Guid> recordedIds = entry.Items.Select(static item => item.TabId).ToArray();
+        if (recordedIds.Any(tabId => _browser.Workspace.IsTabIdLiveOutsideCategory(
+                _settings.Value.Session,
+                entry.CategoryId,
+                tabId)))
+        {
+            return BrowserTabBatchHistoryExecution.Failed(
+                "Undo対象のタブが別カテゴリへ移動しているため、タブを移動元へ戻してからやり直してください。");
+        }
+
         bool isActiveCategory = string.Equals(
             _browser.Workspace.ActiveCategoryId,
             entry.CategoryId,
@@ -1167,19 +1176,70 @@ internal sealed class BrowserTabWorkflowApplicationCoordinator
         return new BrowserMarkMutationCommit(exactDeltaApplied);
     }
 
+    public bool ActiveTabHasPendingOfflineMark(string path) =>
+        _browser.Workspace.ActiveTabHasPendingOfflineMark(path);
+
     public BrowserSelectionMarkExecution ExecuteToggleMark(string path, bool adding)
     {
-        MarkSummaryDelta? summaryDelta = _browser.TryPrepareMarkSummaryDelta(
+        if (!adding)
+        {
+            bool wasInSelection = _browser.Selection.Contains(path);
+            MarkSummaryDelta? summaryDelta = wasInSelection && _browser.TryPrepareMarkSummaryDelta(
+                path,
+                adding: false,
+                out MarkSummaryDelta delta)
+                ? delta
+                : null;
+            int removedFromSelection = wasInSelection ? _browser.RemoveMarks(new[] { path }) : 0;
+            bool selectionChanged = removedFromSelection > 0;
+            bool pendingOfflineChanged = _browser.Workspace.RemovePendingOfflineMarkFromActiveTab(path);
+            BrowserSelectionMarkTransition removeTransition = new(
+                selectionChanged ? BrowserSelectionMarkChangeKind.Removed : BrowserSelectionMarkChangeKind.None,
+                selectionChanged ? removedFromSelection : 0,
+                _browser.Selection.Any());
+            BrowserMarkMutationCommit removeCommit = selectionChanged
+                ? CommitMarkMutation(summaryDelta)
+                : default;
+            return new BrowserSelectionMarkExecution(
+                removeTransition,
+                removeCommit,
+                PendingOfflineChanged: pendingOfflineChanged);
+        }
+
+        // Do not promote an unverified pending offline mark into operational Selection without re-validation.
+        if (_browser.Workspace.ActiveTabHasPendingOfflineMark(path))
+        {
+            return new BrowserSelectionMarkExecution(
+                new BrowserSelectionMarkTransition(
+                    BrowserSelectionMarkChangeKind.None,
+                    0,
+                    _browser.Selection.Any()),
+                default,
+                PendingOfflineChanged: false);
+        }
+
+        if (_browser.Selection.Contains(path))
+        {
+            return new BrowserSelectionMarkExecution(
+                new BrowserSelectionMarkTransition(
+                    BrowserSelectionMarkChangeKind.None,
+                    0,
+                    _browser.Selection.Any()),
+                default,
+                PendingOfflineChanged: false);
+        }
+
+        MarkSummaryDelta? addDelta = _browser.TryPrepareMarkSummaryDelta(
             path,
-            adding,
-            out MarkSummaryDelta delta)
-            ? delta
+            adding: true,
+            out MarkSummaryDelta addPrepared)
+            ? addPrepared
             : null;
         BrowserSelectionMarkTransition transition = _browser.ToggleMark(path);
         BrowserMarkMutationCommit commit = transition.Changed
-            ? CommitMarkMutation(summaryDelta)
+            ? CommitMarkMutation(addDelta)
             : default;
-        return new BrowserSelectionMarkExecution(transition, commit);
+        return new BrowserSelectionMarkExecution(transition, commit, PendingOfflineChanged: false);
     }
 
     public int AddMarksAndSync(IEnumerable<string> paths)
@@ -1596,6 +1656,142 @@ internal sealed class BrowserTabWorkflowApplicationCoordinator
         return applied;
     }
 
+    public BrowserTabCrossCategoryMoveWorkflowResult MoveTabAcrossCategories(
+        string sourceCategoryId,
+        Guid tabId,
+        string destinationCategoryId,
+        int destinationIndex,
+        Guid? sourceGroupId,
+        Guid? destinationGroupId,
+        BrowserTabState currentState,
+        string currentPath,
+        BrowserDirectoryLoadOptions options,
+        int columnCount,
+        BrowserRefreshShellState shellState)
+    {
+        if (string.IsNullOrWhiteSpace(sourceCategoryId)
+            || string.IsNullOrWhiteSpace(destinationCategoryId)
+            || tabId == Guid.Empty
+            || string.Equals(sourceCategoryId, destinationCategoryId, StringComparison.OrdinalIgnoreCase)
+            || _browser.Workspace.FindCategorySnapshot(sourceCategoryId) is not { } sourceCategory
+            || _browser.Workspace.FindCategorySnapshot(destinationCategoryId) is not { } destinationCategory)
+        {
+            return BrowserTabCrossCategoryMoveWorkflowResult.NotApplied("移動元または移動先のカテゴリが見つかりません。");
+        }
+
+        ApplyActiveState(currentState, validateMarks: false);
+        bool sourceIsActive = string.Equals(
+            sourceCategory.Id,
+            _browser.Workspace.ActiveCategoryId,
+            StringComparison.OrdinalIgnoreCase);
+        bool destinationIsActive = string.Equals(
+            destinationCategory.Id,
+            _browser.Workspace.ActiveCategoryId,
+            StringComparison.OrdinalIgnoreCase);
+        IReadOnlyList<Guid> sourceIds = sourceIsActive
+            ? _browser.Workspace.TabStates.Select(static tab => tab.Id).ToArray()
+            : _persistence.FindStoredCategory(sourceCategory.Id)?.OpenTabs.Select(static tab => tab.TabId).ToArray()
+                ?? Array.Empty<Guid>();
+        if (sourceIds.Count(id => id == tabId) != 1)
+        {
+            return BrowserTabCrossCategoryMoveWorkflowResult.NotApplied("移動対象タブが更新されています。");
+        }
+
+        BrowserTabState? sourceFallbackTab = null;
+        BrowserDirectoryLoadExecution preparedFallbackLoad = default;
+        BrowserDirectoryLoadOptions fallbackOptions = default;
+        bool hasPreparedFallbackLoad = false;
+        if (sourceIsActive && _browser.Workspace.ActiveTabSnapshot?.Id == tabId)
+        {
+            IReadOnlyList<BrowserTabState> tabs = _browser.Workspace.TabStates;
+            int sourceIndex = -1;
+            for (int index = 0; index < tabs.Count; index++)
+            {
+                if (tabs[index].Id == tabId) { sourceIndex = index; break; }
+            }
+            List<BrowserTabState> remaining = tabs.Where(tab => tab.Id != tabId).ToList();
+            sourceFallbackTab = remaining.Count > 0
+                ? remaining[Math.Clamp(sourceIndex > 0 ? sourceIndex - 1 : 0, 0, remaining.Count - 1)].Clone()
+                : _lifecycle.CreateInitialTabForCategory(sourceCategory.Id);
+            fallbackOptions = _browser.CreateTargetMaterializationOptions(sourceFallbackTab, options);
+            string fallbackPath = ResolveTargetPath(sourceFallbackTab, currentPath);
+            preparedFallbackLoad = ExecuteTargetLoad(sourceFallbackTab, fallbackPath, fallbackOptions);
+            hasPreparedFallbackLoad = true;
+            if (!preparedFallbackLoad.Succeeded)
+            {
+                return BrowserTabCrossCategoryMoveWorkflowResult.NotApplied(
+                    preparedFallbackLoad.Error?.Message ?? "移動後に表示するタブを準備できませんでした。");
+            }
+        }
+
+        BrowserTabCrossCategoryMoveTransition transition = _persistence.MoveBrowserTabAcrossCategories(
+            sourceCategory.Id,
+            destinationCategory.Id,
+            tabId,
+            destinationIndex,
+            sourceGroupId,
+            destinationGroupId,
+            sourceFallbackTab);
+        if (!transition.Applied)
+        {
+            return BrowserTabCrossCategoryMoveWorkflowResult.NotApplied(transition.FailureReason);
+        }
+
+        _visitHistory.RetargetCategory(sourceCategory.Id, destinationCategory.Id, tabId);
+        BrowserTabSwitchWorkflowResult? fallbackSwitch = null;
+        if (transition.MovedActiveTab)
+        {
+            IReadOnlyList<BrowserTabState> remainingTabs = _browser.Workspace.TabStates;
+            int fallbackIndex = -1;
+            for (int index = 0; index < remainingTabs.Count; index++)
+            {
+                if (remainingTabs[index].Id == transition.FallbackTabId) { fallbackIndex = index; break; }
+            }
+            if (fallbackIndex < 0 || !hasPreparedFallbackLoad || preparedFallbackLoad.Result == null)
+            {
+                return BrowserTabCrossCategoryMoveWorkflowResult.AppliedButPresentationFailed(
+                    transition,
+                    "タブは移動しましたが、表示先の切替を完了できませんでした。");
+            }
+
+            BrowserTabActivationTransition activation = ActivateTabCore(
+                fallbackIndex,
+                validationContext: CreateMarkRestoreValidationContext(preparedFallbackLoad.Result));
+            if (!activation.Applied)
+            {
+                return BrowserTabCrossCategoryMoveWorkflowResult.AppliedButPresentationFailed(
+                    transition,
+                    "タブは移動しましたが、表示先の状態を切り替えられませんでした。");
+            }
+            BrowserTabState state = ApplyRestoredTabMarks(fallbackIndex, activation, out int skippedMarkCount);
+            _persistence.StoreActiveCategorySessionState(updateCompatibilityMirror: false);
+            BrowserDirectoryApplicationTransition directoryTransition = _browser.Directory.ApplyDirectoryLoad(
+                preparedFallbackLoad.Result,
+                fallbackOptions.ItemsPerPage,
+                Math.Clamp(state.ColumnCount, 1, 9),
+                state.SortKind,
+                state.SortAscending,
+                isSwitchingBrowserTab: true);
+            fallbackSwitch = new BrowserTabSwitchWorkflowResult(
+                BrowserTabSwitchWorkflowResultKind.Committed,
+                fallbackIndex,
+                state,
+                state.MarkedPaths,
+                skippedMarkCount)
+            {
+                DirectoryLoad = BrowserDirectoryLoadApplicationResult.Success(preparedFallbackLoad.Result, directoryTransition),
+                PostLoadEffects = _refreshWorkflow?.PreparePostLoadEffects(shellState) ?? default
+            };
+            _visitHistory.SyncCurrentLocation(new BrowserTabVisitLocation(sourceCategory.Id, state.Id));
+        }
+
+        return new BrowserTabCrossCategoryMoveWorkflowResult(
+            true,
+            string.Empty,
+            transition,
+            fallbackSwitch);
+    }
+
     public BrowserTabCloseTransition RemoveTab(int tabIndex)
     {
         _browser.Workspace.PushClosedTabSnapshot(tabIndex, BrowserTabWorkflowConstants.ClosedBrowserTabHistoryLimit);
@@ -1765,8 +1961,8 @@ internal sealed class BrowserTabWorkflowApplicationCoordinator
     }
 
     private static string ResolveTargetPath(BrowserTabState state, string currentPath) =>
-        string.IsNullOrWhiteSpace(state.CurrentPath) || !Directory.Exists(state.CurrentPath)
-            ? (Directory.Exists(currentPath) ? currentPath : Environment.CurrentDirectory)
+        string.IsNullOrWhiteSpace(state.CurrentPath) || !NetworkPathResolutionPolicy.IsValidBrowserLocation(state.CurrentPath)
+            ? (NetworkPathResolutionPolicy.IsValidBrowserLocation(currentPath) ? currentPath : Environment.CurrentDirectory)
             : state.CurrentPath;
 
 }
@@ -1906,6 +2102,23 @@ internal readonly record struct BrowserTabSwitchWorkflowResult(
         0);
 }
 
+internal readonly record struct BrowserTabCrossCategoryMoveWorkflowResult(
+    bool Applied,
+    string FailureReason,
+    BrowserTabCrossCategoryMoveTransition Transition,
+    BrowserTabSwitchWorkflowResult? FallbackSwitch)
+{
+    public static BrowserTabCrossCategoryMoveWorkflowResult NotApplied(string reason) => new(
+        false,
+        reason,
+        BrowserTabCrossCategoryMoveTransition.NotApplied(reason),
+        null);
+
+    public static BrowserTabCrossCategoryMoveWorkflowResult AppliedButPresentationFailed(
+        BrowserTabCrossCategoryMoveTransition transition,
+        string reason) => new(true, reason, transition, null);
+}
+
 internal readonly record struct BrowserTabCreationExecution(
     BrowserTabCreationTransition Creation,
     BrowserTabSwitchWorkflowResult? Activation)
@@ -1972,9 +2185,11 @@ internal readonly record struct BrowserMarkMutationCommit(bool ExactDeltaApplied
 internal readonly record struct BrowserSelectionMarkExecution(
     BrowserSelectionMarkTransition Transition,
     BrowserMarkMutationCommit Commit,
-    bool SkippedMissingTarget = false)
+    bool SkippedMissingTarget = false,
+    bool PendingOfflineChanged = false)
 {
     public bool Added => Transition.ChangeKind == BrowserSelectionMarkChangeKind.Added;
+    public bool AnyChanged => Transition.Changed || PendingOfflineChanged;
 }
 
 internal readonly record struct BrowserTabToggleLockExecution(

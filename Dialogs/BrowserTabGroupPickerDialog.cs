@@ -18,16 +18,20 @@ public static class BrowserTabGroupPickerDialog
             ClientSize = new Size(360, 260),
             AutoScaleMode = AutoScaleMode.Font
         };
-        var prompt = new Label { Left = 12, Top = 12, Width = 336, Height = 32, Text = "対象のタブグループを選択してください。" };
+        var prompt = new Label { Left = 12, Top = 12, Width = 336, Height = 32, Text = MidFD.Services.UiText.Get("dialog.browser_tab_group_picker.prompt") };
         var list = new ListBox { Left = 12, Top = 48, Width = 336, Height = 164, IntegralHeight = false, DisplayMember = nameof(GroupChoice.Label) };
         for (int index = 0; index < groups.Count; index++)
         {
             BrowserTabGroup group = groups[index];
-            list.Items.Add(new GroupChoice(group, $"{index + 1}. {group.DisplayName} ({group.MemberTabIds.Count} tabs)"));
+            list.Items.Add(new GroupChoice(group, MidFD.Services.UiText.Format(
+                "dialog.browser_tab_group_picker.group_label",
+                index + 1,
+                group.DisplayName,
+                group.MemberTabIds.Count)));
         }
         list.SelectedIndex = 0;
-        var accept = new Button { Text = "OK", Left = 180, Top = 222, Width = 78, DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", Left = 270, Top = 222, Width = 78, DialogResult = DialogResult.Cancel };
+        var accept = new Button { Text = MidFD.Services.UiText.Get("dialog.browser_tab_group_picker.ok"), Left = 180, Top = 222, Width = 78, DialogResult = DialogResult.OK };
+        var cancel = new Button { Text = MidFD.Services.UiText.Get("dialog.browser_tab_group_picker.cancel"), Left = 270, Top = 222, Width = 78, DialogResult = DialogResult.Cancel };
         form.Controls.AddRange([prompt, list, accept, cancel]);
         form.AcceptButton = accept;
         form.CancelButton = cancel;

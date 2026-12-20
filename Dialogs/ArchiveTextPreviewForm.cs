@@ -23,7 +23,7 @@ public sealed class ArchiveTextPreviewForm : Form
         Func<string, bool>? dispatchCopySelection,
         Action<IWin32Window?, string>? showCopyErrorDialogHandler = null)
     {
-        Text = $"Preview - {title}";
+        Text = UiText.Format("dialog.archive_text_preview.title", title);
         ClientSize = new Size(720, 560);
         MinimumSize = new Size(480, 320);
         StartPosition = FormStartPosition.Manual;
@@ -121,7 +121,7 @@ public sealed class ArchiveTextPreviewForm : Form
 
     public void SetContent(string title, string text)
     {
-        Text = $"Preview - {title}";
+        Text = UiText.Format("dialog.archive_text_preview.title", title);
         _textBox.Text = NormalizeNewlinesForTextBox(text);
         _textBox.SelectionStart = 0;
         _textBox.SelectionLength = 0;

@@ -1,13 +1,24 @@
 ﻿namespace MidFD;
 
+using System.Diagnostics;
+
 static class Program
 {
+    internal const string LanguageRestartActivationEnvironmentVariable = "MIDFD_LANGUAGE_RESTART_ACTIVATE";
+
+    internal readonly record struct RestartProcessLaunchResult(bool Started, int? ProcessId);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
     /// <summary>
     ///  The main entry point for the application.
     /// </summary>
     [STAThread]
     static void Main(string[] args)
     {
+        bool activateAfterLanguageRestart = ConsumeLanguageRestartActivationMarker();
         // 早期に例外フックを登録
         RegisterStartupExceptionHooks();
         Configuration.StartupOptions startup = Configuration.StartupArgumentParser.Parse(args);
@@ -35,31 +46,200 @@ static class Program
 
         // To customize application configuration such as set high DPI settings or default font,
         // see https://aka.ms/applicationconfiguration.
+        string restartExecutablePath = Application.ExecutablePath;
+        string restartWorkingDirectory = Environment.CurrentDirectory;
+        string[] restartArguments = (string[])args.Clone();
         Configuration.Storage.StorageProfileActivationContext.Initialize(startup);
         ApplicationConfiguration.Initialize();
         System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
 
         try
         {
+            Configuration.AppSettings startupSettings = Configuration.SettingsManager.Load(
+                out Configuration.SettingsManager.SettingsLoadMetadata settingsLoadMetadata);
+            Services.UiText.Initialize(startupSettings.UiLanguage);
+
             Configuration.AuthorToolsStartupResult authorToolsStartup = Configuration.AuthorToolsStartup.Resolve(startup.AuthorToolsCommand);
-            if (!string.IsNullOrWhiteSpace(authorToolsStartup.Notification))
+            string? authorToolsNotification = ResolveAuthorToolsNotification(authorToolsStartup);
+            if (!string.IsNullOrWhiteSpace(authorToolsNotification))
             {
-                MessageBox.Show(authorToolsStartup.Notification, "MidFD 作者機能", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(
+                    authorToolsNotification,
+                    Services.UiText.Get("startup.authorTools.title"),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
             }
 
-            if (!TryResolveStartupProfileOverride(startup.ProfileValue, out string? startupProfileOverride))
+            if (!TryResolveStartupProfileOverride(startup.ProfileValue,
+                    ref startupSettings,
+                    ref settingsLoadMetadata,
+                    out string? startupProfileOverride))
             {
                 return;
             }
 
-            var mainForm = new MainForm(startupProfileOverride, authorToolsStartup.Enabled, integrationSeam: null, startup);
+            Configuration.Storage.SharedUserDataStartupMigrationService.InitializeForCurrentApplication(MainForm.MarkSlotCount);
+
+            var mainForm = new MainForm(
+                startupProfileOverride,
+                authorToolsStartup.Enabled,
+                integrationSeam: null,
+                startup,
+                preloadedSettings: startupSettings,
+                preloadedSettingsMetadata: settingsLoadMetadata,
+                activateAfterLanguageRestart: activateAfterLanguageRestart);
             Application.Run(mainForm);
+            if (mainForm.RestartAfterNormalExitRequested)
+            {
+                try
+                {
+                    ProcessStartInfo restart = CreateRestartStartInfo(
+                        restartExecutablePath,
+                        restartArguments,
+                        restartWorkingDirectory);
+                    if (!TryStartRestartProcess(restart))
+                    {
+                        throw new InvalidOperationException("Process.Start did not create the restarted process.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Services.LogService.Error("[LanguageRestart] MidFD restart failed.", ex);
+                    MessageBox.Show(
+                        Services.UiText.Format("startup.languageRestartFailed", ex.Message),
+                        Services.UiText.Get("app.name"),
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+            }
         }
         catch (Exception ex)
         {
             string logPath = Services.StartupExceptionLogger.Write("Application.Run", ex);
             ShowStartupFailureMessage(logPath, ex);
         }
+    }
+
+    internal static ProcessStartInfo CreateRestartStartInfo(
+        string executablePath,
+        IEnumerable<string> originalArguments,
+        string originalWorkingDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
+        ArgumentNullException.ThrowIfNull(originalArguments);
+        ArgumentException.ThrowIfNullOrWhiteSpace(originalWorkingDirectory);
+
+        var startInfo = new ProcessStartInfo(executablePath)
+        {
+            UseShellExecute = false,
+            WorkingDirectory = originalWorkingDirectory
+        };
+        startInfo.Environment[LanguageRestartActivationEnvironmentVariable] = "1";
+        foreach (string argument in originalArguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+        return startInfo;
+    }
+
+    internal static bool TryStartRestartProcess(
+        ProcessStartInfo startInfo,
+        Func<ProcessStartInfo, RestartProcessLaunchResult>? startForTest = null,
+        Func<int, bool>? allowForegroundWindowForTest = null)
+    {
+        ArgumentNullException.ThrowIfNull(startInfo);
+        RestartProcessLaunchResult launch;
+        if (startForTest != null)
+        {
+            launch = startForTest(startInfo);
+        }
+        else
+        {
+            using Process? process = Process.Start(startInfo);
+            launch = process == null
+                ? new RestartProcessLaunchResult(false, null)
+                : new RestartProcessLaunchResult(true, process.Id);
+        }
+
+        if (!launch.Started)
+        {
+            Services.LogService.Warn($"[LanguageRestart] Process.Start failed. parentPid={Environment.ProcessId}");
+            return false;
+        }
+
+        bool allowForegroundAccepted = false;
+        bool allowForegroundAttempted = false;
+        if (launch.ProcessId is int childProcessId)
+        {
+            allowForegroundAttempted = true;
+            try
+            {
+                allowForegroundAccepted = allowForegroundWindowForTest?.Invoke(childProcessId)
+                    ?? AllowSetForegroundWindow(childProcessId);
+            }
+            catch (Exception ex)
+            {
+                Services.LogService.Warn($"[LanguageRestart] AllowSetForegroundWindow failed. childPid={childProcessId} error={ex.Message}");
+            }
+        }
+
+        Services.LogService.Info(
+            $"[LanguageRestart] Process.Start succeeded. parentPid={Environment.ProcessId} childPid={launch.ProcessId?.ToString() ?? "unknown"} " +
+            $"allowSetForegroundWindowAttempted={allowForegroundAttempted} allowSetForegroundWindowAccepted={allowForegroundAccepted}");
+        return true;
+    }
+
+    internal static bool ConsumeLanguageRestartActivationMarker()
+        => ConsumeLanguageRestartActivationMarker(
+            () => Environment.GetEnvironmentVariable(LanguageRestartActivationEnvironmentVariable),
+            () => Environment.SetEnvironmentVariable(LanguageRestartActivationEnvironmentVariable, null));
+
+    internal static bool ConsumeLanguageRestartActivationMarker(Func<string?> readValue, Action clearValue)
+    {
+        ArgumentNullException.ThrowIfNull(readValue);
+        ArgumentNullException.ThrowIfNull(clearValue);
+        string? value = readValue();
+        clearValue();
+        return string.Equals(value, "1", StringComparison.Ordinal);
+    }
+
+    private static string? ResolveAuthorToolsNotification(Configuration.AuthorToolsStartupResult result)
+    {
+        if (result.HasConflict)
+        {
+            return Services.UiText.Get("startup.authorTools.conflict");
+        }
+
+        if (result.SaveFailed)
+        {
+            string previousState = Services.UiText.Get(result.Enabled
+                ? "startup.authorTools.enabled"
+                : "startup.authorTools.disabled");
+            return Services.UiText.Format(
+                "startup.authorTools.saveFailed",
+                previousState,
+                ExtractAuthorToolsNotificationDetail(result.Notification));
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.Notification))
+        {
+            return Services.UiText.Format(
+                "startup.authorTools.loadFailed",
+                ExtractAuthorToolsNotificationDetail(result.Notification));
+        }
+
+        return null;
+    }
+
+    private static string ExtractAuthorToolsNotificationDetail(string? notification)
+    {
+        if (string.IsNullOrWhiteSpace(notification))
+        {
+            return string.Empty;
+        }
+
+        int separator = notification.LastIndexOf(": ", StringComparison.Ordinal);
+        return separator < 0 ? notification : notification[(separator + 2)..];
     }
 
     private static void RegisterStartupExceptionHooks()
@@ -69,7 +249,15 @@ static class Program
         Application.ThreadException += (sender, e) =>
         {
             Services.StartupExceptionLogger.Write("Application.ThreadException", e.Exception);
-            try { MessageBox.Show("画面操作中にエラーが発生しました。該当操作を中止しました。", "MidFD", MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
+            try
+            {
+                MessageBox.Show(
+                    Services.UiText.Get("startup.uiThreadException"),
+                    Services.UiText.Get("app.name"),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+            catch { }
         };
 
         // 一般的な未処理例外
@@ -90,13 +278,17 @@ static class Program
     {
         try
         {
-            string message = "MidFD の起動中にエラーが発生しました。\n" +
-                             "詳細は以下のログファイルに保存しました。\n\n" +
-                             (string.IsNullOrEmpty(logPath) ? "(ログの保存に失敗しました)" : logPath) + "\n\n" +
-                             $"エラー: {ex.GetType().Name}\n" +
-                             $"{ex.Message}";
+            string message = Services.UiText.Format(
+                "startup.failure.message",
+                string.IsNullOrEmpty(logPath) ? Services.UiText.Get("startup.logNotSaved") : logPath,
+                ex.GetType().Name,
+                ex.Message);
 
-            MessageBox.Show(message, "MidFD 起動エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(
+                message,
+                Services.UiText.Get("startup.failure.title"),
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
         }
         catch
         {
@@ -105,10 +297,14 @@ static class Program
     }
 
 
-    private static bool TryResolveStartupProfileOverride(string? profileArgument, out string? startupProfileOverride)
+    private static bool TryResolveStartupProfileOverride(
+        string? profileArgument,
+        ref Configuration.AppSettings settings,
+        ref Configuration.SettingsManager.SettingsLoadMetadata settingsLoadMetadata,
+        out string? startupProfileOverride)
     {
         startupProfileOverride = profileArgument;
-        Configuration.AppSettings settings = Configuration.SettingsManager.Load(out Configuration.SettingsManager.SettingsLoadMetadata settingsLoadMetadata);
+        Configuration.AppSettings settingsBeforeProfileSelection = settings.Clone();
 
         if (Services.FeatureProfileService.TryResolveProfile(startupProfileOverride, out Models.FeatureProfile startupProfile))
         {
@@ -151,6 +347,7 @@ static class Program
             settings.Input.FunctionKeyProfile = dialog.UseFdCompatibleFunctionKeys
                 ? Configuration.InputSettings.FdCompatibleProfileValue
                 : Configuration.InputSettings.StandardProfileValue;
+            settings.Input.EnableShiftIncrementalSearch = dialog.EnableShiftIncrementalSearch;
             settings.Input.EnableMouseGestures = dialog.EnableMouseGestures;
             settings.Input.ShowFunctionBarTooltips = dialog.ShowFunctionBarTooltips;
             settings.FileOperations.EnableDragArchiveHandoff = dialog.EnableDragArchiveHandoff;
@@ -158,10 +355,25 @@ static class Program
             settings.FileOperations.UseMidFdManagedTrash = dialog.UseMidFdManagedTrash;
             settings.FileOperations.ClipboardPasteTextAsFileEnabled = dialog.ClipboardPasteTextAsFileEnabled;
             settings.Appearance.ShowPathAsBreadcrumb = dialog.ShowPathAsBreadcrumb;
-            settings.Appearance.ColorTheme = dialog.ColorTheme;
+            settings.Appearance.ShowBrowserToolbar = dialog.ShowBrowserToolbar;
+            settings.Appearance.ShowFunctionBar = dialog.ShowFunctionBar;
+            settings.Appearance.FileDisplayMode = dialog.FileDisplayMode;
+            if (dialog.IsAutoColorSelection)
+            {
+                settings.Appearance.ColorSelectionMode = Configuration.AppearanceSettings.AutoColorSelectionMode;
+                settings.Appearance.ExplicitColorPresetKey = null;
+                settings.Appearance.ColorTheme = Services.FileListColorResolver.ResolveInputProfileDefaultPresetKey(settings.Input.FunctionKeyProfile);
+            }
+            else
+            {
+                string canonicalPresetKey = Services.FileListColorResolver.CanonicalizePresetKey(dialog.ColorTheme);
+                settings.Appearance.ColorSelectionMode = Configuration.AppearanceSettings.ExplicitColorSelectionMode;
+                settings.Appearance.ExplicitColorPresetKey = canonicalPresetKey;
+                settings.Appearance.ColorTheme = canonicalPresetKey;
+            }
+            settings.UiLanguage = dialog.UiLanguage;
             settings.BrowserTabs.LayoutMode = dialog.LayoutMode;
             settings.SevenZip.ExePath = NormalizeOptionalPath(dialog.SevenZipPath);
-            settings.Preview.VideoToolDirectory = NormalizeOptionalPath(dialog.VideoToolDirectory);
             settings.ExternalTools.ExternalEditorPath = NormalizeOptionalPath(dialog.ExternalEditorPath);
             settings.ExternalTools.ExternalEditorSearchHitArgumentTemplate = NormalizeOptionalPath(dialog.ExternalEditorSearchHitArgumentTemplate);
             ApplyStartupRestorePreset(settings.Session, dialog.RestoreStartupState);
@@ -176,7 +388,7 @@ static class Program
             {
                 MessageBox.Show(
                     saveEvaluation.UserMessage,
-                    "設定保存エラー",
+                    Services.UiText.Get("startup.settingsSaveError.title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }
@@ -184,9 +396,27 @@ static class Program
             {
                 MessageBox.Show(
                     saveEvaluation.UserMessage,
-                    "設定バックアップ警告",
+                    Services.UiText.Get("startup.settingsBackupWarning.title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
+            }
+
+            if (saveEvaluation.Outcome is InitialSettingsSaveOutcome.Saved or InitialSettingsSaveOutcome.PrimarySavedBackupFailed)
+            {
+                settingsLoadMetadata = new Configuration.SettingsManager.SettingsLoadMetadata
+                {
+                    IsProfileExplicit = true,
+                    IsMouseGesturesExplicit = true,
+                    LoadKind = Configuration.SettingsManager.SettingsLoadKind.NormalPrimary
+                };
+            }
+            else if (saveEvaluation.Outcome == InitialSettingsSaveOutcome.PrimarySaveFailed)
+            {
+                settings = settingsBeforeProfileSelection;
+            }
+            if (saveEvaluation.Outcome is InitialSettingsSaveOutcome.Saved or InitialSettingsSaveOutcome.PrimarySavedBackupFailed)
+            {
+                Services.UiText.Initialize(settings.UiLanguage);
             }
 
             startupProfileOverride = Services.FeatureProfileService.ToSettingValue(dialog.SelectedProfile);
@@ -235,14 +465,14 @@ static class Program
         {
             return new InitialSettingsSaveEvaluation(
                 InitialSettingsSaveOutcome.PrimarySaveFailed,
-                string.IsNullOrWhiteSpace(saveResult.UserMessage) ? "設定を保存できませんでした。" : saveResult.UserMessage);
+                Services.UiText.Get("startup.settingsSaveFailed"));
         }
 
         if (!saveResult.BackupSucceeded)
         {
             return new InitialSettingsSaveEvaluation(
                 InitialSettingsSaveOutcome.PrimarySavedBackupFailed,
-                string.IsNullOrWhiteSpace(saveResult.UserMessage) ? "設定は保存されましたが、バックアップ更新に失敗しました。" : saveResult.UserMessage);
+                Services.UiText.Get("startup.settingsBackupFailed"));
         }
 
         return new InitialSettingsSaveEvaluation(InitialSettingsSaveOutcome.Saved, null);

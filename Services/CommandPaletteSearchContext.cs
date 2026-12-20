@@ -30,6 +30,8 @@ public sealed class CommandPaletteSearchContext
 
     public CommandRegistry GetCommandRegistry() => _host.GetCommandRegistry();
     public bool IsFileOperationBusy => _host.IsFileOperationBusy;
+    public bool CanQueueTransferRequests => _host.CanQueueTransferRequests;
+    public bool HasActiveTransferTasks => _host.HasActiveTransferTasks;
 
     public void ExecuteCommandFromUi(
         string commandId,
@@ -50,6 +52,9 @@ public sealed class CommandPaletteSearchContext
             SettingsForm.InitialTab.InputAssignment => SettingsInitialPage.InputAssignment,
             SettingsForm.InitialTab.External => SettingsInitialPage.External,
             SettingsForm.InitialTab.StartupAndLog => SettingsInitialPage.StartupAndLog,
+            SettingsForm.InitialTab.MediaPlayback => SettingsInitialPage.MediaPlayback,
+            SettingsForm.InitialTab.MediaPlaybackMidi => SettingsInitialPage.MediaPlaybackMidi,
+            SettingsForm.InitialTab.Language => SettingsInitialPage.Language,
             _ => SettingsInitialPage.Display
         };
         _host.ExecuteCommandFromUi(CommandIds.AppOpenSettings, new CommandExecutionContext

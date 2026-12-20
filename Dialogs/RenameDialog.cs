@@ -42,7 +42,7 @@ public sealed class RenameDialog : Form
         const int topMargin = 16;
         _sourcePaths = sourcePaths;
 
-        Text = "Rename Preview";
+        Text = UiText.Get("dialog.rename_preview.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -60,7 +60,7 @@ public sealed class RenameDialog : Form
             Top = currentTop + 2,
             Width = 110,
             Height = 20,
-            Text = "モード"
+            Text = UiText.Get("dialog.rename_preview.mode")
         };
 
         _templateModeRadioButton = new RadioButton
@@ -69,7 +69,7 @@ public sealed class RenameDialog : Form
             Top = currentTop,
             Width = 120,
             Height = 24,
-            Text = "テンプレート",
+            Text = UiText.Get("dialog.rename_preview.template_mode"),
             Checked = true,
             AutoSize = true
         };
@@ -80,7 +80,7 @@ public sealed class RenameDialog : Form
             Top = currentTop,
             Width = 140,
             Height = 24,
-            Text = "正規表現置換",
+            Text = UiText.Get("dialog.rename_preview.regex_mode"),
             AutoSize = true
         };
         Controls.Add(_modeLabel);
@@ -98,7 +98,7 @@ public sealed class RenameDialog : Form
             Top = currentTop + 4,
             Width = 110,
             Height = 20,
-            Text = "テンプレート"
+            Text = UiText.Get("dialog.rename_preview.template_label")
         };
 
         _templateTextBox = new TextBox
@@ -120,7 +120,7 @@ public sealed class RenameDialog : Form
             Top = templateNextTop + 4,
             Width = 110,
             Height = 20,
-            Text = "開始番号"
+            Text = UiText.Get("dialog.rename_preview.start_number")
         };
 
         _startNumberUpDown = new NumericUpDown
@@ -140,7 +140,7 @@ public sealed class RenameDialog : Form
             Top = templateNextTop + 4,
             Width = 60,
             Height = 20,
-            Text = "桁数",
+            Text = UiText.Get("dialog.rename_preview.digits"),
             AutoSize = true
         };
 
@@ -161,7 +161,7 @@ public sealed class RenameDialog : Form
             Top = templateNextTop + 4,
             Width = ClientSize.Width - sideMargin - (_numberWidthUpDown.Right + 12),
             Height = 20,
-            Text = "使用可能: $F / $E / $D / $N / $mN(桁指定)",
+            Text = UiText.Get("dialog.rename_preview.template_tokens"),
             TextAlign = ContentAlignment.MiddleRight,
             AutoEllipsis = true
         };
@@ -178,7 +178,7 @@ public sealed class RenameDialog : Form
             Top = currentTop + 4,
             Width = 110,
             Height = 20,
-            Text = "検索パターン",
+            Text = UiText.Get("dialog.rename_preview.search_pattern"),
             Visible = false
         };
 
@@ -199,7 +199,7 @@ public sealed class RenameDialog : Form
             Top = regexNextTop + 4,
             Width = 110,
             Height = 20,
-            Text = "置換パターン",
+            Text = UiText.Get("dialog.rename_preview.replacement_pattern"),
             Visible = false
         };
 
@@ -220,7 +220,7 @@ public sealed class RenameDialog : Form
             Top = regexOptionsTop,
             Width = 110,
             Height = 24,
-            Text = "IgnoreCase",
+            Text = UiText.Get("dialog.rename_preview.ignore_case"),
             Visible = false,
             AutoSize = true
         };
@@ -231,7 +231,7 @@ public sealed class RenameDialog : Form
             Top = regexOptionsTop,
             Width = 100,
             Height = 24,
-            Text = "Multiline",
+            Text = UiText.Get("dialog.rename_preview.multiline"),
             Visible = false,
             AutoSize = true
         };
@@ -242,7 +242,7 @@ public sealed class RenameDialog : Form
             Top = regexOptionsTop,
             Width = 170,
             Height = 24,
-            Text = "Global(全一致置換)",
+            Text = UiText.Get("dialog.rename_preview.global"),
             Checked = true,
             Visible = false,
             AutoSize = true
@@ -254,7 +254,7 @@ public sealed class RenameDialog : Form
             Top = regexOptionsTop + 2,
             Width = ClientSize.Width - sideMargin - (_globalCheckBox.Right + 8),
             Height = 20,
-            Text = "対象: ファイル名全体",
+            Text = UiText.Get("dialog.rename_preview.filename_scope"),
             TextAlign = ContentAlignment.MiddleRight,
             Visible = false,
             AutoEllipsis = true
@@ -276,7 +276,7 @@ public sealed class RenameDialog : Form
             Top = commonAreaTop,
             Width = contentWidth,
             Height = 24,
-            Text = "前回使ったテンプレートを記録する",
+            Text = UiText.Get("dialog.rename_preview.remember_template"),
             Checked = rememberTemplate,
             AutoSize = true
         };
@@ -293,9 +293,9 @@ public sealed class RenameDialog : Form
             GridLines = true,
             HideSelection = false
         };
-        _previewListView.Columns.Add("変更前", 250);
-        _previewListView.Columns.Add("変更後", 280);
-        _previewListView.Columns.Add("状態", 220);
+        _previewListView.Columns.Add(UiText.Get("dialog.rename_preview.before"), 250);
+        _previewListView.Columns.Add(UiText.Get("dialog.rename_preview.after"), 280);
+        _previewListView.Columns.Add(UiText.Get("dialog.rename_preview.status"), 220);
         Controls.Add(_previewListView);
 
         _summaryLabel = new Label
@@ -329,7 +329,7 @@ public sealed class RenameDialog : Form
 
         _cancelButton = new Button
         {
-            Text = "Cancel",
+            Text = UiText.Get("dialog.rename_preview.cancel"),
             Width = 80,
             Height = 30,
             DialogResult = DialogResult.Cancel,
@@ -408,7 +408,7 @@ public sealed class RenameDialog : Form
         {
             var listItem = new ListViewItem(item.SourceName);
             listItem.SubItems.Add(item.DestinationName);
-            listItem.SubItems.Add(item.Status);
+            listItem.SubItems.Add(TranslateRenameStatus(item.Status));
 
             if (item.HasError)
             {
@@ -427,7 +427,7 @@ public sealed class RenameDialog : Form
         }
         _previewListView.EndUpdate();
 
-        _summaryLabel.Text = _latestPreview.Summary;
+        _summaryLabel.Text = GetPreviewSummary();
         _summaryLabel.ForeColor = _latestPreview.HasErrors
             ? Color.IndianRed
             : (_latestPreview.HasRenames ? Color.DarkGreen : SystemColors.ControlText);
@@ -504,18 +504,56 @@ public sealed class RenameDialog : Form
     {
         if (_latestPreview.HasErrors)
         {
-            return $"{_latestPreview.Detail} / 問題のある行があるため OK は無効です。";
+            string firstError = _latestPreview.Items.FirstOrDefault(item => item.HasError)?.Status ?? string.Empty;
+            return UiText.Format("dialog.rename_preview.detail_errors", TranslateRenameStatus(firstError));
         }
 
         if (IsRegexMode)
         {
-            string globalText = _globalCheckBox.Checked
-                ? "Global ON: すべての一致を置換します。"
-                : "Global OFF: 最初の 1 件だけ置換します。";
-            return $"{_latestPreview.Detail} 対象はファイル名全体（拡張子込み）です。{globalText}";
+            return UiText.Format(
+                "dialog.rename_preview.detail_regex",
+                UiText.Get(_globalCheckBox.Checked ? "dialog.rename_preview.global_on" : "dialog.rename_preview.global_off"));
         }
 
-        return _latestPreview.Detail;
+        return _latestPreview.HasRenames
+            ? UiText.Get("dialog.rename_preview.detail_apply")
+            : UiText.Get("dialog.rename_preview.detail_no_changes");
+    }
+
+    private string GetPreviewSummary()
+    {
+        int renameCount = _latestPreview.Items.Count(item => item.WillRename);
+        int errorCount = _latestPreview.Items.Count(item => item.HasError);
+        if (_latestPreview.Items.Count == 0)
+        {
+            return UiText.Get("dialog.rename_preview.summary_empty");
+        }
+
+        if (errorCount > 0)
+        {
+            return UiText.Format("dialog.rename_preview.summary_errors", renameCount, errorCount);
+        }
+
+        return renameCount > 0
+            ? UiText.Format("dialog.rename_preview.summary_changes", renameCount)
+            : UiText.Get("dialog.rename_preview.summary_no_changes");
+    }
+
+    private static string TranslateRenameStatus(string status)
+    {
+        return status switch
+        {
+            "OK" => UiText.Get("dialog.rename_preview.status_ok"),
+            "変更なし" => UiText.Get("dialog.rename_preview.status_unchanged"),
+            "選択内重複" => UiText.Get("dialog.rename_preview.status_duplicate"),
+            "既存項目と衝突" => UiText.Get("dialog.rename_preview.status_collision"),
+            "空文字" => UiText.Get("dialog.rename_preview.status_empty_name"),
+            "予約名" => UiText.Get("dialog.rename_preview.status_reserved_name"),
+            "禁止文字" => UiText.Get("dialog.rename_preview.status_invalid_chars"),
+            "親ディレクトリ不明" => UiText.Get("dialog.rename_preview.status_parent_unknown"),
+            "対象不明" => UiText.Get("dialog.rename_preview.status_target_unknown"),
+            _ => status
+        };
     }
 
     private void LayoutBottomArea()
@@ -591,7 +629,11 @@ public sealed class RenameDialog : Form
 
         if (_latestPreview.HasErrors)
         {
-            MessageBox.Show("問題のある行があるため実行できません。", "Rename", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(
+                UiText.Get("dialog.rename_preview.cannot_run_errors"),
+                UiText.Get("dialog.rename_preview.title"),
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
             e.Cancel = true;
             return;
         }

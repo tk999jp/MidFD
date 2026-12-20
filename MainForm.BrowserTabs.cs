@@ -58,6 +58,7 @@ private void InitializeBrowserTabControl()
     _browserTabStrip.SelectedTabReclicked += BrowserTabStrip_SelectedTabReclicked;
     _browserTabStrip.TabRightClicked += BrowserTabStrip_TabRightClicked;
     _browserTabStrip.TabListDropDownOpening += BrowserTabStrip_TabListDropDownOpening;
+    _browserTabStrip.BrowserTabTreeDropRequested += BrowserTabNavigation_TreeDropRequested;
     _browserTabUiCoordinator.Bind(_browserTabStrip);
     _browserTabHostPanel.Controls.Add(_browserTabStrip);
     outerHostPanel.Controls.Add(_browserTabHostPanel);
@@ -540,7 +541,10 @@ private void InitializeBrowserTabControl()
     }
     private string? PromptAndAddBrowserTabCategory()
     {
-        string? displayName = SimpleInputDialog.ShowNullable("新しいカテゴリ名を入力してください。", "カテゴリ追加", "");
+        string? displayName = SimpleInputDialog.ShowNullable(
+            UiText.Get("browser.category.add.prompt"),
+            UiText.Get("browser.category.add.title"),
+            "");
         if (string.IsNullOrWhiteSpace(displayName))
         {
             return null;
@@ -651,10 +655,12 @@ private void InitializeBrowserTabControl()
         {
             return DeleteBrowserTabCategory(targets[0]);
         }
-        string summary = string.Join("、", targets.Select(target => target.DisplayName));
+        string summary = string.Join(
+            UiText.Get("browser.tabs.summarySeparator"),
+            targets.Select(target => target.DisplayName));
         DialogResult confirm = MessageBox.Show(
-            $"マークした {targets.Count} 件のカテゴリを削除します。よろしいですか？{Environment.NewLine}{summary}",
-            "カテゴリ一括削除",
+            UiText.Format("browser.tabs.bulkDeleteCategories.confirm", targets.Count, summary),
+            UiText.Get("browser.tabs.bulkDeleteCategories.title"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2);
@@ -662,7 +668,9 @@ private void InitializeBrowserTabControl()
         {
             return null;
         }
-        return DeleteBrowserTabCategoriesCore(targets, $"カテゴリを削除しました: {targets.Count} 件");
+        return DeleteBrowserTabCategoriesCore(
+            targets,
+            UiText.Format("browser.tabs.bulkDeleteCategories.completed", targets.Count));
     }
     private string? DeleteBrowserTabCategoriesCore(IReadOnlyList<BrowserTabCategoryDefinition> targets, string successMessage)
     {
@@ -698,6 +706,12 @@ private void InitializeBrowserTabControl()
             ? _browserApplicationCoordinator.Workspace.TabStates[_browserApplicationCoordinator.Workspace.ActiveTabIndex]
             : null;
         bool isLocked = activeState?.IsLocked ?? false;
+        ListViewItem? currentItem = GetCurrentBrowserItem();
+        string? focusTargetName = currentItem is not null
+            ? GetItemFullName(currentItem)
+            : _unifiedSearchSession is { } searchSession && searchSession.SourceTabId == activeState?.Id
+                ? activeState.FocusTargetName
+                : null;
         return new BrowserTabState
         {
             Id = activeState?.Id ?? Guid.NewGuid(),
@@ -715,7 +729,7 @@ private void InitializeBrowserTabControl()
                     out _)
                 : (markSourceOverride ?? _browserApplicationCoordinator.Selection.Snapshot()).ToList(),
             Navigation = _browserApplicationCoordinator.NavigationSnapshot,
-            FocusTargetName = GetCurrentBrowserItem() is ListViewItem item ? GetItemFullName(item) : null,
+            FocusTargetName = focusTargetName,
             CursorIndex = _browserApplicationCoordinator.CursorIndex,
             ColumnCount = _browserApplicationCoordinator.ColumnCount,
             SortKind = _browserApplicationCoordinator.CurrentSort,
@@ -760,7 +774,9 @@ private void InitializeBrowserTabControl()
         if (_unifiedSearchSession is { } existingSearch && !HasUnifiedSearchSource(existingSearch))
         {
             DetachUnifiedSearchSession(existingSearch);
-            ShowStatusMessage("検索元のBrowserタブが閉じられたため、検索結果を閉じました。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.search.sourceTabClosed"),
+                "検索元のBrowserタブが閉じられたため、検索結果を閉じました。");
             UpdateFunctionBar();
         }
         UpdateBrowserTabGroupsForLiveTabs();
@@ -1045,9 +1061,12 @@ private void InitializeBrowserTabControl()
             return false;
         }
         string message = string.IsNullOrWhiteSpace(operationName)
+            ? UiText.Get("browser.tabs.readOnlyOperationBlocked")
+            : UiText.Format("browser.tabs.readOnlyOperationBlockedFor", operationName);
+        string sourceMessage = string.IsNullOrWhiteSpace(operationName)
             ? ReadOnlyBrowserTabBlockedMessage
             : $"このタブは ReadOnly のため、{operationName}は実行できません。";
-        ShowStatusMessage(message, 2000);
+        ShowLocalizedStatusMessage(message, sourceMessage, 2000);
         return true;
     }
     private TabFilterLockState GetActiveTabFilterLock()
@@ -1119,7 +1138,21 @@ private void InitializeBrowserTabControl()
         });
         if (!closed)
         {
-            ShowStatusMessage(nothingToCloseMessage);
+            string? key = nothingToCloseMessage switch
+            {
+                "閉じられる右側タブはありません。" => "browser.tabs.noTabsToClose.right",
+                "閉じられる左側タブはありません。" => "browser.tabs.noTabsToClose.left",
+                "閉じられる他のタブはありません。" => "browser.tabs.noTabsToClose.others",
+                _ => null
+            };
+            if (key == null)
+            {
+                ShowStatusMessage(nothingToCloseMessage);
+            }
+            else
+            {
+                ShowLocalizedStatusMessage(UiText.Get(key), nothingToCloseMessage);
+            }
         }
         return closed;
     }
@@ -1259,7 +1292,7 @@ private void InitializeBrowserTabControl()
             return false;
         }
 
-        ClearBrowserNamePrefixJump();
+        ClearBrowserIncrementalSearch();
         int targetIndex = requestedIndex ?? completion.TargetTabIndex;
         Stopwatch totalStopwatch = Stopwatch.StartNew();
         Stopwatch markStateStopwatch = Stopwatch.StartNew();

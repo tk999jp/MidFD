@@ -72,7 +72,6 @@ public sealed class ViewerIpcMessage
     public bool? PresentationModeAccepted { get; init; }
     public bool? IsSelectionFollow { get; init; }
     public bool ShowErrorMessage { get; init; } = true;
-    public string? VideoToolDirectory { get; init; }
     public int? VideoSeconds { get; init; }
     public int? VolumePercent { get; init; }
     public string? CommandId { get; init; }

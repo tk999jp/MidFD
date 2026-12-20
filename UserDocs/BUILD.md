@@ -1,4 +1,6 @@
 # ビルド方法
+
+[English](en/BUILD.md) · [トップ](../README.md)
 MidFD は、Windows 向けの .NET アプリケーションです。
 
 このページでは、ソースコードから MidFD をビルドする方法を説明します。
@@ -70,11 +72,12 @@ PowerShell から直接起動する場合は、次のように実行できます
 - **機能範囲**: 初回は「便利機能まで使う（推奨）」presetが選択され、前回状態復元、mouse gesture、Functionバー説明、breadcrumb表示がONになります。Browserの動画Enterはpresetにかかわらず内蔵MidPlayerで再生します。
 - **注意が必要な機能**: MidFD管理ゴミ箱、Drag ZIP、内容一覧manifest、clipboard text貼り付けは上記presetではOFFです。Full presetではONになり、各項目は個別に変更できます。
 - **Workspace Snapshot**: 独立したcheckboxで切り替えます。PracticalStable presetでは既定OFF、Full presetでは既定ONです。
-- **操作方式／外部アプリ**: MidFD標準またはFD互換を選択できます。外部アプリ欄は7-Zip実行file、音声外部再生用ffplay folder、外部editor実行fileを設定し、自動検出状態も確認できます。
+- **UI言語**: 日本語・英語等から指定し、設定保存後の再起動で反映します。
+- **操作方式／外部アプリ**: MidFD標準またはFD互換を選択できます。外部アプリ欄は7-Zip実行file、外部editor実行fileを設定し、自動検出状態も確認できます。
 
 初回セットアップの推奨状態は画面の「便利機能まで使う（推奨）」presetに一致します。設定は後から個別に変更できます。
 
-設定は後から「設定」画面でいつでも個別に変更可能です。また、初回セットアップ画面自体を設定画面の「起動・ログ」から再表示することもできます。
+設定は後から「設定」画面でいつでも個別に変更可能です。また、初回セットアップ画面自体を設定画面の「全般 → 基本設定」から再表示することもできます。
 
 詳しくは [PROFILES.md](PROFILES.md) を参照してください。
 
@@ -94,7 +97,7 @@ bin\Release\net10.0-windows\
 
 ## publish
 
-配布用に publish する場合は、次のように実行します。
+ローカルで発行する場合は、次のように実行します。
 
 ```powershell
 dotnet publish .\MidFD.csproj -c Release
@@ -106,15 +109,17 @@ publish出力は通常次の場所に作成されます。
 bin\Release\net10.0-windows\publish\
 ```
 
-MidFDの画像・動画Viewerは `MidPlayer.Lite.dll` を同一process内で使用し、Viewer表示に `MidPlayer.exe` やNamed Pipeを使いません。動画再生はWindows Media Foundationのみです。現行配布ZIPにはMidPlayer.Lite.dllを含み、MidFDとは別に起動するMidPlayer.exeは含みません。LibVLC backendを採用せず、LibVLC／SkiaSharp依存は含みません。Susie Hostはx86／x64別processとして別projectからbuildします。機能ProfileのFullと操作ProfileのStandardは別の設定を表し、配布版区分ではありません。
+MidFDの画像・動画Viewerは `MidPlayer.Lite.dll` を同一process内で利用し、Viewer表示に `MidPlayer.exe` やNamed Pipeを使いません。Susie Hostはx86／x64別processとして別projectからbuildします。
+
+MidFD配布ZIPと単独起動用MidPlayer配布ZIPは別々に生成します。動画再生はMedia Foundationのみです。MidFDは共有 `MidPlayer.Playback.dll` と、内蔵音声／MIDI再生に必要なNAudio・TagLibSharp runtime DLLを同一processで利用するため、これらをMidFD ZIPへ含めます。Standalone実行fileはMidFD ZIPへ含めません。Full機能構成では `MidPlayer.Full.dll` を追加します。Standalone ZIPは `-IncludeStandalone` で別途生成し、音声依存は共有Playback DLL経由で含まれます。SoundFont／SFZ音源fileは同梱しません。build／intermediate出力は構成別領域へ分離されます。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package-local.ps1 -Mode Portable -OutputDirectory artifacts\local-package-standard
 ```
 
-既存の出力directoryを再利用せず、新しい`-OutputDirectory`を指定します。
+既定ではMidFD ZIPだけを生成します。MidFD Full機能構成を含める場合は`-IncludeFull`、Standalone用の別ZIPも同時生成する場合は`-IncludeStandalone`を指定します。既存の出力directoryを再利用せず、新しい`-OutputDirectory`を指定します。
 
-単一ファイル化などの詳細な配布設定は、今後の公開方針に合わせて変更される可能性があります。
+次回正式公開はStandard構成のframework-dependent ZIPのみです。Installer・Full・Standaloneの正式公開は含みません。
 
 ## Release ZIP 作成 (scripts/publish-release.ps1)
 
@@ -141,6 +146,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\publish-release.ps1 -ReleaseT
    - `MidFD.exe` の ProductVersion に指定タグおよびコミットハッシュが正常に含まれていることの確認。
    - 既定の framework-dependent ビルド時、解凍したパッケージに `coreclr.dll`, `hostfxr.dll`, `System.Private.CoreLib.dll` などのランタイム関連ファイルが含まれていない（非同梱である）ことの確認。
 5. **SHA256ハッシュの出力**: 検証に成功した場合、ZIP のハッシュファイル `artifacts/release/MidFD-win-x64.zip.sha256` を出力します。Candidate確定後の公開承認を経て、別public runでtag作成／push、Release／Assets操作を行います。
+
+
+正式Standard ZIPでは `licenses/THIRD-PARTY-NOTICES.txt`、`licenses/third-party/` のmanifest、依存ライセンスと対応するTagLibSharpソース資料を保持します。実際の依存関係との一致は配布Gateで検証します。
 
 ## 7-Zip連携
 
@@ -169,7 +177,8 @@ MidFD は、実行環境に設定ファイルを作成します。
 | ------------------- | ------- |
 | `<active-profile>\Data\Settings\settings.db` | 基本設定（SQLite） |
 | settings.json       | 旧設定のmigration／import元（既存fileのみ） |
-| external_tools.json | 外部ツール定義 |
+| `<AppBase>\Data\Settings\user_data.db` | QuickAccess／MarkSlot／外部ツール／Command Palette利用履歴等（SQLite） |
+| external_tools.json 等 | 旧ユーザーデータJSONの移行元（既存fileのみ） |
 
 個人環境のパスや外部ツール設定が含まれる場合があるため、公開リポジトリへ誤って含めないよう注意してください。
 

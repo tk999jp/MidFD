@@ -18,7 +18,7 @@ public static class PasteSameDirectoryConfirmDialog
         {
             ClientSize = new Size(520, 156),
             FormBorderStyle = FormBorderStyle.FixedDialog,
-            Text = "同じフォルダへの別名コピー確認",
+            Text = MidFD.Services.UiText.Get("dialog.paste_same_directory_confirm.title"),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = false,
@@ -35,7 +35,7 @@ public static class PasteSameDirectoryConfirmDialog
             Top = currentTop,
             Width = contentWidth,
             Height = 0,
-            Text = $"'{fileName}' はこのフォルダに既にあります。",
+            Text = MidFD.Services.UiText.Format("dialog.paste_same_directory_confirm.file_exists", fileName),
             TextAlign = ContentAlignment.MiddleLeft
         };
         titleLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(titleLabel, titleLabel.Width, 28);
@@ -47,16 +47,16 @@ public static class PasteSameDirectoryConfirmDialog
             Top = currentTop,
             Width = contentWidth,
             Height = 0,
-            Text = $"別名コピーを作成しますか？\n作成する場合は '{suggestedName}' になります。",
+            Text = MidFD.Services.UiText.Format("dialog.paste_same_directory_confirm.create_renamed_copy", suggestedName),
             TextAlign = ContentAlignment.MiddleLeft
         };
         messageLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(messageLabel, messageLabel.Width, 40);
         currentTop = messageLabel.Bottom;
 
-        Button yesButton = new Button { Text = "はい(&Y)", UseMnemonic = true, TabIndex = 0, MinimumSize = new Size(88, 30) };
-        Button noButton = new Button { Text = "いいえ(&N)", UseMnemonic = true, TabIndex = 1, MinimumSize = new Size(88, 30) };
-        Button allButton = new Button { Text = "一括(&A)", UseMnemonic = true, TabIndex = 2, MinimumSize = new Size(88, 30) };
-        Button cancelButton = new Button { Text = "キャンセル(&C)", UseMnemonic = true, DialogResult = DialogResult.Cancel, TabIndex = showApplyToAll ? 3 : 2, MinimumSize = new Size(104, 30) };
+        Button yesButton = new Button { Text = MidFD.Services.UiText.Get("dialog.paste_same_directory_confirm.yes"), UseMnemonic = true, TabIndex = 0, MinimumSize = new Size(88, 30) };
+        Button noButton = new Button { Text = MidFD.Services.UiText.Get("dialog.paste_same_directory_confirm.no"), UseMnemonic = true, TabIndex = 1, MinimumSize = new Size(88, 30) };
+        Button allButton = new Button { Text = MidFD.Services.UiText.Get("dialog.paste_same_directory_confirm.all"), UseMnemonic = true, TabIndex = 2, MinimumSize = new Size(88, 30) };
+        Button cancelButton = new Button { Text = MidFD.Services.UiText.Get("dialog.paste_same_directory_confirm.cancel"), UseMnemonic = true, DialogResult = DialogResult.Cancel, TabIndex = showApplyToAll ? 3 : 2, MinimumSize = new Size(104, 30) };
 
         PasteSameDirectoryConfirmAction result = PasteSameDirectoryConfirmAction.Cancel;
         yesButton.Click += (_, _) =>

@@ -22,6 +22,7 @@ public sealed class SettingsSqliteStore
     private readonly string _legacyJsonPath;
     private readonly string _connectionString;
     private readonly string _backupDirectory;
+    private string? _lastKnownPayloadHash;
 
     public SettingsSqliteStore(string dbPath, string legacyJsonPath, string? backupDirectory = null)
     {
@@ -39,24 +40,31 @@ public sealed class SettingsSqliteStore
     {
         try
         {
-            if (File.Exists(_dbPath))
+            PathProbeState dbState = ProbePathState(_dbPath);
+            if (dbState == PathProbeState.Inaccessible)
+            {
+                return CreateRecoveryFailedResult(SettingsLoadStatus.IoFailure, protectPrimaryPayload: true);
+            }
+
+            if (dbState == PathProbeState.Exists)
             {
                 SettingsLoadResult result;
                 try
                 {
                     using (SqliteConnection readConnection = OpenReadOnlyConnection())
                     {
-                        result = TryLoadFromSqlite(readConnection) ?? CreateRecoveryFailedResult(SettingsLoadStatus.Corrupt);
+                        result = TryLoadFromSqlite(readConnection) ?? CreateRecoveryFailedResult(SettingsLoadStatus.Corrupt, protectPrimaryPayload: true);
                     }
                 }
                 catch (Exception primaryException)
                 {
                     result = CreateRecoveryFailedResult(
                         ClassifyLoadFailure(primaryException),
-                        protectPrimaryPayload: primaryException is SettingsVersionException);
+                        protectPrimaryPayload: true);
                 }
                 if (result.CanWritePrimary)
                 {
+                    _lastKnownPayloadHash = TryReadPayloadHash(_dbPath);
                     return result;
                 }
 
@@ -79,19 +87,34 @@ public sealed class SettingsSqliteStore
                     : result;
             }
 
-            SettingsLoadResult? missingPrimaryRecovery = TryLoadBackupOrDefault(null);
-            if (missingPrimaryRecovery != null) return missingPrimaryRecovery;
-            if (!File.Exists(_legacyJsonPath) && EnumerateBackupPaths().Any())
+            PathProbeState backupDirState = ProbePathState(_backupDirectory);
+            if (backupDirState == PathProbeState.Inaccessible)
             {
-                return CreateRecoveryFailedResult(SettingsLoadStatus.Corrupt);
+                return CreateRecoveryFailedResult(SettingsLoadStatus.IoFailure, protectPrimaryPayload: true);
             }
 
-            if (File.Exists(_legacyJsonPath))
+            SettingsLoadResult? missingPrimaryRecovery = TryLoadBackupOrDefault(null);
+            if (missingPrimaryRecovery != null) return missingPrimaryRecovery;
+            PathProbeState legacyJsonState = ProbePathState(_legacyJsonPath);
+            if (legacyJsonState == PathProbeState.Inaccessible)
+            {
+                return CreateRecoveryFailedResult(SettingsLoadStatus.IoFailure, protectPrimaryPayload: true);
+            }
+            if (legacyJsonState == PathProbeState.NotFound && EnumerateBackupPaths().Any())
+            {
+                return CreateRecoveryFailedResult(SettingsLoadStatus.Corrupt, protectPrimaryPayload: true);
+            }
+
+            if (legacyJsonState == PathProbeState.Exists)
             {
                 string json = JsonResourceSafety.ReadValidatedJsonFile(_legacyJsonPath);
                 AppSettings? legacy = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
                 if (legacy == null) throw new JsonException("Legacy settings payload is empty.");
                 legacy.NormalizeChildren();
+                if (ProbePathState(_dbPath) != PathProbeState.NotFound)
+                {
+                    return CreateRecoveryFailedResult(SettingsLoadStatus.IoFailure, protectPrimaryPayload: true);
+                }
                 SettingsLoadResult result;
                 using (SqliteConnection legacyConnection = OpenInitializedConnection())
                 {
@@ -107,9 +130,11 @@ public sealed class SettingsSqliteStore
                 }
                 catch
                 {
+                    // Safe to remove only because we verified _dbPath did not exist before migration.
                     DeleteIfExists(_dbPath);
                     throw;
                 }
+                _lastKnownPayloadHash = TryReadPayloadHash(_dbPath);
                 try { MoveLegacyJsonToBackup(); }
                 catch (Exception backupException)
                 {
@@ -127,11 +152,14 @@ public sealed class SettingsSqliteStore
         catch (Exception ex)
         {
             LogService.Error($"Failed to load settings from SQLite. Path={_dbPath}", ex);
-            return CreateRecoveryFailedResult(ClassifyLoadFailure(ex));
+            return CreateRecoveryFailedResult(ClassifyLoadFailure(ex), protectPrimaryPayload: true);
         }
     }
 
-    public SettingsSaveResult TrySave(AppSettings settings, SettingsManager.SettingsLoadMetadata metadata)
+    public SettingsSaveResult TrySave(
+        AppSettings settings,
+        SettingsManager.SettingsLoadMetadata metadata,
+        bool allowProtectedReplacement = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(metadata);
@@ -150,7 +178,9 @@ public sealed class SettingsSqliteStore
                 transaction.Commit();
             }
             ValidateSettingsDb(tempPath);
+            EnsurePrimaryReadyForReplace(_dbPath, allowProtectedReplacement, _lastKnownPayloadHash);
             AtomicReplace(tempPath, _dbPath);
+            _lastKnownPayloadHash = TryReadPayloadHash(_dbPath);
 
             BackupGenerationStatus backupStatus = CreateAndRotateBackup(_dbPath, snapshotPath);
             if (backupStatus == BackupGenerationStatus.Success)
@@ -417,7 +447,7 @@ public sealed class SettingsSqliteStore
         command.ExecuteNonQuery();
     }
 
-    private SqliteConnection OpenInitializedConnection(string? dbPath = null, bool useWal = true)
+    private SqliteConnection OpenInitializedConnection(string? dbPath = null, bool useWal = false)
     {
         dbPath ??= _dbPath;
         string? directory = Path.GetDirectoryName(dbPath);
@@ -489,6 +519,7 @@ public sealed class SettingsSqliteStore
                     return backupResult with
                     {
                         Status = SettingsLoadStatus.RecoveredFromBackup,
+                        CanWritePrimary = false,
                         RecoveredFromBackup = true,
                         PrimaryPayloadProtected = primaryResult?.PrimaryPayloadProtected == true,
                         ProtectedPrimaryPayloadVersion = primaryResult?.ProtectedPrimaryPayloadVersion,
@@ -579,12 +610,172 @@ public sealed class SettingsSqliteStore
         File.Move(_legacyJsonPath, backupPath, true);
     }
 
+    private enum PathProbeState
+    {
+        NotFound,
+        Exists,
+        Inaccessible
+    }
+
+    private static PathProbeState ProbePathState(string path)
+    {
+        try
+        {
+            _ = File.GetAttributes(path);
+            return PathProbeState.Exists;
+        }
+        catch (FileNotFoundException)
+        {
+            return PathProbeState.NotFound;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return PathProbeState.NotFound;
+        }
+        catch
+        {
+            return PathProbeState.Inaccessible;
+        }
+    }
+
+    private static string? TryReadPayloadHash(string dbPath)
+    {
+        try
+        {
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
+            }.ToString());
+            connection.Open();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT payload_json FROM settings_state WHERE id = 1;";
+            string? payload = Convert.ToString(cmd.ExecuteScalar());
+            return payload is null
+                ? null
+                : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload)));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void EnsurePrimaryReadyForReplace(
+        string targetDbPath,
+        bool allowCorruptReplacement,
+        string? expectedPayloadHash)
+    {
+        PathProbeState dbState = ProbePathState(targetDbPath);
+        if (dbState == PathProbeState.NotFound)
+        {
+            return;
+        }
+        if (dbState == PathProbeState.Inaccessible)
+        {
+            throw new IOException($"Primary settings DB is inaccessible; aborting replacement. Path={targetDbPath}");
+        }
+
+        string connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = targetDbPath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString();
+        string journalMode;
+        try
+        {
+            using var connection = new SqliteConnection(connectionString);
+            connection.Open();
+
+            // Detect logical concurrent commits made after our last load/save (immune to physical WAL checkpoint changes).
+            if (!allowCorruptReplacement && expectedPayloadHash is not null)
+            {
+                using var hashCmd = connection.CreateCommand();
+                hashCmd.CommandText = "SELECT payload_json FROM settings_state WHERE id = 1;";
+                string? currentPayload = Convert.ToString(hashCmd.ExecuteScalar());
+                string? currentHash = currentPayload is null
+                    ? null
+                    : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(currentPayload)));
+                if (!string.Equals(expectedPayloadHash, currentHash, StringComparison.Ordinal))
+                {
+                    throw new IOException($"Settings DB was modified by another writer after load; aborting stale save to preserve committed data. Path={targetDbPath}");
+                }
+            }
+
+            using (var modeCmd = connection.CreateCommand())
+            {
+                modeCmd.CommandText = "PRAGMA journal_mode;";
+                journalMode = Convert.ToString(modeCmd.ExecuteScalar())?.Trim().ToLowerInvariant() ?? string.Empty;
+            }
+
+            if (!string.Equals(journalMode, "wal", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            // Flush WAL commits cleanly before replacing the main DB file.
+            using (var cpCmd = connection.CreateCommand())
+            {
+                cpCmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                using SqliteDataReader reader = cpCmd.ExecuteReader();
+                if (!reader.Read())
+                {
+                    throw new IOException($"WAL checkpoint returned no status row; aborting DB replacement. Path={targetDbPath}");
+                }
+
+                int busy = reader.IsDBNull(0) ? 1 : reader.GetInt32(0);
+                int logFrames = reader.IsDBNull(1) ? -1 : reader.GetInt32(1);
+                int checkpointedFrames = reader.IsDBNull(2) ? -1 : reader.GetInt32(2);
+                if (busy != 0 || logFrames < 0 || checkpointedFrames < logFrames)
+                {
+                    throw new IOException($"WAL checkpoint incomplete (busy={busy}, log={logFrames}, checkpointed={checkpointedFrames}); aborting DB replacement. Path={targetDbPath}");
+                }
+            }
+
+            using (var switchCmd = connection.CreateCommand())
+            {
+                switchCmd.CommandText = "PRAGMA journal_mode=DELETE;";
+                string switched = Convert.ToString(switchCmd.ExecuteScalar())?.Trim().ToLowerInvariant() ?? string.Empty;
+                if (!string.Equals(switched, "delete", StringComparison.Ordinal))
+                {
+                    throw new IOException($"Failed to switch SQLite journal_mode from WAL to DELETE (got '{switched}'). Path={targetDbPath}");
+                }
+            }
+        }
+        catch (SqliteException ex) when (allowCorruptReplacement && ex.SqliteErrorCode is 11 or 26)
+        {
+            // Explicit recovery may replace only genuinely corrupt/non-DB files (SQLITE_CORRUPT=11, SQLITE_NOTADB=26)
+            // and only when no unrecovered WAL sidecar exists. BUSY/LOCKED/IOERR are never treated as corrupt.
+            if (ProbePathState(targetDbPath + "-wal") != PathProbeState.NotFound)
+            {
+                throw;
+            }
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true, EntryPoint = "MoveFileExW")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool MoveFileExWNative(string existingFileName, string newFileName, uint flags);
+
     private static void AtomicReplace(string sourcePath, string targetPath)
     {
         string? directory = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-        if (File.Exists(targetPath)) File.Replace(sourcePath, targetPath, null);
-        else File.Move(sourcePath, targetPath);
+        if (File.Exists(targetPath))
+        {
+            const uint MoveFileReplaceExisting = 0x1;
+            if (!MoveFileExWNative(sourcePath, targetPath, MoveFileReplaceExisting))
+            {
+                int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                throw new IOException($"Failed to replace SQLite DB (Win32 {error}). Path={targetPath}");
+            }
+        }
+        else
+        {
+            File.Move(sourcePath, targetPath);
+        }
     }
 
     private static void DeleteIfExists(string path)

@@ -109,7 +109,7 @@ Get-ChildItem $tempPublishDir -Filter *.pdb -Recurse | Remove-Item -Force
 
 
 # 5.5 Include public documentation and license in package
-$docsToCopy = @("README.md", "CHANGELOG.md", "LICENSE")
+$docsToCopy = @("README.md", "documents.md", "documents_en.md", "CHANGELOG.md", "CHANGELOG_en.md", "LICENSE")
 foreach ($doc in $docsToCopy) {
     $source = Join-Path $rootDir $doc
     if (Test-Path $source) {
@@ -129,6 +129,10 @@ $readmeFirstSource = Join-Path $rootDir "packaging\runtime-guidance\README_FIRST
 if (Test-Path $readmeFirstSource) {
     Copy-Item $readmeFirstSource -Destination $tempPublishDir -Force
 }
+
+# 5.7 Include the FDD dependency license closure. The self-contained installer
+# has its own payload and is intentionally not projected through this ZIP path.
+Copy-FddThirdPartyLicenseMaterials $rootDir $tempPublishDir
 
 # 6. Create ZIP archive
 $zipPath = Join-Path $releaseDir "MidFD-win-x64.zip"

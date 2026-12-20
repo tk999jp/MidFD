@@ -80,15 +80,7 @@ internal sealed class ContentSearchContext
         {
             Span<byte> bom = stackalloc byte[4];
             int count = stream.Read(bom);
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            Encoding encoding = mode switch
-            {
-                ContentSearchEncodingMode.Auto or ContentSearchEncodingMode.Utf8 => new UTF8Encoding(false, true),
-                ContentSearchEncodingMode.ShiftJis => Encoding.GetEncoding(932, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback),
-                ContentSearchEncodingMode.Utf16Le => new UnicodeEncoding(false, true, true),
-                ContentSearchEncodingMode.Utf16Be => new UnicodeEncoding(true, true, true),
-                _ => throw new ArgumentOutOfRangeException(nameof(mode))
-            };
+            Encoding encoding = TextEncodingCatalog.Create(mode, strict: true);
             int offset = 0;
             if (count >= 4 && (bom.SequenceEqual(new byte[] { 0xff, 0xfe, 0, 0 }) || bom.SequenceEqual(new byte[] { 0, 0, 0xfe, 0xff })))
                 throw new DecoderFallbackException("UTF-32はencoding v1で未対応です。");

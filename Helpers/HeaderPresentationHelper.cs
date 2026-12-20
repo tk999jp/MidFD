@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Windows.Forms;
+using System.Collections.ObjectModel;
 using MidFD.Services;
 using MidFD.Models;
 
@@ -13,6 +14,28 @@ namespace MidFD.Helpers
     /// </summary>
     public static class HeaderPresentationHelper
     {
+        internal static IReadOnlyCollection<string> LocalizationResourceKeys { get; } = Array.AsReadOnly(new[]
+        {
+            "header.page",
+            "header.total",
+            "header.items",
+            "header.mark",
+            "header.markSize",
+            "header.markSizeLine",
+            "header.filter.mode",
+            "header.filter.regexMode",
+            "header.filter.clearHint",
+            "header.sort.name",
+            "header.sort.prefix",
+            "header.sort.extension",
+            "header.sort.size",
+            "header.sort.date",
+            "header.sort.created",
+            "header.sort.accessed",
+            "header.used",
+            "header.free"
+        });
+
         public class DisplayStrings
         {
             public string Path { get; set; } = string.Empty;
@@ -77,8 +100,9 @@ namespace MidFD.Helpers
             public long CachedDriveFree { get; set; }
         }
 
-        public static DisplayStrings Build(InputState state)
+        public static DisplayStrings Build(InputState state, Func<string, string>? localize = null)
         {
+            string Text(string key, string fallback) => localize?.Invoke(key) ?? fallback;
             var result = new DisplayStrings();
 
             // 1. Path
@@ -87,10 +111,10 @@ namespace MidFD.Helpers
             // 2. Page
             int page = state.ItemsPerPage > 0 ? (state.CursorIndex / state.ItemsPerPage) + 1 : 1;
             int totalPages = state.ItemsPerPage > 0 ? ((state.ItemCount - 1) / state.ItemsPerPage) + 1 : 1;
-            result.Page = $"Page:{page,2}/{totalPages,-2}";
+            result.Page = $"{Text("header.page", "Page")}:{page,2}/{totalPages,-2}";
 
             // 3. Total / Mark
-            BuildTotalInfo(state, result);
+            BuildTotalInfo(state, result, Text);
 
             // 4. Sort / Filter (Compact, Conditional & Prioritized)
             // 優先順位: 1. Mark, 2. Filter, 3. Sort
@@ -102,20 +126,33 @@ namespace MidFD.Helpers
             if (nameFilterActive || detailFilterActive)
             {
                 result.FilterActive = true;
-                string filterMode = state.FilterUseRegex ? "FILTER中(R)" : "FILTER中";
+                string filterBase = Text("header.filter.mode", "FILTER中");
+                string filterMode = state.FilterUseRegex
+                    ? Text("header.filter.regexMode", $"{filterBase}(R)")
+                    : filterBase;
                 string summary = nameFilterActive ? state.FilterPattern : state.FilterLockSummary;
                 if (nameFilterActive && detailFilterActive)
                 {
                     summary = $"{summary} +{state.FilterLockSummary}";
                 }
-                parts.Add($"{filterMode}: {summary} [Escで解除]");
+                string clearFilterHint = Text("header.filter.clearHint", "Escで解除");
+                parts.Add($"{filterMode}: {summary} [{clearFilterHint}]");
             }
 
             // Sort: 非デフォルト時はMarkの有無に関係なく表示する。
             // MarkとSortはHeader右上で併記し、MarkSizeを保持したままsort状態も示す。
-            string sortStr = state.SortKind.ToString();
+            string sortStr = state.SortKind switch
+            {
+                SortKind.Name => Text("header.sort.name", nameof(SortKind.Name)),
+                SortKind.Ext => Text("header.sort.extension", nameof(SortKind.Ext)),
+                SortKind.Size => Text("header.sort.size", nameof(SortKind.Size)),
+                SortKind.Date => Text("header.sort.date", nameof(SortKind.Date)),
+                SortKind.DateCreated => Text("header.sort.created", nameof(SortKind.DateCreated)),
+                SortKind.DateAccessed => Text("header.sort.accessed", nameof(SortKind.DateAccessed)),
+                _ => state.SortKind.ToString()
+            };
             string ascStr = state.SortAscending ? "▲" : "▼";
-            parts.Add($"S:{sortStr}{ascStr}");
+            parts.Add($"{Text("header.sort.prefix", "S")}:{sortStr}{ascStr}");
 
             result.SortFilter = parts.Count > 0 ? string.Join(" ", parts) : string.Empty;
 
@@ -123,7 +160,7 @@ namespace MidFD.Helpers
             BuildItemInfo(state, result);
 
             // 6. Drive Info
-            BuildDriveInfo(state, result);
+            BuildDriveInfo(state, result, Text);
 
             // 7. Composite Strings for UI (Corrective: inline item size & compact mark summary)
             // FileName [Size] (Directories don't get size)
@@ -143,13 +180,13 @@ namespace MidFD.Helpers
             return result;
         }
 
-        private static void BuildTotalInfo(InputState state, DisplayStrings result)
+        private static void BuildTotalInfo(InputState state, DisplayStrings result, Func<string, string, string> text)
         {
-            result.Total = $"Total:{state.ItemCount,3} Items";
+            result.Total = $"{text("header.total", "Total")}:{state.ItemCount,3} {text("header.items", "Items")}";
 
             if (state.MarkedFiles.Count > 0)
             {
-                result.MarkCountLine = $"Mark:{state.MarkedFiles.Count,3}";
+                result.MarkCountLine = $"{text("header.mark", "Mark")}:{state.MarkedFiles.Count,3}";
                 result.MarkCount = state.MarkedFiles.Count;
 
                 if (state.HasCurrentMarkSummaryCache && !state.IsMarkSummaryPending)
@@ -160,7 +197,7 @@ namespace MidFD.Helpers
                     }
                     else if (!string.IsNullOrWhiteSpace(state.CachedMarkSizeText))
                     {
-                        result.MarkSummaryCompact = $"Mark: {result.MarkCount} MarkSize: {state.CachedMarkSizeText}";
+                        result.MarkSummaryCompact = $"{text("header.mark", "Mark")}: {result.MarkCount} {text("header.markSize", "MarkSize")}: {state.CachedMarkSizeText}";
                     }
 
                     if (!string.IsNullOrWhiteSpace(state.CachedMarkSummary))
@@ -175,14 +212,14 @@ namespace MidFD.Helpers
                     result.MarkSizeText = !state.IsMarkSummaryPending && !string.IsNullOrWhiteSpace(state.CachedMarkSizeText)
                         ? state.CachedMarkSizeText
                         : "?";
-                    result.MarkSizeLine = $"Size:{result.MarkSizeText}";
+                    result.MarkSizeLine = $"{text("header.markSizeLine", "Size")}:{result.MarkSizeText}";
                     return;
                 }
 
-                result.MarkSummary = $"Mark:{state.MarkedFiles.Count,3}";
+                result.MarkSummary = $"{text("header.mark", "Mark")}:{state.MarkedFiles.Count,3}";
                 result.MarkSizeText = "?";
-                result.MarkSizeLine = "Size:?";
-                result.MarkSummaryCompact = $"Mark: {result.MarkCount} MarkSize: ?";
+                result.MarkSizeLine = $"{text("header.markSizeLine", "Size")}:?";
+                result.MarkSummaryCompact = $"{text("header.mark", "Mark")}: {result.MarkCount} {text("header.markSize", "MarkSize")}: ?";
             }
         }
 
@@ -281,10 +318,10 @@ namespace MidFD.Helpers
             }
         }
 
-        private static void BuildDriveInfo(InputState state, DisplayStrings result)
+        private static void BuildDriveInfo(InputState state, DisplayStrings result, Func<string, string, string> text)
         {
-            string driveUsedText = "Used:---";
-            string driveFreeText = "Free:---";
+            string driveUsedText = $"{text("header.used", "Used")}:---";
+            string driveFreeText = $"{text("header.free", "Free")}:---";
 
             string root = NetworkPathResolutionPolicy.GetPathRoot(state.CurrentPath);
             if (NetworkPathResolutionPolicy.IsAuxiliaryResolutionDeferred(state.CurrentPath))
@@ -299,8 +336,8 @@ namespace MidFD.Helpers
                     reason: "unc-path");
                 if (state.HasCachedDriveInfo)
                 {
-                    driveUsedText = $"Used:{FileOperationService.FormatSize(state.CachedDriveUsed)}";
-                    driveFreeText = $"Free:{FileOperationService.FormatSize(state.CachedDriveFree)}";
+                    driveUsedText = $"{text("header.used", "Used")}:{FileOperationService.FormatSize(state.CachedDriveUsed)}";
+                    driveFreeText = $"{text("header.free", "Free")}:{FileOperationService.FormatSize(state.CachedDriveFree)}";
                 }
                 result.DriveUsed = driveUsedText;
                 result.DriveFree = driveFreeText;
@@ -320,15 +357,15 @@ namespace MidFD.Helpers
                         long free = drive.AvailableFreeSpace;
                         long used = total - free;
 
-                        driveUsedText = $"Used:{FileOperationService.FormatSize(used)}";
-                        driveFreeText = $"Free:{FileOperationService.FormatSize(free)}";
+                        driveUsedText = $"{text("header.used", "Used")}:{FileOperationService.FormatSize(used)}";
+                        driveFreeText = $"{text("header.free", "Free")}:{FileOperationService.FormatSize(free)}";
                     }
                 }
             }
             catch
             {
-                driveUsedText = "Used:---";
-                driveFreeText = "Free:---";
+                driveUsedText = $"{text("header.used", "Used")}:---";
+                driveFreeText = $"{text("header.free", "Free")}:---";
             }
 
             result.DriveUsed = driveUsedText;

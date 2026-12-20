@@ -398,7 +398,7 @@ internal sealed class BrowserNavigationWorkflowApplicationCoordinator
         {
             return new BrowserQuickAccessRegistrationExecution(
                 false,
-                "QuickAccess を保存できませんでした。ストレージを確認してください。",
+                UiText.Get("quickAccess.message.saveFailed"),
                 navigation);
         }
         return new BrowserQuickAccessRegistrationExecution(true, message, navigation);
@@ -581,7 +581,7 @@ internal sealed class BrowserNavigationWorkflowApplicationCoordinator
                     null,
                     null,
                     new InvalidOperationException(
-                        "指定したファイルは現在の表示条件で一覧に表示できないため選択できません。フィルターや表示設定を確認してください。"));
+                        UiText.Get("browser.navigation.focusTargetFiltered")));
             }
 
             executionOptions = options with { SnapshotPolicy = BrowserLoadCoordinator.SnapshotPolicy.ReuseSnapshot };
@@ -966,7 +966,7 @@ internal sealed class BrowserNavigationWorkflowApplicationCoordinator
         {
             return BrowserReloadPlan.Blocked;
         }
-        if (Directory.Exists(currentPath))
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out _) || Directory.Exists(currentPath))
         {
             return new BrowserReloadPlan(BrowserReloadPlanKind.Reload, currentPath, null);
         }
@@ -1202,7 +1202,7 @@ internal sealed class BrowserNavigationWorkflowApplicationCoordinator
                 _browser.CurrentPath,
                 request,
                 null,
-                new IOException("History navigation preparation failed."));
+                new IOException(UiText.Get("browser.navigation.historyPreparationFailed")));
         }
 
         return new BrowserHistoryNavigationStart(

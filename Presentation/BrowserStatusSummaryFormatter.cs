@@ -1,4 +1,5 @@
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Presentation;
 
@@ -8,8 +9,8 @@ internal static class BrowserStatusSummaryFormatter
     {
         var parts = new List<string>
         {
-            $"Mark: {state.MarkCount}",
-            $"Select: {state.SelectionCount}"
+            UiText.Format("browser.status.mark", state.MarkCount),
+            UiText.Format("browser.status.select", state.SelectionCount)
         };
 
         if (!string.IsNullOrWhiteSpace(state.TargetText))
@@ -19,12 +20,14 @@ internal static class BrowserStatusSummaryFormatter
 
         if (state.ClipboardMode != BrowserClipboardStatusMode.None && state.ClipboardCount > 0)
         {
-            string mode = state.ClipboardMode == BrowserClipboardStatusMode.Cut ? "Cut" : "Copy";
-            parts.Add($"Clipboard: {mode} {state.ClipboardCount}");
+            string clipboardKey = state.ClipboardMode == BrowserClipboardStatusMode.Cut
+                ? "browser.status.clipboard.cut"
+                : "browser.status.clipboard.copy";
+            parts.Add(UiText.Format(clipboardKey, state.ClipboardCount));
         }
         else if (state.CanPaste)
         {
-            parts.Add("Clipboard: Paste可");
+            parts.Add(UiText.Get("browser.status.clipboard.pasteAvailable"));
         }
 
         if (!string.IsNullOrWhiteSpace(state.DragStatusText))

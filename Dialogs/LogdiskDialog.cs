@@ -3,6 +3,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -36,7 +37,7 @@ public static class LogdiskDialog
             Top = currentTop,
             Width = contentWidth,
             AutoSize = true,
-            Text = "変更するドライブ名を入力してください",
+            Text = UiText.Get("dialog.logdisk.prompt"),
             Font = new Font("Meiryo UI", 11F)
         };
         form.Controls.Add(promptLabel);
@@ -92,9 +93,7 @@ public static class LogdiskDialog
             Width = contentWidth,
             Font = new Font("Consolas", 11F),
             DropDownStyle = ComboBoxStyle.DropDown,
-            Text = defaultPath,
-            MaxDropDownItems = Helpers.LogdiskDropdownLayoutPolicy.MaxVisibleRows,
-            IntegralHeight = true
+            Text = defaultPath
         };
 
         var normalizedHistory = new List<string>();
@@ -119,47 +118,21 @@ public static class LogdiskDialog
         }
 
         form.Controls.Add(inputBox);
+        var historySelection = new Helpers.DirectoryHistorySelection(inputBox, normalizedHistory);
         Helpers.DirectoryPathCompletionController? completionController = null;
-        string? lastSetText = defaultPath;
-        int historyIndex = -1;
-
-        void ApplyHistorySelection(int index)
-        {
-            if (index < 0 || index >= normalizedHistory.Count)
-            {
-                return;
-            }
-
-            historyIndex = index;
-            inputBox.SelectedIndex = index;
-            inputBox.Text = normalizedHistory[index];
-            lastSetText = inputBox.Text;
-            inputBox.SelectAll();
-        }
-
-        void SyncHistoryIndexFromText()
-        {
-            string trimmedCurrent = inputBox.Text.TrimEnd('\\', '/');
-            int foundIndex = normalizedHistory.FindIndex(h =>
-                string.Equals(h.TrimEnd('\\', '/'), trimmedCurrent, StringComparison.OrdinalIgnoreCase));
-
-            historyIndex = foundIndex;
-            inputBox.SelectedIndex = foundIndex >= 0 ? foundIndex : -1;
-        }
 
         void OpenNativeHistoryDropdown()
         {
             completionController?.CloseCompletionPopup();
-            SyncHistoryIndexFromText();
+            historySelection.SynchronizeIndexFromText();
             inputBox.DroppedDown = true;
         }
 
-        inputBox.DropDown += (_, _) => SyncHistoryIndexFromText();
+        inputBox.DropDown += (_, _) => historySelection.SynchronizeIndexFromText();
 
         inputBox.SelectionChangeCommitted += (_, _) =>
         {
-            historyIndex = inputBox.SelectedIndex;
-            lastSetText = inputBox.Text;
+            historySelection.RecordSelectionChangeCommitted();
         };
 
         try
@@ -179,6 +152,23 @@ public static class LogdiskDialog
                     return;
                 }
 
+                if (MoveDestinationHistoryKeyPolicy.ShouldOpenHistoryDropDown(
+                        e.KeyData,
+                        hasHistory: historySelection.HasCandidates,
+                        completionPopupVisible: completionController?.IsCompletionPopupVisible == true,
+                        dropDownOpen: inputBox.DroppedDown,
+                        selectionStart: inputBox.SelectionStart,
+                        selectionLength: inputBox.SelectionLength,
+                        textLength: inputBox.Text.Length,
+                        handled: e.Handled,
+                        suppressKeyPress: e.SuppressKeyPress))
+                {
+                    OpenNativeHistoryDropdown();
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return;
+                }
+
                 if (Helpers.LogdiskDropdownLayoutPolicy.IsNativeHistoryShortcut(e.KeyData))
                 {
                     OpenNativeHistoryDropdown();
@@ -192,35 +182,8 @@ public static class LogdiskDialog
                     return;
                 }
 
-                if (normalizedHistory.Count == 0)
+                if (historySelection.MoveSelection(e.KeyCode))
                 {
-                    return;
-                }
-
-                if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down)
-                {
-                    string currentText = inputBox.Text;
-                    if (currentText != lastSetText)
-                    {
-                        string trimmedCurrent = currentText.TrimEnd('\\', '/');
-                        int foundIndex = normalizedHistory.FindIndex(h => string.Equals(h.TrimEnd('\\', '/'), trimmedCurrent, StringComparison.OrdinalIgnoreCase));
-                        historyIndex = foundIndex;
-                    }
-
-                    if (e.KeyCode == Keys.Up)
-                    {
-                        historyIndex = historyIndex < 0
-                            ? 0
-                            : Math.Min(historyIndex + 1, normalizedHistory.Count - 1);
-                    }
-                    else // Keys.Down
-                    {
-                        historyIndex = historyIndex < 0
-                            ? 0
-                            : Math.Max(historyIndex - 1, 0);
-                    }
-
-                    ApplyHistorySelection(historyIndex);
                     e.Handled = true;
                     e.SuppressKeyPress = true;
                 }
@@ -240,7 +203,7 @@ public static class LogdiskDialog
 
             Button btnOk = new Button()
             {
-                Text = "OK(O)",
+                Text = UiText.Get("dialog.logdisk.ok"),
                 DialogResult = DialogResult.OK,
                 Font = new Font("Meiryo UI", 10F),
                 MinimumSize = new Size(100, 30)
@@ -248,7 +211,7 @@ public static class LogdiskDialog
 
             Button btnCancel = new Button()
             {
-                Text = "キャンセル(C)",
+                Text = UiText.Get("dialog.logdisk.cancel"),
                 DialogResult = DialogResult.Cancel,
                 Font = new Font("Meiryo UI", 10F),
                 MinimumSize = new Size(120, 30)
@@ -269,13 +232,6 @@ public static class LogdiskDialog
 
             form.Shown += (s, e) =>
             {
-                Rectangle workingArea = Screen.FromControl(form).WorkingArea;
-                int itemHeight = Math.Max(inputBox.ItemHeight, inputBox.Font.Height + 4);
-                inputBox.DropDownHeight = Helpers.LogdiskDropdownLayoutPolicy.CalculateDropDownHeight(
-                    itemHeight,
-                    workingArea.Bottom,
-                    inputBox.PointToScreen(new Point(0, inputBox.Height)).Y);
-
                 // 入力欄にフォーカス（全選択状態で）
                 inputBox.SelectAll();
                 inputBox.Focus();

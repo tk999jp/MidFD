@@ -78,6 +78,14 @@ internal sealed class MainMenuConstructionCoordinator
         public required Action OpenWorkspaceSnapshotDialog { get; init; }
         public required Action ShowSystemInformation { get; init; }
         public required Action OpenSettings { get; init; }
+        public required string LanguageMenuText { get; init; }
+        public required string AutomaticLanguageMenuText { get; init; }
+        public required string EnglishLanguageMenuText { get; init; }
+        public required string JapaneseLanguageMenuText { get; init; }
+        public required Func<string?> GetRequestedUiLanguage { get; init; }
+        public required Action<string> SelectUiLanguage { get; init; }
+        public Action? OpenTransferQueue { get; init; }
+        public Action? OpenTransferHistory { get; init; }
         public required Action OpenManagedTrashDialog { get; init; }
         public required Action ShowMenuKeyHint { get; init; }
         public required Action ShowCommandList { get; init; }
@@ -107,8 +115,10 @@ internal sealed class MainMenuConstructionCoordinator
         fileMenu.DropDownItems.Add(context.CreateMenuItem("開く(&O)", (s, e) => context.ExecuteBrowserOpen(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserExecute), commandId: CommandIds.BrowserExecute));
         fileMenu.DropDownItems.Add(context.CreateMenuItem("マークしたファイルを既定アプリで開く(&B)", (s, e) => context.ExecuteBrowserDefaultOpenMarked(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null, commandId: CommandIds.BrowserDefaultOpenMarked));
         fileMenu.DropDownItems.Add(context.CreateMenuItem("属性変更(&A)", (s, e) => context.ExecuteAttribute(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserChangeAttributes)));
-        fileMenu.DropDownItems.Add(context.CreateMenuItem("コピー(&C)", (s, e) => context.ExecuteCopy(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.FileCopy)));
-        fileMenu.DropDownItems.Add(context.CreateMenuItem("移動(&M)", (s, e) => context.ExecuteMove(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.FileMove)));
+        fileMenu.DropDownItems.Add(context.CreateMenuItem("コピー(&C)", (s, e) => context.ExecuteCopy(), browserOnly: true, requiresIdle: false, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.FileCopy), commandId: CommandIds.FileCopy));
+        fileMenu.DropDownItems.Add(context.CreateMenuItem("移動(&M)", (s, e) => context.ExecuteMove(), browserOnly: true, requiresIdle: false, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.FileMove), commandId: CommandIds.FileMove));
+        fileMenu.DropDownItems.Add(context.CreateMenuItem("コピー・移動管理(&Q)...", (s, e) => context.OpenTransferQueue?.Invoke(), browserOnly: false, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.AppOpenTransferQueue), commandId: CommandIds.AppOpenTransferQueue));
+        fileMenu.DropDownItems.Add(context.CreateMenuItem("コピー・移動履歴", (s, e) => context.OpenTransferHistory?.Invoke(), browserOnly: false, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null, commandId: CommandIds.AppOpenTransferQueue));
         fileMenu.DropDownItems.Add(context.CreateMenuItem("名前変更(&R)", (s, e) => context.ExecuteRename(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.FileRename)));
         fileMenu.DropDownItems.Add(context.CreateMenuItem("削除(&D)", (s, e) => context.ExecuteDelete(), browserOnly: true, requiresIdle: true, requiresSelection: true, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.FileDelete)));
         fileMenu.DropDownItems.Add(context.CreateMenuItem("MidFD管理ゴミ箱を空にする(&T)", (s, e) => context.EmptyMidFdManagedTrash(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null));
@@ -144,6 +154,32 @@ internal sealed class MainMenuConstructionCoordinator
         viewMenu.DropDownItems.Add(context.CreateMenuItem("Logdisk(&L)", (s, e) => context.ExecuteLogdisk(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserLogdisk)));
         viewMenu.DropDownItems.Add(new ToolStripSeparator());
         viewMenu.DropDownItems.Add(context.CreateMenuItem("配色設定...(&A)", (s, e) => context.OpenFileListColorSettings(), browserOnly: false, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null));
+        ToolStripMenuItem languageMenu = new MidFD.Controls.TightCascadeToolStripMenuItem(context.LanguageMenuText);
+        if (languageMenu.DropDown is ToolStripDropDownMenu languageDropDown)
+        {
+            languageDropDown.ShowCheckMargin = true;
+        }
+        ToolStripMenuItem automaticLanguageMenuItem = context.CreateMenuItem(context.AutomaticLanguageMenuText, (_, _) => context.SelectUiLanguage("auto"), browserOnly: false, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null);
+        ToolStripMenuItem englishLanguageMenuItem = context.CreateMenuItem(context.EnglishLanguageMenuText, (_, _) => context.SelectUiLanguage("en-US"), browserOnly: false, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null);
+        ToolStripMenuItem japaneseLanguageMenuItem = context.CreateMenuItem(context.JapaneseLanguageMenuText, (_, _) => context.SelectUiLanguage("ja-JP"), browserOnly: false, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: null);
+        languageMenu.DropDownItems.Add(automaticLanguageMenuItem);
+        languageMenu.DropDownItems.Add(englishLanguageMenuItem);
+        languageMenu.DropDownItems.Add(japaneseLanguageMenuItem);
+        languageMenu.DropDownOpening += (_, _) =>
+        {
+            if (languageMenu.DropDown is ToolStripDropDownMenu openingDropDown)
+            {
+                openingDropDown.ShowCheckMargin = true;
+            }
+            string? requestedValue = context.GetRequestedUiLanguage();
+            string requestedLanguage = string.IsNullOrWhiteSpace(requestedValue)
+                ? "auto"
+                : requestedValue.Trim();
+            automaticLanguageMenuItem.Checked = string.Equals(requestedLanguage, "auto", StringComparison.OrdinalIgnoreCase);
+            englishLanguageMenuItem.Checked = string.Equals(requestedLanguage, "en-US", StringComparison.OrdinalIgnoreCase);
+            japaneseLanguageMenuItem.Checked = string.Equals(requestedLanguage, "ja-JP", StringComparison.OrdinalIgnoreCase);
+        };
+        viewMenu.DropDownItems.Add(languageMenu);
 
         ToolStripMenuItem moveMenu = new("移動(&G)");
         moveMenu.DropDownItems.Add(context.CreateMenuItem("親へ(&U)", (s, e) => context.NavigateParent(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserNavigateParent)));
@@ -152,7 +188,7 @@ internal sealed class MainMenuConstructionCoordinator
         moveMenu.DropDownItems.Add(context.CreateMenuItem("Top(&T)", (s, e) => context.ExecuteTop(), browserOnly: true, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserCursorTop), commandId: CommandIds.BrowserCursorTop));
         moveMenu.DropDownItems.Add(context.CreateMenuItem("Bottom(&B)", (s, e) => context.ExecuteBottom(), browserOnly: true, requiresIdle: false, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserCursorBottom), commandId: CommandIds.BrowserCursorBottom));
         moveMenu.DropDownItems.Add(context.CreateMenuItem("Tree(&E)", (s, e) => context.ExecuteTreeDialog(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserTree)));
-        moveMenu.DropDownItems.Add(context.CreateMenuItem("QuickAccess(&Q)", (s, e) => context.ExecuteQuickAccess(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserQuickAccess)));
+        moveMenu.DropDownItems.Add(context.CreateMenuItem("QuickAccess(&Q)", (s, e) => context.ExecuteQuickAccess(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserQuickAccess), commandId: CommandIds.BrowserQuickAccess));
         moveMenu.DropDownItems.Add(context.CreateMenuItem("ディレクトリ履歴: 戻る(&A)", (s, e) => context.NavigateBack(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserNavigateBack)));
         moveMenu.DropDownItems.Add(context.CreateMenuItem("ディレクトリ履歴: 進む(&D)", (s, e) => context.NavigateForward(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserNavigateForward)));
         moveMenu.DropDownItems.Add(context.CreateMenuItem("タブ履歴: 戻る(&H)", (s, e) => context.NavigateTabHistoryBack(), browserOnly: true, requiresIdle: true, requiresSelection: false, requiresFile: false, requiresEditorTarget: false, requiresExactlyTwoSelection: false, requiresTwoFiles: false, shortcutHint: context.GetBrowserCommandShortcutHint(CommandIds.BrowserTabHistoryBack)));

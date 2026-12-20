@@ -39,8 +39,8 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         int currentCount = _browser.Selection.Count;
         int savedCount = _persistence.GetPersistedMarkedPathCount();
         return _persistence.PersistMarksAcrossRestart
-            ? $"再起動復元: ON / 現在 {currentCount} 件 / 保存済み {savedCount} 件{Environment.NewLine}終了時に保存し、次回起動時は存在する path だけ復元します"
-            : $"再起動復元: OFF / 保存済み {savedCount} 件を保持中{Environment.NewLine}ON に戻すまで自動復元しません。";
+            ? UiText.Format("application.mark_slot.persistence_summary_enabled", currentCount, savedCount)
+            : UiText.Format("application.mark_slot.persistence_summary_disabled", savedCount);
     }
 
     public BrowserMarkSlotGlobalSummary BuildGlobalSummary(BrowserTabState activeState)
@@ -211,7 +211,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(slotNumber);
         }
-        return new MarkSlotActionResult(true, $"マークスロット {slotNumber} に保存しました ({slot.Paths.Count}件)");
+        return new MarkSlotActionResult(true, UiText.Format("application.mark_slot.saved_current_tab", slotNumber, slot.Paths.Count));
     }
 
     public MarkSlotActionResult SaveAggregation(
@@ -234,12 +234,10 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(slotNumber);
         }
-        string scopeText = string.Equals(aggregation.SourceScope, MarkSlotSourceScopes.CurrentCategory, StringComparison.Ordinal)
-            ? "現在カテゴリの全マーク"
-            : "Workspace全体の全マーク";
-        return new MarkSlotActionResult(
-            true,
-            $"マークスロット {slotNumber} に{scopeText}を保存しました (raw {aggregation.RawMarkCount}件 / 保存 {aggregation.UniquePathCount}件)");
+        string resultKey = string.Equals(aggregation.SourceScope, MarkSlotSourceScopes.CurrentCategory, StringComparison.Ordinal)
+            ? "application.mark_slot.saved_current_category"
+            : "application.mark_slot.saved_workspace";
+        return new MarkSlotActionResult(true, UiText.Format(resultKey, slotNumber, aggregation.RawMarkCount, aggregation.UniquePathCount));
     }
 
     public MarkSlotActionResult RestoreToCurrentTab(int slotNumber, BrowserTabState currentState)
@@ -248,7 +246,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         List<string> slotPaths = DistinctPaths(slot.Paths);
         if (slotPaths.Count == 0)
         {
-            return new MarkSlotActionResult(false, $"マークスロット {slotNumber} は空です。");
+            return new MarkSlotActionResult(false, UiText.Format("application.mark_slot.restore_empty", slotNumber));
         }
 
         List<MarkPathKind> restoredMarkKinds = ValidateExistingPaths(slotPaths, out int missingCount);
@@ -259,8 +257,8 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         persistedState.MarkedPaths = _browser.Selection.Snapshot().ToList();
         _tabs.PersistAfterMarkMutation(persistedState);
         string message = missingCount > 0
-            ? $"マークスロット {slotNumber} を復元しました ({restoredPaths.Count}件 / {missingCount}件見つからず)"
-            : $"マークスロット {slotNumber} を復元しました ({restoredPaths.Count}件)";
+            ? UiText.Format("application.mark_slot.restored_with_missing", slotNumber, restoredPaths.Count, missingCount)
+            : UiText.Format("application.mark_slot.restored", slotNumber, restoredPaths.Count);
         return new MarkSlotActionResult(true, message);
     }
 
@@ -272,7 +270,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(slotNumber);
         }
-        return new MarkSlotActionResult(true, $"マークスロット {slotNumber} の名前を更新しました");
+        return new MarkSlotActionResult(true, UiText.Format("application.mark_slot.renamed", slotNumber));
     }
 
     public MarkSlotActionResult Delete(int slotNumber, int slotCount)
@@ -283,14 +281,14 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(slotNumber);
         }
-        return new MarkSlotActionResult(true, $"マークスロット {slotNumber} を削除しました");
+        return new MarkSlotActionResult(true, UiText.Format("application.mark_slot.deleted", slotNumber));
     }
 
     public MarkSlotActionResult RemoveItems(int slotNumber, IReadOnlyCollection<string> paths, int slotCount)
     {
         if (paths == null || paths.Count == 0)
         {
-            return new MarkSlotActionResult(false, "削除対象のパスが指定されていません。");
+            return new MarkSlotActionResult(false, UiText.Get("application.mark_slot.remove_items_no_paths"));
         }
 
         MarkSlotEntry slot = GetSlot(slotNumber);
@@ -300,7 +298,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         int removedCount = initialCount - slot.Paths.Count;
         if (removedCount == 0)
         {
-            return new MarkSlotActionResult(false, "削除対象のパスがスロット内に見つかりません。");
+            return new MarkSlotActionResult(false, UiText.Get("application.mark_slot.remove_items_not_found"));
         }
 
         slot.SavedAtUtc = DateTime.UtcNow;
@@ -308,7 +306,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(slotNumber);
         }
-        return new MarkSlotActionResult(true, $"マークスロット {slotNumber} から {removedCount} 件の項目を削除しました。");
+        return new MarkSlotActionResult(true, UiText.Format("application.mark_slot.items_removed", slotNumber, removedCount));
     }
 
     public MarkSlotSetOperationPreviewResult BuildSetOperationPreview(
@@ -385,7 +383,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         List<string> paths = DistinctPaths(request.ResultPaths, removeBlank: true);
         if (paths.Count == 0)
         {
-            return new MarkSlotActionResult(false, "0件の演算結果は保存できません。");
+            return new MarkSlotActionResult(false, UiText.Get("application.mark_slot.set_result_empty"));
         }
 
         MarkSlotEntry slot = GetSlot(request.TargetSlotNumber);
@@ -403,7 +401,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(request.TargetSlotNumber);
         }
-        return new MarkSlotActionResult(true, $"演算結果をマークスロット {request.TargetSlotNumber} に保存しました ({paths.Count}件)");
+        return new MarkSlotActionResult(true, UiText.Format("application.mark_slot.set_result_saved", request.TargetSlotNumber, paths.Count));
     }
 
     public bool TryExportSlot(string filePath, int slotNumber, out string errorMessage) =>
@@ -427,7 +425,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return MarkSlotSaveFailed(slotNumber);
         }
-        return new MarkSlotActionResult(true, $"マークスロット {slotNumber} にインポートしました ({target.Paths.Count}件)");
+        return new MarkSlotActionResult(true, UiText.Format("application.mark_slot.imported", slotNumber, target.Paths.Count));
     }
 
     public bool TryExportAllSlots(string filePath, int slotCount, out string errorMessage) =>
@@ -450,8 +448,8 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         persistedState.MarkedPaths = _browser.Selection.Snapshot().ToList();
         _tabs.PersistAfterMarkMutation(persistedState);
         string message = missingCount > 0
-            ? $"演算結果を現在タブへ適用しました ({restoredPaths.Count}件 / {missingCount}件見つからず)"
-            : $"演算結果を現在タブへ適用しました ({restoredPaths.Count}件)";
+            ? UiText.Format("application.mark_slot.set_result_applied_with_missing", restoredPaths.Count, missingCount)
+            : UiText.Format("application.mark_slot.set_result_applied", restoredPaths.Count);
         return new MarkSlotActionResult(true, message);
     }
 
@@ -487,7 +485,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         {
             return new MarkSlotClipboardActionResult(
                 false,
-                "このKDSL_RESULTには取り込み対象の変更ファイルがありません。現在MarkとMarkSlotは変更していません。",
+                UiText.Get("application.mark_slot.clipboard_no_changes"),
                 Array.Empty<string>(),
                 repositoryRoot,
                 importResult.MissingFileCount,
@@ -512,10 +510,12 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
         }
 
         int unresolvedCount = importResult.UnresolvedPaths?.Count ?? 0;
-        string unresolvedInfo = unresolvedCount > 0 ? $"（未解決{unresolvedCount}件）" : string.Empty;
+        string unresolvedInfo = unresolvedCount > 0
+            ? UiText.Format("application.mark_slot.clipboard_unresolved_suffix", unresolvedCount)
+            : string.Empty;
         return new MarkSlotClipboardActionResult(
             true,
-            $"RESULTのpathで現在Markを置換しました（取込後{replacementPaths.Count}件）{unresolvedInfo}。MarkSlotは変更していません。",
+            UiText.Format("application.mark_slot.clipboard_replaced", replacementPaths.Count, unresolvedInfo),
             replacementPaths,
             repositoryRoot,
             importResult.MissingFileCount,
@@ -536,18 +536,19 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
     {
         string message = importResult.FailureReason switch
         {
-            MarkSlotClipboardImportFailureReason.KdslResultNotFound => "KDSL_RESULTが見つかりません。",
-            MarkSlotClipboardImportFailureReason.KdslResultFenceUnclosed => "KDSL_RESULTのfenceが閉じられていません。",
-            MarkSlotClipboardImportFailureReason.MalformedChangeSection => "KDSL_RESULTの「変更:」セクション形式を認識できません。「変更:」は独立した行で出力してください。",
-            MarkSlotClipboardImportFailureReason.NoExplicitFiles => "「変更:」に変更ファイルが列挙されていません。",
-            MarkSlotClipboardImportFailureReason.NoValidExistingFiles => $"Mark可能な既存fileがありません（削除・不存在{importResult.MissingFileCount}件、directory{importResult.DirectoryPathCount}件）。",
-            MarkSlotClipboardImportFailureReason.InvalidEntriesDetected => "変更entryに構文不正またはrepo外pathがあります。",
-            _ => "RESULTをMarkへ適用できませんでした。"
+            MarkSlotClipboardImportFailureReason.KdslResultNotFound => UiText.Get("application.mark_slot.clipboard_failure_result_missing"),
+            MarkSlotClipboardImportFailureReason.KdslResultFenceUnclosed => UiText.Get("application.mark_slot.clipboard_failure_fence_unclosed"),
+            MarkSlotClipboardImportFailureReason.MalformedChangeSection => UiText.Get("application.mark_slot.clipboard_failure_change_section_invalid"),
+            MarkSlotClipboardImportFailureReason.NoExplicitFiles => UiText.Get("application.mark_slot.clipboard_failure_no_files"),
+            MarkSlotClipboardImportFailureReason.NoValidExistingFiles => UiText.Format("application.mark_slot.clipboard_failure_no_existing_files", importResult.MissingFileCount, importResult.DirectoryPathCount),
+            MarkSlotClipboardImportFailureReason.InvalidEntriesDetected => BuildInvalidEntryFailureMessage(importResult),
+            MarkSlotClipboardImportFailureReason.RepositoryRootUnavailable => UiText.Get("application.mark_slot.clipboard_failure_repository_root_unavailable"),
+            _ => UiText.Get("application.mark_slot.clipboard_failure_generic")
         };
 
         return new MarkSlotClipboardActionResult(
             false,
-            $"{message}現在MarkとMarkSlotは変更していません。",
+            UiText.Format("application.mark_slot.clipboard_failure_no_change", message),
             Array.Empty<string>(),
             repositoryRoot,
             importResult.MissingFileCount,
@@ -560,6 +561,35 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
             EntryDiagnostics: importResult.EntryDiagnostics,
             DeclaredCount: importResult.DeclaredCount,
             ListedEntryCount: importResult.ListedEntryCount);
+    }
+
+    private static string BuildInvalidEntryFailureMessage(MarkSlotClipboardImportResult importResult)
+    {
+        IReadOnlyList<MarkSlotClipboardEntryDiagnostic> diagnostics = importResult.EntryDiagnostics
+            ?? Array.Empty<MarkSlotClipboardEntryDiagnostic>();
+        var reasons = new List<string>();
+
+        if (importResult.SyntaxInvalidEntryCount > 0
+            || diagnostics.Any(static item => item.Kind == MarkSlotClipboardEntryDiagnosticKind.SyntaxInvalid))
+        {
+            reasons.Add(UiText.Get("application.mark_slot.clipboard_invalid_syntax_entry"));
+        }
+
+        if (importResult.OutsideRepositoryPathCount > 0
+            || diagnostics.Any(static item => item.Kind == MarkSlotClipboardEntryDiagnosticKind.OutsideRepository))
+        {
+            reasons.Add(UiText.Get("application.mark_slot.clipboard_outside_repository_entry"));
+        }
+
+        if (importResult.AmbiguousEntryCount > 0
+            || diagnostics.Any(static item => item.Kind == MarkSlotClipboardEntryDiagnosticKind.Ambiguous))
+        {
+            reasons.Add(UiText.Get("application.mark_slot.clipboard_ambiguous_entry"));
+        }
+
+        return reasons.Count == 0
+            ? UiText.Get("application.mark_slot.clipboard_invalid_entry_generic")
+            : UiText.Format("application.mark_slot.clipboard_invalid_entry_details", string.Join(" ", reasons));
     }
 
     internal static MarkSlotClipboardActionResult BuildClipboardImportFailure(
@@ -587,11 +617,11 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
 
     public static string GetOperationLabel(string operationKind) => operationKind switch
     {
-        MarkSlotSetOperations.And => "AND",
-        MarkSlotSetOperations.AMinusB => "A-B",
-        MarkSlotSetOperations.BMinusA => "B-A",
-        MarkSlotSetOperations.Xor => "XOR",
-        _ => "OR"
+        MarkSlotSetOperations.And => UiText.Get("application.mark_slot.operation.and"),
+        MarkSlotSetOperations.AMinusB => UiText.Get("application.mark_slot.operation.a_minus_b"),
+        MarkSlotSetOperations.BMinusA => UiText.Get("application.mark_slot.operation.b_minus_a"),
+        MarkSlotSetOperations.Xor => UiText.Get("application.mark_slot.operation.xor"),
+        _ => UiText.Get("application.mark_slot.operation.or")
     };
 
     internal static List<string> CreatePersistableMarkedPaths(
@@ -660,7 +690,7 @@ internal sealed class BrowserMarkSlotWorkflowApplicationCoordinator
     }
 
     private static MarkSlotActionResult MarkSlotSaveFailed(int slotNumber) =>
-        new(false, $"マークスロット {slotNumber} を保存できませんでした。ストレージを確認してください。");
+        new(false, UiText.Format("application.mark_slot.save_failed", slotNumber));
 
     private static List<string> DistinctPaths(IEnumerable<string>? paths, bool removeBlank = false) =>
         (paths ?? Array.Empty<string>())

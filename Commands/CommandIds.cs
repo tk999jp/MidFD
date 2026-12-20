@@ -11,6 +11,7 @@ public static class CommandIds
     public const string BrowserDefaultOpen = "browser.default_open";
     public const string BrowserOpenPlaybackLocked = "browser.media.open_playback_locked";
     public const string BrowserDefaultOpenMarked = "browser.default_open_marked";
+    public const string BrowserPlaylistAdd = "browser.playlist.add";
     public const string BrowserOpenWith = "browser.open_with";
     public const string BrowserSendTo = "browser.send_to";
     public const string BrowserDragOut = "browser.drag.out";
@@ -22,6 +23,8 @@ public static class CommandIds
     public const string BrowserCursorTop = "browser.cursor.top";
     public const string BrowserCursorBottom = "browser.cursor.bottom";
     public const string BrowserNamePrefixJump = "browser.name_prefix_jump";
+    public const string BrowserIncrementalSearch = "browser.incremental_search";
+    public const string BrowserToggleIncrementalSearchShiftRoute = "browser.incremental_search.toggle_shift_route";
     public const string BrowserChangeAttributes = "browser.change.attributes";
     public const string BrowserOpenExplorer = "browser.open.explorer";
     public const string BrowserRevealInExplorer = "browser.reveal_in_explorer";
@@ -98,6 +101,7 @@ public static class CommandIds
     public const string BrowserCopyCurrentPath = "browser.copy.current_path";
     public const string BrowserCopyItemName = "browser.copy.item_name";
     public const string BrowserClipboardCopy = "browser.clipboard.copy";
+    public const string BrowserClipboardCopyZip = "browser.clipboard.copy_zip";
     public const string BrowserTabNew = "browser.tab.new";
     public const string BrowserOpenInNewTab = "browser.open_in_new_tab";
     public const string BrowserTabNext = "browser.tab.next";
@@ -141,6 +145,25 @@ public static class CommandIds
     public const string AppCommandPaletteFavoriteToggle = "app.command_palette.favorite.toggle";
     public const string AppExternalToolDefinitionsSave = "app.external_tool_definitions.save";
     public const string AppOpenSettings = "app.open_settings";
+    public const string AppOpenTransferQueue = "app.open_transfer_queue";
+    public const string AppCancelTransferQueueTask = "app.transfer_queue.task.cancel";
+    public const string AppAbortTransferQueueTask = "app.transfer_queue.task.abort";
+    public const string AppDiscardStoppedTransfers = "app.transfer_queue.task.discard_stopped";
+    public const string AppRetryTransferQueueTask = "app.transfer_queue.task.retry";
+    public const string AppTransferQueueDraftAddBrowserTargets = "app.transfer_queue.draft.targets.add_browser";
+    public const string AppTransferQueueDraftAddExternalTargets = "app.transfer_queue.draft.targets.add_external";
+    public const string AppTransferQueueDraftRemoveTargets = "app.transfer_queue.draft.targets.remove";
+    public const string AppTransferQueueDraftSetDestination = "app.transfer_queue.draft.destination.set";
+    public const string AppTransferQueueDraftRequestDestination = "app.transfer_queue.draft.destination.request";
+    public const string AppTransferQueueDraftSetKind = "app.transfer_queue.draft.kind.set";
+    public const string AppTransferQueueDraftDelete = "app.transfer_queue.draft.delete";
+    public const string AppTransferQueueDraftMove = "app.transfer_queue.draft.move";
+    public const string AppTransferQueueDraftExecute = "app.transfer_queue.draft.execute";
+    public const string AppTransferQueueDraftExecuteAll = "app.transfer_queue.draft.execute_all";
+    public const string AppTransferQueueDraftHold = "app.transfer_queue.draft.hold";
+    public const string AppTransferQueueDraftEdit = "app.transfer_queue.draft.edit";
+    public const string AppTransferQueueDraftCommit = "app.transfer_queue.draft.commit";
+    public const string AppTransferQueueDraftCancelInput = "app.transfer_queue.draft.cancel_input";
     public const string AppSettingsSave = "app.settings.save";
     public const string AppHideBrowserToolbar = "app.browser_toolbar.hide";
     public const string FileOperationCancel = "file.operation.cancel";
@@ -159,9 +182,13 @@ public static class CommandIds
     public const string AppOpenCommandList = "app.open_command_list";
     public const string FileCopy = "file.copy";
     public const string FileMove = "file.move";
+    public const string FileCopyRegister = "file.copy.register";
+    public const string FileMoveRegister = "file.move.register";
     public const string FileRename = "file.rename";
     public const string FileDelete = "file.delete";
     public const string FileDeletePermanent = "file.delete.permanent";
+    public const string BrowserCreateShortcut = "file.shortcut.create";
+    public const string BrowserShellContextInvoke = "browser.shell_context.invoke";
     public const string AppEmptyManagedTrash = "app.empty_managed_trash";
     public const string AppOpenManagedTrash = "app.open_managed_trash";
     public const string AppRestoreManagedTrash = "app.restore_managed_trash";
@@ -225,7 +252,6 @@ public static class CommandIds
     public const string TextViewerOpenExternalEditor = "text_viewer.open_external_editor";
     public const string TextViewerNavigate = "text_viewer.navigate";
     public const string TextViewerMarkdownModeSet = "text_viewer.markdown_mode.set";
-    public const string BrowserAudioCtrlEnter = "browser.audio.ctrl_enter";
 
     public static string GetBrowserDriveCommandId(int driveNumber)
     {

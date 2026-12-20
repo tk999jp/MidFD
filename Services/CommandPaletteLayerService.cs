@@ -39,6 +39,8 @@ internal static class CommandPaletteLayerService
 internal interface ICommandPaletteLayerHost
 {
     bool IsFileOperationBusy => false;
+    bool CanQueueTransferRequests => false;
+    bool HasActiveTransferTasks => false;
     string GetCurrentBrowserPath();
     QuickAccessStore GetQuickAccessStoreClone();
     IReadOnlyList<string> GetBackHistorySnapshot();
@@ -253,8 +255,8 @@ internal sealed class QuickAccessLayerProvider : ICommandPaletteLayerProvider
             currentPath);
 
         string status = commands.Count == 0
-            ? "QuickAccess の候補がありません。"
-            : "Q: QuickAccess";
+            ? UiText.Get("palette.layer.quickAccess.empty")
+            : UiText.Get("palette.layer.quickAccess.root");
 
         presentation = CommandPalettePresentation.Layered(commands, status);
         return true;
@@ -273,7 +275,28 @@ internal sealed class QuickAccessLayerProvider : ICommandPaletteLayerProvider
         {
             index++;
             string status = QuickAccessService.GetEntryStatusLabel(entry, currentPath);
-            bool canExecute = CommandBusyPolicy.CanMutateBrowserState(host.IsFileOperationBusy) &&
+            string displayStatus = ResolveQuickAccessStatus(status);
+            string displayScopeLabel = scopeToken switch
+            {
+                "B" => UiText.Get("palette.layer.quickAccess.bookmark"),
+                "A" => UiText.Get("palette.layer.quickAccess.alias"),
+                "R" => UiText.Get("palette.layer.quickAccess.recent"),
+                "H" => UiText.Get("palette.layer.quickAccess.history"),
+                _ => scopeLabel
+            };
+            var executionContext = new CommandExecutionContext
+            {
+                Scope = CommandScope.Browser,
+                Source = "CommandPalette.Layer.QuickAccess",
+                BrowserQuickAccessEntry = new BrowserQuickAccessEntryCommandContext(entry)
+            };
+            bool allowedByBusyPolicy = CommandBusyPolicy.CanExecute(
+                CommandIds.BrowserQuickAccessActivate,
+                CommandBusyPolicy.GetBehavior(CommandIds.BrowserQuickAccessActivate, executionContext),
+                host.IsFileOperationBusy,
+                host.CanQueueTransferRequests,
+                host.HasActiveTransferTasks);
+            bool canExecute = allowedByBusyPolicy &&
                 !string.IsNullOrWhiteSpace(entry.Path) &&
                 !string.Equals(status, "見つからない", StringComparison.OrdinalIgnoreCase);
             string displayName = string.IsNullOrWhiteSpace(entry.DisplayName)
@@ -286,9 +309,11 @@ internal sealed class QuickAccessLayerProvider : ICommandPaletteLayerProvider
                 scopeToken,
                 index.ToString(),
                 scopeLabel,
+                displayScopeLabel,
                 entry.DisplayName,
                 entry.Path,
-                status
+                status,
+                displayStatus
             }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
             commands.Add(new CommandLauncherCommand
@@ -296,36 +321,49 @@ internal sealed class QuickAccessLayerProvider : ICommandPaletteLayerProvider
                 Id = $"layer.quickaccess.{scopeToken.ToLowerInvariant()}.{index}",
                 DisplayName = displayName,
                 Description = string.IsNullOrWhiteSpace(status)
-                    ? "移動"
-                    : status,
+                    ? UiText.Get("palette.layer.quickAccess.move")
+                    : displayStatus,
                 SearchText = searchText,
                 SecondaryText = entry.Path,
                 LayerBadge = $"Q {index}",
                 LayerKind = entry.Kind switch
                 {
-                    QuickAccessEntryKind.Bookmark => "Bookmark",
-                    QuickAccessEntryKind.Alias => "Alias",
-                    QuickAccessEntryKind.Recent => "Recent",
-                    QuickAccessEntryKind.History => "History",
-                    _ => "QuickAccess"
+                    QuickAccessEntryKind.Bookmark => UiText.Get("palette.layer.quickAccess.bookmark"),
+                    QuickAccessEntryKind.Alias => UiText.Get("palette.layer.quickAccess.alias"),
+                    QuickAccessEntryKind.Recent => UiText.Get("palette.layer.quickAccess.recent"),
+                    QuickAccessEntryKind.History => UiText.Get("palette.layer.quickAccess.history"),
+                    _ => UiText.Get("palette.layer.quickAccess.category")
                 },
                 Category = "QuickAccess",
                 CanExecute = canExecute ? null : () => false,
                 NonExecutableMessage = canExecute
                     ? null
-                    : host.IsFileOperationBusy
-                        ? "ファイル操作中は実行できません。"
+                    : !allowedByBusyPolicy
+                        ? UiText.Get("palette.status.fileOperationBusy")
                         : string.IsNullOrWhiteSpace(entry.Path)
-                            ? "移動先が未設定です。"
-                            : "移動先が見つかりません。",
-                Execute = () => host.ExecuteCommandFromUi(CommandIds.BrowserNavigateToPath, new CommandExecutionContext
+                            ? UiText.Get("palette.layer.quickAccess.destinationMissing")
+                            : UiText.Get("palette.layer.quickAccess.destinationNotFound"),
+                Execute = () => host.ExecuteCommandFromUi(CommandIds.BrowserQuickAccessActivate, new CommandExecutionContext
                 {
                     Scope = CommandScope.Browser,
                     Source = "CommandPalette.Layer.QuickAccess",
-                    ContextTargetPath = entry.Path
+                    BrowserQuickAccessEntry = new BrowserQuickAccessEntryCommandContext(entry)
                 })
             });
         }
+    }
+
+    private static string ResolveQuickAccessStatus(string sourceStatus)
+    {
+        return sourceStatus switch
+        {
+            "現在地" => UiText.Get("palette.layer.quickAccess.currentLocation"),
+            "進む候補" => UiText.Get("palette.layer.quickAccess.forwardCandidate"),
+            "戻る候補" => UiText.Get("palette.layer.quickAccess.backCandidate"),
+            "見つからない" => UiText.Get("palette.layer.quickAccess.notFound"),
+            "移動可" => UiText.Get("palette.layer.quickAccess.available"),
+            _ => sourceStatus
+        };
     }
 }
 
@@ -354,6 +392,7 @@ internal sealed class MarkSlotLayerProvider : ICommandPaletteLayerProvider
             }
 
             string status = BuildSlotStatus(slot);
+            string sourceStatus = BuildSlotStatus(slot, japanese: true);
             string searchText = string.Join(" ", new[]
             {
                 "M",
@@ -361,6 +400,7 @@ internal sealed class MarkSlotLayerProvider : ICommandPaletteLayerProvider
                 slot.SlotNumber.ToString(),
                 slot.DisplayName,
                 status,
+                sourceStatus,
                 slot.SourceScope,
                 slot.SourceCategoryName,
                 slot.SourceTabDisplayName
@@ -370,16 +410,16 @@ internal sealed class MarkSlotLayerProvider : ICommandPaletteLayerProvider
             {
                 Id = $"layer.markslot.restore.{slot.SlotNumber}",
                 DisplayName = slot.DisplayName,
-                Description = "復元",
+                Description = UiText.Get("palette.layer.markSlot.restore"),
                 SearchText = searchText,
                 SecondaryText = status,
                 LayerBadge = $"M R {slot.SlotNumber}",
                 LayerKind = $"Slot {slot.SlotNumber}",
                 Category = "Mark",
-                CanExecute = slot.SlotNumber > 0 && CommandBusyPolicy.CanMutateBrowserState(host.IsFileOperationBusy) ? null : () => false,
-                NonExecutableMessage = host.IsFileOperationBusy
-                    ? "ファイル操作中は実行できません。"
-                    : slot.SlotNumber > 0 ? null : "このスロットは実行できません。",
+                CanExecute = slot.SlotNumber > 0 && CommandBusyPolicy.CanMutateBrowserState(host.IsFileOperationBusy, host.HasActiveTransferTasks) ? null : () => false,
+                NonExecutableMessage = host.IsFileOperationBusy && !host.HasActiveTransferTasks
+                    ? UiText.Get("palette.status.fileOperationBusy")
+                    : slot.SlotNumber > 0 ? null : UiText.Get("palette.layer.markSlot.cannotRestore"),
                 Execute = () => host.ExecuteCommandFromUi(CommandIds.BrowserMarkSlotRestore, new CommandExecutionContext
                 {
                     Scope = CommandScope.Browser,
@@ -391,17 +431,19 @@ internal sealed class MarkSlotLayerProvider : ICommandPaletteLayerProvider
 
         presentation = CommandPalettePresentation.Layered(
             commands,
-            commands.Count == 0 ? "MarkSlot の候補がありません。" : "M: MarkSlot");
+            commands.Count == 0 ? UiText.Get("palette.layer.markSlot.empty") : UiText.Get("palette.layer.markSlot.root"));
         return true;
     }
 
     private static CommandLauncherCommand BuildSaveCandidate(MarkSlotEntry slot)
     {
+        string status = BuildSaveSlotStatus(slot);
+        string sourceStatus = BuildSaveSlotStatus(slot, japanese: true);
         return new CommandLauncherCommand
         {
             Id = $"layer.markslot.save.{slot.SlotNumber}",
             DisplayName = $"Slot {slot.SlotNumber}",
-            Description = "保存",
+            Description = UiText.Get("palette.layer.markSlot.save"),
             SearchText = string.Join(" ", new[]
             {
                 "M",
@@ -409,52 +451,86 @@ internal sealed class MarkSlotLayerProvider : ICommandPaletteLayerProvider
                 slot.SlotNumber.ToString(),
                 "保存",
                 "現在タブ",
+                UiText.Get("palette.layer.markSlot.currentTab"),
+                status,
+                sourceStatus,
                 slot.DisplayName,
                 slot.SourceScope,
                 slot.SourceCategoryName,
                 slot.SourceTabDisplayName
             }.Where(text => !string.IsNullOrWhiteSpace(text))),
-            SecondaryText = BuildSaveSlotStatus(slot),
+            SecondaryText = status,
             LayerBadge = $"M S {slot.SlotNumber}",
             LayerKind = $"Slot {slot.SlotNumber}",
             Category = "Mark",
             CanExecute = () => false,
-            NonExecutableMessage = "保存は後続Phase対象です。",
+            NonExecutableMessage = UiText.Get("palette.layer.markSlot.saveDeferred"),
             Execute = () => { }
         };
     }
 
-    private static string BuildSaveSlotStatus(MarkSlotEntry slot)
+    private static string BuildSaveSlotStatus(MarkSlotEntry slot, bool japanese = false)
     {
-        string scopeText = string.IsNullOrWhiteSpace(slot.SourceScope)
-            ? "保存候補"
+        string scopeKey = string.IsNullOrWhiteSpace(slot.SourceScope)
+            ? "saveCandidate"
             : slot.SourceScope switch
+            {
+                MarkSlotSourceScopes.CurrentTab => "saveFromCurrentTab",
+                MarkSlotSourceScopes.CurrentCategory => "saveFromCurrentCategory",
+                MarkSlotSourceScopes.Workspace => "saveFromWorkspace",
+                MarkSlotSourceScopes.SlotSetOperation => "saveFromSetOperation",
+                _ => string.Empty
+            };
+        string scopeText = string.IsNullOrWhiteSpace(scopeKey)
+            ? slot.SourceScope
+            : UiText.Get($"palette.layer.markSlot.{scopeKey}");
+        if (japanese)
+        {
+            scopeText = slot.SourceScope switch
             {
                 MarkSlotSourceScopes.CurrentTab => "現在タブから保存",
                 MarkSlotSourceScopes.CurrentCategory => "現在カテゴリから保存",
                 MarkSlotSourceScopes.Workspace => "Workspaceから保存",
                 MarkSlotSourceScopes.SlotSetOperation => "スロット演算から保存",
-                _ => slot.SourceScope
+                _ => string.IsNullOrWhiteSpace(slot.SourceScope) ? "保存候補" : slot.SourceScope
             };
+        }
 
-        return $"{scopeText} / Slot {slot.SlotNumber}";
+        return japanese
+            ? $"{scopeText} / Slot {slot.SlotNumber}"
+            : UiText.Format("palette.layer.markSlot.saveStatus", scopeText, slot.SlotNumber);
     }
 
-    private static string BuildSlotStatus(MarkSlotEntry slot)
+    private static string BuildSlotStatus(MarkSlotEntry slot, bool japanese = false)
     {
-        string countText = $"{slot.Paths.Count}件";
-        string scopeText = string.IsNullOrWhiteSpace(slot.SourceScope)
-            ? "未保存"
+        string scopeKey = string.IsNullOrWhiteSpace(slot.SourceScope)
+            ? "unsaved"
             : slot.SourceScope switch
+            {
+                MarkSlotSourceScopes.CurrentTab => "currentTab",
+                MarkSlotSourceScopes.CurrentCategory => "currentCategory",
+                MarkSlotSourceScopes.Workspace => "workspace",
+                MarkSlotSourceScopes.SlotSetOperation => "setOperation",
+                _ => string.Empty
+            };
+        string scopeText = string.IsNullOrWhiteSpace(scopeKey)
+            ? slot.SourceScope
+            : UiText.Get($"palette.layer.markSlot.{scopeKey}");
+        if (japanese)
+        {
+            scopeText = slot.SourceScope switch
             {
                 MarkSlotSourceScopes.CurrentTab => "現在タブ",
                 MarkSlotSourceScopes.CurrentCategory => "現在カテゴリ",
                 MarkSlotSourceScopes.Workspace => "Workspace",
                 MarkSlotSourceScopes.SlotSetOperation => "スロット演算",
-                _ => slot.SourceScope
+                _ => string.IsNullOrWhiteSpace(slot.SourceScope) ? "未保存" : slot.SourceScope
             };
+        }
 
-        return $"{countText} / {scopeText}";
+        return japanese
+            ? $"{slot.Paths.Count}件 / {scopeText}"
+            : UiText.Format("palette.layer.markSlot.restoreStatus", slot.Paths.Count, scopeText);
     }
 }
 
@@ -488,8 +564,8 @@ internal sealed class ArchiveLayerProvider : ICommandPaletteLayerProvider
         presentation = CommandPalettePresentation.Layered(
             commands,
             commands.Count == 0
-                ? "Archive の候補がありません。"
-                : "A: Archive");
+                ? UiText.Get("palette.layer.archive.empty")
+                : UiText.Get("palette.layer.archive.root"));
         return true;
     }
 
@@ -497,15 +573,18 @@ internal sealed class ArchiveLayerProvider : ICommandPaletteLayerProvider
     {
         string path = selection.FirstPath ?? string.Empty;
         bool available = canExecute && CommandBusyPolicy.CanExecute(CommandBusyBehavior.Block, host.IsFileOperationBusy);
-        string status = available
+        string sourceStatus = available
             ? "一覧表示可"
             : host.IsFileOperationBusy ? "ファイル操作中は実行できません。" : BuildListUnavailableMessage(selection);
+        string status = available
+            ? UiText.Get("palette.layer.archive.listAvailable")
+            : host.IsFileOperationBusy ? UiText.Get("palette.status.fileOperationBusy") : UiText.Get("palette.layer.archive.listUnavailable");
         return new CommandLauncherCommand
         {
             Id = "layer.archive.list",
-            DisplayName = "archive 一覧",
-            Description = "一覧",
-            SearchText = string.Join(" ", new[] { "A", "L", "list", "archive", status, path }.Where(text => !string.IsNullOrWhiteSpace(text))),
+            DisplayName = UiText.Get("palette.layer.archive.list"),
+            Description = UiText.Get("palette.layer.archive.listDescription"),
+            SearchText = string.Join(" ", new[] { "A", "L", "list", "archive", sourceStatus, status, path }.Where(text => !string.IsNullOrWhiteSpace(text))),
             SecondaryText = path,
             LayerBadge = "A L",
             LayerKind = "List",
@@ -538,23 +617,26 @@ internal sealed class ArchiveLayerProvider : ICommandPaletteLayerProvider
         };
 
         bool available = canExecute && CommandBusyPolicy.CanStartFileOperation(host.IsFileOperationBusy);
-        string status = available
+        string sourceStatus = available
             ? $"{algorithmName} 計算可"
             : host.IsFileOperationBusy ? "ファイル操作中は実行できません。" : BuildHashUnavailableMessage(selection);
+        string status = available
+            ? UiText.Format("palette.layer.archive.hashAvailable", algorithmName)
+            : host.IsFileOperationBusy ? UiText.Get("palette.status.fileOperationBusy") : UiText.Get("palette.layer.archive.hashUnavailable");
         return new CommandLauncherCommand
         {
             Id = $"layer.archive.hash.{algorithmName.ToLowerInvariant()}",
             DisplayName = algorithmName,
             Description = "計算",
-            SearchText = string.Join(" ", new[] { "A", "H", algorithmName, "hash", status }.Where(text => !string.IsNullOrWhiteSpace(text))),
-            SecondaryText = selection.Count > 0 ? $"{selection.Count}件" : string.Empty,
+            SearchText = string.Join(" ", new[] { "A", "H", algorithmName, "hash", sourceStatus, status }.Where(text => !string.IsNullOrWhiteSpace(text))),
+            SecondaryText = selection.Count > 0 ? UiText.Format("palette.layer.archive.itemCount", selection.Count) : string.Empty,
             LayerBadge = $"A H {algorithmName}",
             LayerKind = algorithmName,
             Category = "Archive",
             CanExecute = () => canExecute && CommandBusyPolicy.CanStartFileOperation(host.IsFileOperationBusy),
             NonExecutableMessage = canExecute ? null : BuildHashUnavailableMessage(selection),
             NonExecutableMessageProvider = () => host.IsFileOperationBusy
-                ? "ファイル操作中は実行できません。"
+                ? UiText.Get("palette.status.fileOperationBusy")
                 : null,
             Execute = () => host.ExecuteCommandFromUi(
                 CommandIds.ArchiveHash,
@@ -570,35 +652,28 @@ internal sealed class ArchiveLayerProvider : ICommandPaletteLayerProvider
         return new CommandLauncherCommand
         {
             Id = "layer.archive.test",
-            DisplayName = "archive test",
-            Description = "後続Phase対象",
-            SearchText = "A T test archive deferred",
+            DisplayName = UiText.Get("palette.layer.archive.test"),
+            Description = UiText.Get("palette.layer.archive.testDeferred"),
+            SearchText = "A T test archive deferred 後続Phase対象",
             LayerBadge = "A T",
             LayerKind = "Test",
             Category = "Archive",
             CanExecute = () => false,
-            NonExecutableMessage = "archive test は後続Phase対象です。",
+            NonExecutableMessage = UiText.Get("palette.layer.archive.testDeferredMessage"),
             Execute = () => { }
         };
     }
 
     private static string BuildListUnavailableMessage(SelectionResult selection)
     {
-        if (selection.Count == 0)
-        {
-            return "アーカイブ一覧を開くには、ZIPなどのアーカイブファイルを選択してください。";
-        }
-
-        return "アーカイブ一覧を開くには、ZIPなどのアーカイブファイルを選択してください。";
+        _ = selection;
+        return UiText.Get("palette.layer.archive.listUnavailable");
     }
 
     private static string BuildHashUnavailableMessage(SelectionResult selection)
     {
-        if (selection.Count == 0)
-        {
-            return "ハッシュを計算するファイルが選択されていません。";
-        }
-
-        return "ハッシュを計算するファイルが選択されていません。";
+        _ = selection;
+        return UiText.Get("palette.layer.archive.hashUnavailable");
     }
+
 }

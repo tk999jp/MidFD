@@ -37,6 +37,37 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
     public BrowserDirectoryApplicationCoordinator Directory { get; }
     public BrowserRefreshApplicationCoordinator Refresh { get; }
     public BrowserWorkspaceApplicationCoordinator Workspace { get; }
+    public BrowserIncrementalSearchSession IncrementalSearch => _state.NavigationState.IncrementalSearch;
+    public bool IsShiftIncrementalSearchModeEnabled => _state.NavigationState.ShiftIncrementalSearchModeEnabled == true;
+    public bool IsShiftSearchPriority => _state.NavigationState.ShiftRouteSearchPriority;
+    public bool IsShiftIncrementalSearchActive => IsShiftIncrementalSearchModeEnabled && IsShiftSearchPriority;
+
+    public bool SetShiftIncrementalSearchModeEnabled(bool enabled)
+    {
+        if (_state.NavigationState.ShiftIncrementalSearchModeEnabled == enabled)
+        {
+            return false;
+        }
+
+        _state.NavigationState.ShiftIncrementalSearchModeEnabled = enabled;
+        _state.NavigationState.ShiftRouteSearchPriority = true;
+        _state.NavigationState.IncrementalSearch.Reset();
+        return true;
+    }
+
+    public bool TryToggleShiftRoutePriority(out bool searchPriority)
+    {
+        if (!IsShiftIncrementalSearchModeEnabled)
+        {
+            searchPriority = _state.NavigationState.ShiftRouteSearchPriority;
+            return false;
+        }
+
+        _state.NavigationState.ShiftRouteSearchPriority = !_state.NavigationState.ShiftRouteSearchPriority;
+        _state.NavigationState.IncrementalSearch.Reset();
+        searchPriority = _state.NavigationState.ShiftRouteSearchPriority;
+        return true;
+    }
 
     public string CreateQuickAccessDisplayName(string path) => QuickAccessService.CreateDisplayName(path);
 
@@ -182,7 +213,7 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
         if (updatedStore != null)
         {
             QuickAccessStore candidate = updatedStore.Clone();
-            bool persisted = QuickAccessService.Save(candidate);
+            bool persisted = QuickAccessService.Save(candidate, Workspace.IsolatedQuickAccessFilePath);
             if (persisted)
             {
                 Workspace.SetQuickAccess(candidate);
@@ -277,6 +308,7 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
     {
         _state.NavigationState.CurrentSort = sortKind;
         _state.NavigationState.SortAscending = ascending;
+        _state.NavigationState.IncrementalSearch.Reset();
     }
 
     public void SetColumnCount(int value)
@@ -290,6 +322,7 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
         _state.NavigationState.FilterPattern = effectivePattern;
         _state.NavigationState.FilterUseRegex = useRegex;
         Workspace.SyncActiveFilterState(effectivePattern, useRegex);
+        _state.NavigationState.IncrementalSearch.Reset();
     }
 
     public void SetDirectoryContentGeneration(long value) => _state.NavigationState.DirectoryContentGeneration = value;
@@ -300,6 +333,33 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
 
     public void SetCurrentDirectoryWatcherGeneration(long value) => _state.NavigationState.CurrentDirectoryWatcherGeneration = value;
     public void SetLastExternalDirectoryReloadMilliseconds(long value) => _state.NavigationState.LastExternalDirectoryReloadMilliseconds = value;
+
+    internal void SetUncServerShareEnumeratorForTesting(Func<string, UncServerShareEnumerationResult> enumerator) =>
+        Directory.SetUncServerShareEnumeratorForTesting(enumerator);
+
+    internal bool TryResolveCurrentServerShareTarget(
+        string expectedServerRoot,
+        string? candidatePath,
+        out UncServerShareEntry share) =>
+        Directory.TryResolveCurrentServerShareTarget(expectedServerRoot, candidatePath, out share);
+
+    internal void BeginExplicitServerShareReload() =>
+        Directory.BeginExplicitServerShareReload();
+
+    internal void CancelPendingServerShareEnumeration() =>
+        Directory.CancelPendingServerShareEnumeration();
+
+    internal void StartServerShareEnumeration(
+        PendingServerShareEnumerationRequest request,
+        IBrowserServerShareEnumerationUiPort uiPort) =>
+        Directory.StartServerShareEnumeration(request, uiPort);
+
+    internal bool TryCompleteServerShareEnumeration(
+        UncServerShareEnumerationCompletion completion,
+        BrowserDirectoryLoadOptions options,
+        int columnCount,
+        out BrowserDirectoryLoadApplicationResult? loadResult) =>
+        Directory.TryCompleteServerShareEnumeration(completion, options, columnCount, out loadResult);
 
     public void Dispose() => _state.Dispose();
 
@@ -494,7 +554,8 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
         {
             return BrowserNavigationDecision.NotRequested;
         }
-        if (!System.IO.Directory.Exists(request.TargetPath))
+        if (!NetworkPathResolutionPolicy.TryGetUncServerRoot(request.TargetPath, out _) &&
+            !System.IO.Directory.Exists(request.TargetPath))
         {
             return new BrowserNavigationDecision(
                 BrowserNavigationDecisionKind.DirectoryMissing,
@@ -541,7 +602,10 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
             options.SizeFormat,
             options.ShowDirectoryMarker,
             options.ItemsPerPage,
-            options.SnapshotPolicy);
+            options.SnapshotPolicy)
+        {
+            TargetTabId = _state.Tabs.ActiveTab?.Id.ToString("N")
+        };
     }
 
     public BrowserDirectoryLoadOptions CreateTargetMaterializationOptions(
@@ -591,7 +655,10 @@ internal sealed class BrowserApplicationCoordinator : IDisposable
             suppressRecent,
             targetOptions,
             lastIndexOverride: Math.Max(0, targetState.CursorIndex),
-            useCurrentItemFullName: false);
+            useCurrentItemFullName: false) with
+        {
+            TargetTabId = targetState.Id.ToString("N")
+        };
     }
 }
 

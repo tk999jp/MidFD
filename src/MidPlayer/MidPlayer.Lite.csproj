@@ -24,12 +24,14 @@
 
   <ItemGroup>
     <Compile Include="../../Configuration/SusiePluginSettings.cs" Link="Configuration/SusiePluginSettings.cs" />
+    <Compile Include="../../Localization/*.cs" Link="Localization/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../Localization/Lang/en-US.json"
+                      Link="Localization/Lang/en-US.json"
+                      LogicalName="MidFD.Localization.Lang.en-US.json" />
     <Compile Include="../../Configuration/VideoPlaybackBackendKind.cs" Link="Configuration/VideoPlaybackBackendKind.cs" />
     <Compile Include="../SusieHost/SusieHostProtocol.cs" Link="SusieHost/SusieHostProtocol.cs" />
     <Compile Include="../../Services/ImagePreviewService.cs" Link="Services/ImagePreviewService.cs" />
     <Compile Include="../../Services/VideoMediaCatalog.cs" Link="Services/VideoMediaCatalog.cs" />
-    <Compile Include="../../Services/VideoPlaybackLaunchService.cs" Link="Services/VideoPlaybackLaunchService.cs" />
-    <Compile Include="../../Services/VideoToolResolutionService.cs" Link="Services/VideoToolResolutionService.cs" />
     <Compile Include="../../Services/SvgClipboardExportService.cs" Link="Services/SvgClipboardExportService.cs" />
     <Compile Include="../../Services/ImageQuantizationService.cs" Link="Services/ImageQuantizationService.cs" />
     <Compile Include="../../Dialogs/ImageQuantizationDialog.cs" Link="Dialogs/ImageQuantizationDialog.cs" />

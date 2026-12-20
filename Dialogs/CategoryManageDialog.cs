@@ -1,5 +1,7 @@
 ﻿using MidFD.Configuration;
 
+using MidFD.Services;
+
 namespace MidFD.Dialogs;
 
 public sealed class CategoryManageDialog : Form
@@ -49,7 +51,7 @@ public sealed class CategoryManageDialog : Form
         _deleteCategoryAction = deleteCategoryAction;
         _deleteMarkedCategoriesAction = deleteMarkedCategoriesAction;
 
-        Text = "カテゴリ管理";
+        Text = UiText.Get("dialog.category_manage.title");
         ClientSize = new Size(464, 420); // Width 480 相当
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
@@ -67,7 +69,7 @@ public sealed class CategoryManageDialog : Form
             Top = currentTop,
             Width = contentWidth,
             Height = 34,
-            Text = "上段カテゴリの整理を行います。Space でマーク、Delete で削除できます。追加は一覧末尾の「カテゴリ追加」から行います。"
+            Text = UiText.Get("dialog.category_manage.summary")
         };
         _summaryLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(_summaryLabel, _summaryLabel.Width, 34);
         currentTop = _summaryLabel.Bottom + 8;
@@ -78,7 +80,7 @@ public sealed class CategoryManageDialog : Form
             Top = currentTop,
             Width = contentWidth,
             Height = 34,
-            Text = "Mark あり: 削除はマーク全件 / Mark なし: current row 1件"
+            Text = UiText.Get("dialog.category_manage.hint_idle")
         };
         _hintLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(_hintLabel, _hintLabel.Width, 34);
         currentTop = _hintLabel.Bottom + 10;
@@ -96,8 +98,8 @@ public sealed class CategoryManageDialog : Form
             HeaderStyle = ColumnHeaderStyle.Nonclickable,
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
         };
-        _categoryListView.Columns.Add("Mark", 64, HorizontalAlignment.Left);
-        _categoryListView.Columns.Add("カテゴリ", _categoryListView.Width - 64 - 24, HorizontalAlignment.Left);
+        _categoryListView.Columns.Add(UiText.Get("dialog.category_manage.column_mark"), 64, HorizontalAlignment.Left);
+        _categoryListView.Columns.Add(UiText.Get("dialog.category_manage.column_category"), _categoryListView.Width - 64 - 24, HorizontalAlignment.Left);
         _categoryListView.SelectedIndexChanged += (_, _) => UpdateButtonState();
         _categoryListView.DoubleClick += (_, _) => ActivateSelectedItem();
         _categoryListView.KeyDown += (_, e) =>
@@ -128,21 +130,21 @@ public sealed class CategoryManageDialog : Form
 
         _renameButton = new Button
         {
-            Text = "名前変更...",
+            Text = UiText.Get("dialog.category_manage.rename"),
             MinimumSize = new Size(110, 30)
         };
         _renameButton.Click += (_, _) => RenameSelectedCategory();
 
         _deleteButton = new Button
         {
-            Text = "削除",
+            Text = UiText.Get("dialog.category_manage.delete"),
             MinimumSize = new Size(96, 30)
         };
         _deleteButton.Click += (_, _) => DeleteSelectedCategory();
 
         _closeButton = new Button
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.category_manage.close"),
             MinimumSize = new Size(96, 30),
             DialogResult = DialogResult.OK
         };
@@ -179,20 +181,21 @@ public sealed class CategoryManageDialog : Form
         _categoryListView.Items.Clear();
         foreach (BrowserTabCategoryDefinition category in _categories)
         {
+            string displayName = MidFD.Presentation.BrowserTabPresentationHelper.ResolveCategoryDisplayName(category);
             var listItem = new ListViewItem(_markedCategoryIds.Contains(category.Id) ? "●" : "")
             {
-                Tag = new CategoryManageListItem(category, category.DisplayName)
+                Tag = new CategoryManageListItem(category, displayName)
             };
-            listItem.SubItems.Add(category.DisplayName);
+            listItem.SubItems.Add(displayName);
             _categoryListView.Items.Add(listItem);
         }
 
         var addItem = new ListViewItem("")
         {
-            Tag = new CategoryManageListItem(null, "カテゴリ追加"),
+            Tag = new CategoryManageListItem(null, UiText.Get("dialog.category_manage.add_category")),
             ForeColor = SystemColors.GrayText
         };
-        addItem.SubItems.Add("カテゴリ追加");
+        addItem.SubItems.Add(UiText.Get("dialog.category_manage.add_category"));
         _categoryListView.Items.Add(addItem);
 
         _categoryListView.EndUpdate();
@@ -247,10 +250,12 @@ public sealed class CategoryManageDialog : Form
 
         _renameButton.Enabled = selectedCategory != null;
         _deleteButton.Enabled = markedCount > 0 || selectedCategory != null;
-        _deleteButton.Text = markedCount > 0 ? $"削除({markedCount})" : "削除";
+        _deleteButton.Text = markedCount > 0
+            ? UiText.Format("dialog.category_manage.delete_marked", markedCount)
+            : UiText.Get("dialog.category_manage.delete");
         _hintLabel.Text = markedCount > 0
-            ? $"Mark あり: {markedCount} 件を削除対象にします / Space: mark切替 / Enter: current row を名前変更"
-            : "Mark なし: current row 1件を削除します / Space: mark切替 / Enter: current row を名前変更";
+            ? UiText.Format("dialog.category_manage.hint_marked", markedCount)
+            : UiText.Get("dialog.category_manage.hint_idle");
     }
 
     private IReadOnlyList<BrowserTabCategoryDefinition> GetMarkedCategories()

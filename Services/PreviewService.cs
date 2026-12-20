@@ -23,6 +23,8 @@ public sealed class TextPreviewProbeResult
     public bool HasBom { get; init; }
     public Encoding Encoding { get; init; } = Encoding.UTF8;
     public string EncodingLabel { get; init; } = "UTF-8";
+    public IReadOnlyList<int> LegacyEncodingCandidates { get; init; } = Array.Empty<int>();
+    public bool IsEncodingAmbiguous { get; init; }
     public bool Utf8StrictValid { get; init; }
     public int NulCount { get; init; }
     public double NulRatio { get; init; }
@@ -328,6 +330,8 @@ public static class PreviewService
             HasBom = source.HasBom,
             Encoding = source.Encoding,
             EncodingLabel = source.EncodingLabel,
+            LegacyEncodingCandidates = source.LegacyEncodingCandidates,
+            IsEncodingAmbiguous = source.IsEncodingAmbiguous,
             Utf8StrictValid = source.Utf8StrictValid,
             NulCount = source.NulCount,
             NulRatio = source.NulRatio,
@@ -371,7 +375,7 @@ public static class PreviewService
         return AnalyzeTextPreviewSample(observedLength, requested, sample);
     }
 
-    private static TextPreviewProbeResult AnalyzeTextPreviewSample(long observedLength, int requestedBytes, byte[] sample)
+    internal static TextPreviewProbeResult AnalyzeTextPreviewSample(long observedLength, int requestedBytes, byte[] sample)
     {
         int length = sample.Length;
         bool utf8Bom = length >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF;
@@ -414,6 +418,14 @@ public static class PreviewService
         bool bom = utf8Bom || utf16LeBom || utf16BeBom;
         bool utf16Valid = true;
         bool utf16ContentBinary = false;
+        bool cp932StrictValid = false;
+        bool cp932ContentPlausible = false;
+        bool ansiStrictValid = false;
+        bool encodingAmbiguous = false;
+        string? cp932Decoded = null;
+        string? ansiDecoded = null;
+        int ansiCodePage = TextEncodingCatalog.ActiveAnsiCodePage;
+        var legacyEncodingCandidates = new List<int>(2);
         if (utf8Bom)
         {
             encodingLabel = "UTF-8 BOM";
@@ -441,9 +453,46 @@ public static class PreviewService
         }
         else
         {
-            encoding = Encoding.GetEncoding(932);
-            encodingLabel = "CP932";
-            reason = "cp932-fallback";
+            cp932StrictValid = TryDecodeAsCp932Strict(sample, length, observedLength > length);
+            if (cp932StrictValid
+                && TryDecodeCodePageSample(sample, length, observedLength > length, TextEncodingCatalog.Cp932, out string cp932Text))
+            {
+                cp932Decoded = cp932Text;
+                cp932ContentPlausible = !IsBinaryTextContent(cp932Text);
+            }
+            if (cp932StrictValid) legacyEncodingCandidates.Add(TextEncodingCatalog.Cp932);
+
+            if (ansiCodePage != TextEncodingCatalog.Cp932
+                && TryDecodeCodePageSample(sample, length, observedLength > length, ansiCodePage, out string ansiText)
+                && !IsBinaryTextContent(ansiText))
+            {
+                ansiDecoded = ansiText;
+                ansiStrictValid = true;
+                legacyEncodingCandidates.Add(ansiCodePage);
+            }
+
+            encodingAmbiguous = cp932ContentPlausible
+                && ansiStrictValid
+                && !string.Equals(cp932Decoded, ansiDecoded, StringComparison.Ordinal);
+
+            if (cp932StrictValid && cp932ContentPlausible)
+            {
+                encoding = TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Cp932, strict: false);
+                encodingLabel = TextEncodingCatalog.DisplayName(TextEncodingCatalog.Cp932);
+                reason = ansiStrictValid ? "legacy-encoding-ambiguous" : "cp932-fallback";
+            }
+            else if (ansiStrictValid)
+            {
+                encoding = TextEncodingCatalog.GetCodePage(ansiCodePage, strict: false);
+                encodingLabel = TextEncodingCatalog.DisplayName(ansiCodePage);
+                reason = "active-ansi-codepage-fallback";
+            }
+            else
+            {
+                encoding = TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Cp932, strict: false);
+                encodingLabel = TextEncodingCatalog.DisplayName(TextEncodingCatalog.Cp932);
+                reason = "cp932-fallback-unconfirmed";
+            }
         }
 
         bool rawBinaryEvidence = nulRatio >= 0.02 || controlRatio >= 0.20;
@@ -453,7 +502,8 @@ public static class PreviewService
         bool lowBinaryRatios = nulRatio < 0.02 && controlRatio < 0.20;
         bool textPositive = length == 0 || (!binarySignature && utf16Bom && utf16Valid && !utf16ContentBinary)
             || (!utf16Bom && bom && lowBinaryRatios)
-            || (!binarySignature && !utf16Bom && lowBinaryRatios && (utf8Strict || encoding.CodePage == 932));
+            || (!binarySignature && !utf16Bom && lowBinaryRatios
+                && (utf8Strict || (cp932StrictValid && cp932ContentPlausible) || ansiStrictValid));
         bool useLargeText = observedLength > LargeTextThresholdBytes || hasLongLine;
         return new TextPreviewProbeResult
         {
@@ -464,6 +514,8 @@ public static class PreviewService
             HasBom = bom,
             Encoding = encoding,
             EncodingLabel = encodingLabel,
+            LegacyEncodingCandidates = legacyEncodingCandidates.AsReadOnly(),
+            IsEncodingAmbiguous = encodingAmbiguous,
             Utf8StrictValid = utf8Strict,
             NulCount = nulCount,
             NulRatio = nulRatio,
@@ -608,53 +660,48 @@ public static class PreviewService
                 int bytesToRead = (int)Math.Min(fs.Length, maxBytes);
                 byte[] buffer = new byte[bytesToRead];
                 int readCount = ReadUpTo(fs, buffer, token);
+                if (readCount != buffer.Length)
+                {
+                    Array.Resize(ref buffer, readCount);
+                }
 
                 token.ThrowIfCancellationRequested();
-
-                // エンコーディング判定
-                // 1. BOMチェック (StreamReader の標準機能に相当する処理)
-                if (readCount >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+                TextPreviewProbeResult detection = AnalyzeTextPreviewSample(fs.Length, maxBytes, buffer);
+                Encoding encoding = detection.Encoding;
+                int offset = TextPreviewContentService.GetMatchingBomLength(buffer, readCount, encoding.CodePage);
+                int byteCount = readCount - offset;
+                string decoded;
+                if (encoding.CodePage == 1200)
                 {
-                    return NormalizeNewlinesForViewer(System.Text.Encoding.UTF8.GetString(buffer, 3, readCount - 3))
-                        + (fs.Length > maxBytes ? $"{Environment.NewLine}{Environment.NewLine}[... 表示節減されました ...]" : "");
+                    if (!TryDecodeUtf16(buffer, offset, byteCount, fs.Length > readCount, encoding, out decoded))
+                        throw new InvalidDataException("Invalid UTF-16 LE preview payload.");
                 }
-                if (readCount >= 2 && buffer[0] == 0xFF && buffer[1] == 0xFE)
+                else if (encoding.CodePage == 1201)
                 {
-                    Encoding encoding = new UnicodeEncoding(false, true, true);
-                    if (!TryDecodeUtf16(buffer, 2, readCount - 2, fs.Length > readCount, encoding, out string decoded)) throw new InvalidDataException("Invalid UTF-16 LE preview payload.");
-                    return NormalizeNewlinesForViewer(decoded)
-                        + (fs.Length > maxBytes ? $"{Environment.NewLine}{Environment.NewLine}[... 表示節減されました ...]" : "");
+                    if (!TryDecodeUtf16(buffer, offset, byteCount, fs.Length > readCount, encoding, out decoded))
+                        throw new InvalidDataException("Invalid UTF-16 BE preview payload.");
                 }
-                if (readCount >= 2 && buffer[0] == 0xFE && buffer[1] == 0xFF)
+                else if (encoding.CodePage == 65001)
                 {
-                    Encoding encoding = new UnicodeEncoding(true, true, true);
-                    if (!TryDecodeUtf16(buffer, 2, readCount - 2, fs.Length > readCount, encoding, out string decoded)) throw new InvalidDataException("Invalid UTF-16 BE preview payload.");
-                    return NormalizeNewlinesForViewer(decoded)
-                        + (fs.Length > maxBytes ? $"{Environment.NewLine}{Environment.NewLine}[... 表示節減されました ...]" : "");
+                    int safeLength = GetSafeUtf8Length(buffer, offset + byteCount);
+                    decoded = encoding.GetString(buffer, offset, safeLength - offset);
                 }
-
-                // 2. BOMなし UTF-8 試行 (例外を投げる設定で厳密に判定)
-                try
+                else if (!TryDecodeCodePageSample(buffer.AsSpan(offset, byteCount).ToArray(), byteCount,
+                    fs.Length > readCount, encoding.CodePage, out decoded))
                 {
-                    var utf8Strict = new System.Text.UTF8Encoding(false, true);
-                    // 読み込み上限境界でマルチバイト文字が切断されている場合に備え、安全な長さまでトリミングする
-                    int safeLength = GetSafeUtf8Length(buffer, readCount);
-                    string utf8Result = NormalizeNewlinesForViewer(utf8Strict.GetString(buffer, 0, safeLength));
-                    return utf8Result + (fs.Length > maxBytes ? $"{Environment.NewLine}{Environment.NewLine}[... 表示節減されました ...]" : "");
-                }
-                catch (ArgumentException)
-                {
-                    // UTF-8 として不正なバイトシーケンスが含まれる、または依然として不完全な場合は Shift_JIS フォールバックへ
+                    decoded = TextEncodingCatalog.GetCodePage(encoding.CodePage, strict: false)
+                        .GetString(buffer, offset, byteCount);
                 }
 
-                // 3. Shift_JIS (CP932) フォールバック
-                System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
-                var sjis = System.Text.Encoding.GetEncoding("shift_jis");
-                return NormalizeNewlinesForViewer(sjis.GetString(buffer, 0, readCount))
-                    + (fs.Length > maxBytes ? $"{Environment.NewLine}{Environment.NewLine}[... 表示節減されました ...]" : "");
+                return NormalizeNewlinesForViewer(decoded) + GetTruncationSuffix(fs.Length > maxBytes);
             }
         }, token);
     }
+
+    private static string GetTruncationSuffix(bool isTruncated)
+        => isTruncated
+            ? Environment.NewLine + Environment.NewLine + UiText.Get("preview.content.truncated")
+            : string.Empty;
 
     private static string NormalizeNewlinesForViewer(string text)
     {
@@ -854,6 +901,75 @@ public static class PreviewService
             return false;
         }
     }
+
+    private static bool TryDecodeAsCp932Strict(byte[] buffer, int length, bool hasUnreadSampleData)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        Encoding strictCp932 = Encoding.GetEncoding(
+            932,
+            EncoderFallback.ExceptionFallback,
+            DecoderFallback.ExceptionFallback);
+        try
+        {
+            strictCp932.GetString(buffer, 0, length);
+            return true;
+        }
+        catch (DecoderFallbackException)
+        {
+            if (!hasUnreadSampleData || length == 0 || !IsCp932LeadByte(buffer[length - 1]))
+            {
+                return false;
+            }
+
+            // The only recoverable failure is a lead byte cut at the sample boundary.
+            // Re-decode the prefix strictly so malformed data earlier in the sample stays binary.
+            try
+            {
+                strictCp932.GetString(buffer, 0, length - 1);
+                return true;
+            }
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
+        }
+    }
+
+    private static bool TryDecodeCodePageSample(
+        byte[] buffer,
+        int length,
+        bool hasUnreadSampleData,
+        int codePage,
+        out string decoded)
+    {
+        decoded = string.Empty;
+        Encoding encoding;
+        try { encoding = TextEncodingCatalog.GetCodePage(codePage, strict: true); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException) { return false; }
+        try
+        {
+            decoded = encoding.GetString(buffer, 0, length);
+            return true;
+        }
+        catch (DecoderFallbackException)
+        {
+            if (!hasUnreadSampleData || length == 0 || encoding.IsSingleByte) return false;
+            // Only discard an incomplete trailing sequence at the sampled boundary.
+            for (int trim = 1; trim <= Math.Min(3, length); trim++)
+            {
+                try
+                {
+                    decoded = encoding.GetString(buffer, 0, length - trim);
+                    return true;
+                }
+                catch (DecoderFallbackException) { }
+            }
+            return false;
+        }
+    }
+
+    private static bool IsCp932LeadByte(byte value)
+        => value is >= 0x81 and <= 0x9F or >= 0xE0 and <= 0xFC;
 
     private static bool IsBinaryLikeSample(byte[] buffer, int length)
     {

@@ -4,7 +4,8 @@ internal enum BrowserPathEntryTargetKind
 {
     None,
     Directory,
-    File
+    File,
+    UncServerRoot
 }
 
 internal sealed class BrowserPathEntryNavigationResult

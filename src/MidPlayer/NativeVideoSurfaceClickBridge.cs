@@ -55,6 +55,7 @@ internal sealed class NativeVideoSurfaceClickBridge : IDisposable, IMessageFilte
     internal bool PhysicalInputHookInstalled => _lowLevelHook != IntPtr.Zero;
     internal bool? RootVisibleOverrideForTests { get; set; }
     internal Func<IntPtr, bool>? FocusedSurfaceWindowOverrideForTests { get; set; }
+    internal Func<Keys>? ModifierKeysOverrideForTests { get; set; }
 
     public NativeVideoSurfaceClickBridge(
         Control root,
@@ -181,7 +182,13 @@ internal sealed class NativeVideoSurfaceClickBridge : IDisposable, IMessageFilte
             _ => Keys.None
         };
         if (!isSpace && key == Keys.None) return false;
-        if (IsControlOrAltPressed() || (!isSpace && IsShiftPressed())) return false;
+        Keys modifiers = ModifierKeysOverrideForTests?.Invoke() ?? ReadKeyboardModifiers();
+        bool controlPressed = (modifiers & Keys.Control) != 0;
+        bool altPressed = (modifiers & Keys.Alt) != 0;
+        bool shiftPressed = (modifiers & Keys.Shift) != 0;
+        bool controlRateChange = controlPressed && !altPressed && !shiftPressed
+            && key is Keys.Up or Keys.Down;
+        if (altPressed || (controlPressed && !controlRateChange) || (!isSpace && shiftPressed)) return false;
 
         bool keyDown = native.Message == WmKeyDown;
         bool repeat = keyDown && (native.LParam.ToInt64() & KeyWasPreviouslyDownMask) != 0;
@@ -189,7 +196,7 @@ internal sealed class NativeVideoSurfaceClickBridge : IDisposable, IMessageFilte
         if (keyDown && (isSpace ? !repeat : true))
         {
             if (isSpace) PostOnRootThread(_spacePressed);
-            else PostOnRootThread(() => _arrowKeyPressed(key));
+            else PostOnRootThread(() => _arrowKeyPressed(controlRateChange ? Keys.Control | key : key));
         }
 
         // Space repeats are swallowed without another toggle; arrow repeats remain seek steps.
@@ -670,10 +677,14 @@ internal sealed class NativeVideoSurfaceClickBridge : IDisposable, IMessageFilte
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
-    private static bool IsControlOrAltPressed()
-        => (GetKeyState(0x11) & 0x8000) != 0 || (GetKeyState(0x12) & 0x8000) != 0;
-
-    private static bool IsShiftPressed() => (GetKeyState(0x10) & 0x8000) != 0;
+    private static Keys ReadKeyboardModifiers()
+    {
+        Keys modifiers = Keys.None;
+        if ((GetKeyState(0x11) & 0x8000) != 0) modifiers |= Keys.Control;
+        if ((GetKeyState(0x12) & 0x8000) != 0) modifiers |= Keys.Alt;
+        if ((GetKeyState(0x10) & 0x8000) != 0) modifiers |= Keys.Shift;
+        return modifiers;
+    }
 
     [DllImport("user32.dll")]
     private static extern short GetKeyState(int virtualKey);

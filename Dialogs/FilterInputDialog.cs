@@ -29,15 +29,15 @@ public static class FilterInputDialog
         
         CheckBox regexCheckBox = new CheckBox() 
         { 
-            Text = "正規表現を使用 (&R)", 
+            Text = MidFD.Services.UiText.Get("dialog.filter_input.regex"),
             Left = 16, 
             Top = textBox.Bottom + 8, 
             Width = 350, 
             Checked = defaultUseRegex 
         };
 
-        Button confirmation = new Button() { Text = "OK", Left = 196, Width = 80, Top = regexCheckBox.Bottom + 16, Height = 30, DialogResult = DialogResult.OK };
-        Button cancel = new Button() { Text = "Cancel", Left = 286, Width = 80, Top = regexCheckBox.Bottom + 16, Height = 30, DialogResult = DialogResult.Cancel };
+        Button confirmation = new Button() { Text = MidFD.Services.UiText.Get("dialog.filter_input.ok"), Left = 196, Width = 80, Top = regexCheckBox.Bottom + 16, Height = 30, DialogResult = DialogResult.OK };
+        Button cancel = new Button() { Text = MidFD.Services.UiText.Get("dialog.filter_input.cancel"), Left = 286, Width = 80, Top = regexCheckBox.Bottom + 16, Height = 30, DialogResult = DialogResult.Cancel };
 
         form.Controls.Add(textLabel);
         form.Controls.Add(textBox);

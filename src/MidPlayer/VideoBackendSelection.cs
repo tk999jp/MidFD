@@ -50,24 +50,15 @@ internal sealed record VideoBackendSelection(string RequestedMode, string? Selec
     string AudioCodec, VideoBackendCapabilityResult LibVlcCapability, VideoBackendCapabilityResult MfCapability,
     string Reason, VideoCodecInfo? CodecInfo = null, double ElapsedMilliseconds = 0)
 {
-    internal string ToolTip => $"設定: {RequestedMode}\n使用エンジン: {SelectedBackend ?? "未選択"}\n理由: {Reason}\n映像codec: {VideoCodec}\n音声codec: {AudioCodec}\ncontainer: {CodecInfo?.Container ?? "-"}\ncodec条件: {CodecInfo?.MimeWithCodecs ?? "判定不能"}\n字幕互換: {CodecInfo?.SubtitleRequirement.ToString() ?? "判定不能"}\nLibVLC: {LibVlcCapability.State} / {LibVlcCapability.Evidence}\nMF: {MfCapability.State} / {MfCapability.Evidence}";
-    internal static VideoBackendSelection Manual(string mode)
-        => new(mode, mode, "-", "-", VideoBackendCapabilityResult.Unknown("手動固定"),
-            VideoBackendCapabilityResult.Unknown("手動固定"), "手動指定を使用（自動切替なし）");
-
-    internal static VideoBackendSelection DirectAutoLibVlc()
-        => new(VideoPlaybackBackendKind.Auto, VideoPlaybackBackendKind.LibVLC, "-", "-",
-            VideoBackendCapabilityResult.Unknown("再生前のdecoder判定は行わない"),
-            VideoBackendCapabilityResult.Unknown("通常OpenではMF能力を照会しない"),
-            "AutoはLibVLCを直接起動します。LibVLC APIからdecoder非対応を一般的な再生失敗と確実に区別できないため、MFへ自動切替しません。");
+    internal string ToolTip => $"設定: {RequestedMode}\n使用エンジン: {SelectedBackend ?? "未選択"}\n理由: {Reason}\n映像codec: {VideoCodec}\n音声codec: {AudioCodec}\ncontainer: {CodecInfo?.Container ?? "-"}\ncodec条件: {CodecInfo?.MimeWithCodecs ?? "判定不能"}\n字幕互換: {CodecInfo?.SubtitleRequirement.ToString() ?? "判定不能"}\nLibVLC: 非対応\nMF: {MfCapability.State} / {MfCapability.Evidence}";
 
     internal static VideoBackendSelection MediaFoundationOnly(string requestedMode)
         => new(requestedMode, VideoPlaybackBackendKind.MediaFoundation, "-", "-",
-            VideoBackendCapabilityResult.Unknown("この配布ではLibVLCを含めず、decoder事前照会を行いません"),
+            VideoBackendCapabilityResult.Unknown("LibVLC backendは採用していません"),
             VideoBackendCapabilityResult.Unknown("通常OpenではMF能力を事前照会しません"),
             string.Equals(VideoPlaybackBackendKind.Normalize(requestedMode), VideoPlaybackBackendKind.LibVLC, StringComparison.OrdinalIgnoreCase)
-                ? "LibVLCを含まない標準配布のため、Media Foundationを使用します。"
-                : "この標準配布ではMedia Foundationを使用します。");
+                ? "旧設定値LibVLCを読み込んだ場合も、Media Foundationを使用します。"
+                : "Media Foundationを使用します。");
 }
 
 internal interface IVideoCodecProbe

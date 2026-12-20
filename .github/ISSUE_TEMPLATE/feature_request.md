@@ -1,12 +1,14 @@
 ---
-name: 改善提案・機能要望
-about: MidFD への改善提案や機能要望
+name: 改善提案・機能要望 / Feature request
+about: MidFD への改善提案や機能要望 / Suggest an improvement
 title: "[Request] "
 labels: enhancement
 assignees: ""
 ---
 
-# 改善提案・機能要望
+# 改善提案・機能要望 / Feature request
+
+日本語・英語どちらでも報告できます。You can submit suggestions in Japanese or English.
 MidFD への改善提案ありがとうございます。
 
 MidFD は「ちょうどよい中間機能」を目指しているため、すべての要望を取り込むとは限りません。  
@@ -69,7 +71,7 @@ MidFD は「ちょうどよい中間機能」を目指しているため、す�
 ここに記入してください
 ```
 
-## 補足
+## 補足 / Additional context
 
 参考情報、スクリーンショット、類似ソフトの例などがあれば書いてください。
 

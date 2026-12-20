@@ -36,7 +36,13 @@ internal sealed class MainFormIntegrationSeam
         Func<System.Diagnostics.ProcessStartInfo, string?>? configuredEditorSearchHitLaunchOverride = null,
         Func<System.Diagnostics.ProcessStartInfo, string?>? configuredEditorLaunchOverride = null,
         Action<string, string, MessageBoxIcon>? markSlotMessageDialogOverride = null,
-        Func<bool>? mainFormForegroundForImageViewerRaiseOverride = null)
+        Func<bool>? mainFormForegroundForImageViewerRaiseOverride = null,
+        Func<IntPtr>? midPlayerEscapeForegroundWindowOverride = null,
+        Func<IntPtr, bool>? midPlayerEscapeSetForegroundWindowOverride = null,
+        bool isolatePersistentState = false,
+        string? isolatedPersistentStateDirectory = null,
+        Func<IntPtr>? languageRestartForegroundWindowOverride = null,
+        Func<IntPtr, bool>? languageRestartSetForegroundWindowOverride = null)
     {
         ExecutionProbe = executionProbe;
         Observer = observer;
@@ -67,6 +73,12 @@ internal sealed class MainFormIntegrationSeam
         ConfiguredEditorLaunchOverride = configuredEditorLaunchOverride;
         MarkSlotMessageDialogOverride = markSlotMessageDialogOverride;
         MainFormForegroundForImageViewerRaiseOverride = mainFormForegroundForImageViewerRaiseOverride;
+        MidPlayerEscapeForegroundWindowOverride = midPlayerEscapeForegroundWindowOverride;
+        MidPlayerEscapeSetForegroundWindowOverride = midPlayerEscapeSetForegroundWindowOverride;
+        IsolatePersistentState = isolatePersistentState;
+        IsolatedPersistentStateDirectory = isolatedPersistentStateDirectory;
+        LanguageRestartForegroundWindowOverride = languageRestartForegroundWindowOverride;
+        LanguageRestartSetForegroundWindowOverride = languageRestartSetForegroundWindowOverride;
     }
 
     internal IFileOperationExecutionProbe? ExecutionProbe { get; }
@@ -98,6 +110,12 @@ internal sealed class MainFormIntegrationSeam
     internal Func<System.Diagnostics.ProcessStartInfo, string?>? ConfiguredEditorLaunchOverride { get; }
     internal Action<string, string, MessageBoxIcon>? MarkSlotMessageDialogOverride { get; }
     internal Func<bool>? MainFormForegroundForImageViewerRaiseOverride { get; }
+    internal Func<IntPtr>? MidPlayerEscapeForegroundWindowOverride { get; }
+    internal Func<IntPtr, bool>? MidPlayerEscapeSetForegroundWindowOverride { get; }
+    internal bool IsolatePersistentState { get; }
+    internal string? IsolatedPersistentStateDirectory { get; }
+    internal Func<IntPtr>? LanguageRestartForegroundWindowOverride { get; }
+    internal Func<IntPtr, bool>? LanguageRestartSetForegroundWindowOverride { get; }
 }
 
 internal sealed record MainFormMarkProjectionSnapshot(
@@ -111,6 +129,7 @@ internal interface IFileOperationExecutionProbe
     void OnWorkerStarted(FileOperationCommandKind kind);
     void WaitForWorkerRelease(FileOperationCommandKind kind, CancellationToken cancellationToken);
     void OnWorkerCompleted(FileOperationCommandKind kind);
+    void OnBeforeRemovedSourceDirectoryDelete(string sourcePath) { }
 }
 
 internal interface IMainFormIntegrationObserver

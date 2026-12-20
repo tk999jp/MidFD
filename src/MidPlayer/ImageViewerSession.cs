@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using MidFD.Localization;
 using MidFD.ViewerIpc;
 
 namespace MidFD;
@@ -208,7 +209,7 @@ public sealed class ImageViewerSession : IDisposable
                     else
                     {
                         _form.FailVideoLoadRequest(message.Path, message.RequestId,
-                            $"動画要求の種類を認識できません: {message.VideoLoadMode}");
+                            AppLocalization.Current.Format("viewer.error.invalidVideoLoadMode", message.VideoLoadMode));
                     }
                 }
                 else

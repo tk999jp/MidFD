@@ -18,4 +18,5 @@ public sealed record BrowserItemData(
     string AttributesText,
     FileAttributes Attributes,
     long Length,
-    DateTime LastWriteTime);
+    DateTime LastWriteTime,
+    bool IsNetworkShare = false);

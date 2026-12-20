@@ -3,6 +3,7 @@ using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -30,7 +31,7 @@ public class ExternalToolEntryEditDialog : Form
         _existingTools = existingTools;
         _editingId = isNew ? null : definition.Id;
 
-        Text = isNew ? "外部ツール定義の追加" : "外部ツール定義の編集";
+        Text = UiText.Get(isNew ? "dialog.external_tool_entry.add_title" : "dialog.external_tool_entry.edit_title");
         Size = new Size(600, 560);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
@@ -46,7 +47,7 @@ public class ExternalToolEntryEditDialog : Form
 
         _enabledCheckBox = new CheckBox
         {
-            Text = "有効",
+            Text = UiText.Get("dialog.external_tool_entry.enabled"),
             Location = new Point(controlX, currentY),
             Checked = definition.Enabled,
             AutoSize = true
@@ -54,7 +55,7 @@ public class ExternalToolEntryEditDialog : Form
         Controls.Add(_enabledCheckBox);
         currentY += rowGap;
 
-        AddLabel("ID:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.id"), labelX, currentY);
         _idTextBox = new TextBox 
         { 
             Location = new Point(controlX, currentY), 
@@ -66,57 +67,57 @@ public class ExternalToolEntryEditDialog : Form
         Controls.Add(_idTextBox);
         currentY += rowGap;
 
-        AddLabel("表示名:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.display_name"), labelX, currentY);
         _displayNameTextBox = new TextBox { Location = new Point(controlX, currentY), Width = controlWidth, Text = definition.DisplayName };
         Controls.Add(_displayNameTextBox);
         currentY += rowGap;
 
-        AddLabel("詳細説明:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.description"), labelX, currentY);
         _descriptionTextBox = new TextBox { Location = new Point(controlX, currentY), Width = controlWidth, Text = definition.Description };
         Controls.Add(_descriptionTextBox);
         currentY += rowGap;
 
-        AddLabel("エイリアス:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.alias"), labelX, currentY);
         _aliasTextBox = new TextBox { Location = new Point(controlX, currentY), Width = 150, Text = definition.Alias };
         Controls.Add(_aliasTextBox);
-        AddHint("(検索補助キー)", controlX + 160, currentY);
+        AddHint(UiText.Get("dialog.external_tool_entry.alias_hint"), controlX + 160, currentY);
         currentY += rowGap;
 
-        AddLabel("Altスロット:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.alt_slot"), labelX, currentY);
         _altSlotTextBox = new TextBox { Location = new Point(controlX, currentY), Width = 40, MaxLength = 1, Text = definition.AltSlot };
         Controls.Add(_altSlotTextBox);
-        AddHint("(Alt+英数字 で直起動。F,V,G,T,H は予約済。Alt+F1〜F12 とは別 namespace)", controlX + 50, currentY);
+        AddHint(UiText.Get("dialog.external_tool_entry.alt_slot_hint"), controlX + 50, currentY);
         currentY += rowGap;
 
-        AddLabel("実行ファイル:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.executable"), labelX, currentY);
         _executablePathTextBox = new TextBox { Location = new Point(controlX, currentY), Width = controlWidth - 80, Text = definition.ExecutablePath };
         Controls.Add(_executablePathTextBox);
-        var btnBrowseExe = new Button { Text = "参照...", Location = new Point(controlX + controlWidth - 75, currentY - 2), Width = 75, Height = 26 };
-        btnBrowseExe.Click += (_, _) => BrowseFile(_executablePathTextBox, "実行ファイル (*.exe;*.com;*.bat;*.cmd)|*.exe;*.com;*.bat;*.cmd|すべてのファイル (*.*)|*.*");
+        var btnBrowseExe = new Button { Text = UiText.Get("dialog.external_tool_entry.browse"), Location = new Point(controlX + controlWidth - 75, currentY - 2), Width = 75, Height = 26 };
+        btnBrowseExe.Click += (_, _) => BrowseFile(_executablePathTextBox, UiText.Get("dialog.external_tool_entry.executable_filter"));
         Controls.Add(btnBrowseExe);
         currentY += rowGap;
 
-        AddLabel("引数:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.arguments"), labelX, currentY);
         _argumentsTextBox = new TextBox { Location = new Point(controlX, currentY), Width = controlWidth, Text = definition.Arguments };
         Controls.Add(_argumentsTextBox);
         AddHint(
-            "{currentDir}, {selectedPath}, {selectedName}, {markedPaths}, {markedPathsFile} が使用可能",
+            UiText.Get("dialog.external_tool_entry.argument_placeholders"),
             controlX,
             currentY + 22);
         AddTemplateHelp(controlX, currentY + 44, controlWidth);
         currentY += rowGap + 78;
 
-        AddLabel("作業フォルダ:", labelX, currentY);
+        AddLabel(UiText.Get("dialog.external_tool_entry.working_directory"), labelX, currentY);
         _workingDirectoryTextBox = new TextBox { Location = new Point(controlX, currentY), Width = controlWidth - 80, Text = definition.WorkingDirectory };
         Controls.Add(_workingDirectoryTextBox);
-        var btnBrowseDir = new Button { Text = "参照...", Location = new Point(controlX + controlWidth - 75, currentY - 2), Width = 75, Height = 26 };
+        var btnBrowseDir = new Button { Text = UiText.Get("dialog.external_tool_entry.browse"), Location = new Point(controlX + controlWidth - 75, currentY - 2), Width = 75, Height = 26 };
         btnBrowseDir.Click += (_, _) => BrowseFolder(_workingDirectoryTextBox);
         Controls.Add(btnBrowseDir);
         currentY += rowGap;
 
-        var btnOk = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(380, 480), Width = 90, Height = 30 };
+        var btnOk = new Button { Text = UiText.Get("dialog.external_tool_entry.ok"), DialogResult = DialogResult.OK, Location = new Point(380, 480), Width = 90, Height = 30 };
         btnOk.Click += BtnOk_Click;
-        var btnCancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Location = new Point(480, 480), Width = 90, Height = 30 };
+        var btnCancel = new Button { Text = UiText.Get("dialog.external_tool_entry.cancel"), DialogResult = DialogResult.Cancel, Location = new Point(480, 480), Width = 90, Height = 30 };
 
         Controls.Add(btnOk);
         Controls.Add(btnCancel);
@@ -138,7 +139,7 @@ public class ExternalToolEntryEditDialog : Form
     {
         Controls.Add(new Label
         {
-            Text = "{markedPaths}: マーク済みパスを引数へ直接展開 / {markedPathsFile}: 1行1パスの一時ファイルを渡す\r\n例: \"{selectedPath}\"    --cwd \"{currentDir}\"    --list \"{markedPathsFile}\"",
+            Text = UiText.Get("dialog.external_tool_entry.template_help"),
             Location = new Point(x, y),
             Size = new Size(width, 42),
             ForeColor = Color.DimGray
@@ -161,21 +162,21 @@ public class ExternalToolEntryEditDialog : Form
     {
         if (string.IsNullOrWhiteSpace(_idTextBox.Text))
         {
-            MessageBox.Show(this, "IDが空です。管理画面から再度やり直してください。", "入力エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.external_tool_entry.empty_id"), UiText.Get("dialog.external_tool_entry.validation_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             DialogResult = DialogResult.None;
             return;
         }
 
         if (string.IsNullOrWhiteSpace(_displayNameTextBox.Text))
         {
-            MessageBox.Show(this, "表示名は必須です。", "入力エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.external_tool_entry.display_name_required"), UiText.Get("dialog.external_tool_entry.validation_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             DialogResult = DialogResult.None;
             return;
         }
 
         if (string.IsNullOrWhiteSpace(_executablePathTextBox.Text))
         {
-            MessageBox.Show(this, "実行ファイルパスは必須です。", "入力エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.external_tool_entry.executable_required"), UiText.Get("dialog.external_tool_entry.validation_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             DialogResult = DialogResult.None;
             return;
         }
@@ -185,7 +186,7 @@ public class ExternalToolEntryEditDialog : Form
         {
             if (altSlot.Length != 1 || !char.IsLetterOrDigit(altSlot[0]))
             {
-                MessageBox.Show(this, "Altスロットは1文字の英数字で指定してください。", "入力エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, UiText.Get("dialog.external_tool_entry.alt_slot_invalid"), UiText.Get("dialog.external_tool_entry.validation_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 DialogResult = DialogResult.None;
                 return;
             }
@@ -193,7 +194,7 @@ public class ExternalToolEntryEditDialog : Form
             char slot = altSlot[0];
             if (slot == 'F' || slot == 'V' || slot == 'G' || slot == 'T' || slot == 'H')
             {
-                MessageBox.Show(this, "Alt+F / Alt+V / Alt+G / Alt+T / Alt+H はメニュー用の予約キーのため使用できません。", "入力エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, UiText.Get("dialog.external_tool_entry.alt_slot_reserved"), UiText.Get("dialog.external_tool_entry.validation_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 DialogResult = DialogResult.None;
                 return;
             }
@@ -208,7 +209,7 @@ public class ExternalToolEntryEditDialog : Form
 
                 if (string.Equals(tool.AltSlot, altSlot, StringComparison.OrdinalIgnoreCase))
                 {
-                    MessageBox.Show(this, $"Altスロット '{altSlot}' が重複しています。\n同じ Altスロットは複数の外部ツールに割り当てできません。", "入力エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, UiText.Format("dialog.external_tool_entry.alt_slot_duplicate", altSlot), UiText.Get("dialog.external_tool_entry.validation_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     DialogResult = DialogResult.None;
                     return;
                 }

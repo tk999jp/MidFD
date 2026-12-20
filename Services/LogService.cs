@@ -53,6 +53,12 @@ namespace MidFD.Services
             Write("DETAIL", message);
         }
 
+        internal static void DiagnosticInfo(string message)
+        {
+            if (!BrowserResponseDiagnostics.IsEnabled) return;
+            Write("INFO", message, writeWhenDisabled: true);
+        }
+
         /// <summary>
         /// エラーログを記録する。
         /// </summary>
@@ -62,9 +68,9 @@ namespace MidFD.Services
             Write("ERROR", fullMessage);
         }
 
-        private static void Write(string level, string message)
+        private static void Write(string level, string message, bool writeWhenDisabled = false)
         {
-            if (!_isEnabled) return;
+            if (!_isEnabled && !writeWhenDisabled) return;
 
             try
             {

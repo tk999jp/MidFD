@@ -20,9 +20,12 @@ public sealed class CommandDispatcher
 
     public bool CanDispatch(string commandId, CommandExecutionContext context)
     {
-        return context is not null &&
-            _registry.Find(commandId) is { Scope: var scope } &&
-            scope == context.Scope;
+        if (context is null || _registry.Find(commandId) is not { } definition)
+        {
+            return false;
+        }
+
+        return definition.Scope == context.Scope || definition.AdditionalScopes.Contains(context.Scope);
     }
 
     internal CommandApplicationResult Dispatch(string commandId, CommandExecutionContext context)

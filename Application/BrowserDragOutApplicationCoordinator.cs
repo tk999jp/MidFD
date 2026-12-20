@@ -7,6 +7,7 @@ namespace MidFD.Runtime;
 
 internal sealed class BrowserDragOutApplicationCoordinator
 {
+    private static readonly object ArchiveBuildLock = new();
     private readonly string _dragArchiveTempDirectory;
 
     public BrowserDragOutApplicationCoordinator(string? dragArchiveTempDirectory = null)
@@ -57,7 +58,7 @@ internal sealed class BrowserDragOutApplicationCoordinator
                 archiveDecision.AllowedEffects,
                 archiveDecision.PreferredEffect,
                 archiveDecision.HasPreferredEffect,
-                archiveDecision.StatusText,
+                LocalizeDragStatusText(archiveDecision.StatusText),
                 ArchiveRequest: new BrowserDragOutArchiveRequest(
                     _dragArchiveTempDirectory,
                     selection.ToArray(),
@@ -89,7 +90,7 @@ internal sealed class BrowserDragOutApplicationCoordinator
             decision.AllowedEffects,
             decision.PreferredEffect,
             decision.HasPreferredEffect,
-            decision.StatusText);
+            LocalizeDragStatusText(decision.StatusText));
     }
 
     internal static IReadOnlyList<string> ResolveFileDropPaths(
@@ -115,11 +116,20 @@ internal sealed class BrowserDragOutApplicationCoordinator
 
     private static bool IsFileSystemItem(string path) => File.Exists(path) || Directory.Exists(path);
 
+    private static string LocalizeDragStatusText(string statusText) => statusText switch
+    {
+        "Drag: Copy" => UiText.Get("browser.dragOut.operation.copy"),
+        "Drag: Move" => UiText.Get("browser.dragOut.operation.move"),
+        "Drag: 操作を選択" => UiText.Get("browser.dragOut.operation.choose"),
+        _ => statusText
+    };
+
     internal static BrowserDragOutArchiveBuildResult BuildArchive(BrowserDragOutArchiveRequest request)
     {
         IReadOnlyList<string> archivePaths = DragTargetResolver.Resolve(
             request.Selection,
-            request.CandidatePath);
+            request.CandidatePath,
+            includeGrabbedWhenUnmarked: false);
         if (archivePaths.Count == 0)
         {
             return BrowserDragOutArchiveBuildResult.NoOp;
@@ -130,11 +140,15 @@ internal sealed class BrowserDragOutApplicationCoordinator
             $"includeManifest={request.IncludeManifest}, archiveDragRequested=true, " +
             $"candidatePath='{request.CandidatePath}'");
 
-        DragArchiveService.CleanupDragArchivesBeforeCreation(request.TempDirectory);
-        DragArchiveService.DragArchiveInfo archiveInfo = DragArchiveService.GetOrCreateInfoZip(
-            request.TempDirectory,
-            archivePaths,
-            request.IncludeManifest);
+        DragArchiveService.DragArchiveInfo archiveInfo;
+        lock (ArchiveBuildLock)
+        {
+            DragArchiveService.CleanupDragArchivesBeforeCreation(request.TempDirectory);
+            archiveInfo = DragArchiveService.GetOrCreateInfoZip(
+                request.TempDirectory,
+                archivePaths,
+                request.IncludeManifest);
+        }
         long archiveSizeBytes = new FileInfo(archiveInfo.ArchivePath).Length;
         LogService.Info(
             $"[DragArchive] Prepared archive: baseDirectory='{archiveInfo.BaseDirectory}', " +
@@ -165,7 +179,7 @@ internal sealed class BrowserDragOutApplicationCoordinator
             ArchiveItemCount = result.ItemCount,
             ArchiveSizeBytes = result.SizeBytes,
             CompletionStatusText = result.ArchivePath is { Length: > 0 }
-                ? $"ドラッグ用ZIPを作成しました。{result.ItemCount}件 / {FileOperationService.FormatSize(result.SizeBytes)}"
+                ? UiText.Format("browser.dragOut.archiveCreated", result.ItemCount, FileOperationService.FormatSize(result.SizeBytes))
                 : null,
             ErrorMessage = result.ErrorMessage,
             ArchiveRequest = null
@@ -207,7 +221,7 @@ internal sealed record BrowserDragOutArchiveBuildResult(
     public static BrowserDragOutArchiveBuildResult NoOp { get; } = new(null, null, 0, 0);
 
     public static BrowserDragOutArchiveBuildResult Failed(Exception exception) =>
-        new(null, null, 0, 0, $"ドラッグ用ZIPの作成に失敗しました:\n{exception.Message}");
+        new(null, null, 0, 0, UiText.Format("browser.dragOut.archiveCreationFailed", exception.Message));
 }
 
 internal interface IBrowserDragOutArchiveBuildOperation

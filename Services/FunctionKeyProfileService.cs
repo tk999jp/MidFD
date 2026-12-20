@@ -284,10 +284,10 @@ public static class FunctionKeyProfileService
 
         string displayName = string.IsNullOrWhiteSpace(command.DisplayName)
             ? command.Id
-            : command.DisplayName;
+            : CommandLocalization.ResolveDisplayName(command);
         string description = string.IsNullOrWhiteSpace(command.Description)
             ? string.Empty
-            : command.Description.Trim();
+            : CommandLocalization.ResolveDescription(command).Trim();
         return string.IsNullOrEmpty(description)
             ? displayName
             : $"{displayName} — {description}";

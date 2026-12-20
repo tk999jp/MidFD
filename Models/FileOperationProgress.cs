@@ -6,4 +6,8 @@
 /// <param name="ProcessedCount">処理済みの件数</param>
 /// <param name="TotalCount">全対象件数</param>
 /// <param name="CurrentFileName">現在処理中のファイル名</param>
-public record FileOperationProgress(int ProcessedCount, int TotalCount, string CurrentFileName);
+public record FileOperationProgress(int ProcessedCount, int TotalCount, string CurrentFileName)
+{
+    public PackProgress? PackProgress { get; init; }
+    public int? StatusVersion { get; init; }
+}

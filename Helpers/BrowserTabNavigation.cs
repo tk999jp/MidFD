@@ -986,6 +986,11 @@ public sealed class BrowserTabNavigation : UserControl
 
     private void Tree_DrawNode(object? sender, DrawTreeNodeEventArgs e)
     {
+        if (e.Bounds.Width <= 0 || e.Bounds.Height <= 0)
+        {
+            return;
+        }
+
         bool activeTab = e.Node?.Tag is TabTag tab
                 && tab.CategoryIndex == _selectedCategoryIndex
                 && tab.Index == _selectedIndex
@@ -1437,33 +1442,49 @@ public sealed class BrowserTabNavigation : UserControl
         intent = null;
         if (!IsValidTreeDragSource(source)
             || source.Tag is not TabTag { BrowserTabId: { } sourceTabId } sourceTag
-            || !TryFindCategory(sourceTag.CategoryId, out BrowserTabNavigationCategoryItem? category))
+            || !TryFindCategory(sourceTag.CategoryId, out BrowserTabNavigationCategoryItem? sourceCategory))
         {
             return false;
         }
 
-        if (!TryGetDropDestination(category!, target, pointerY, sourceTabId, out Guid? destinationGroupId, out Guid? anchorTabId, out BrowserTabTreeDropPlacement placement))
+        if (!TryGetDropDestination(
+                sourceCategory!,
+                target,
+                pointerY,
+                sourceTabId,
+                out BrowserTabNavigationCategoryItem? destinationCategory,
+                out Guid? destinationGroupId,
+                out Guid? anchorTabId,
+                out BrowserTabTreeDropPlacement placement))
         {
             return false;
         }
 
-        BrowserTabGroup? sourceGroup = FindMemberGroup(category!, sourceTabId, out bool ambiguousSourceMembership);
+        BrowserTabGroup? sourceGroup = FindMemberGroup(sourceCategory!, sourceTabId, out bool ambiguousSourceMembership);
         if (ambiguousSourceMembership) return false;
-        bool requiresMembershipChange = sourceGroup?.Id != destinationGroupId;
-        IReadOnlyList<Guid> orderedTabIds = GetOrderedBrowserTabIds(category!);
-        if (!TryResolveDropAnchor(category!, orderedTabIds, sourceTabId, destinationGroupId, anchorTabId, placement, out Guid? resolvedAnchorTabId, out bool insertAfter))
+        bool crossCategory = !string.Equals(sourceCategory!.CategoryId, destinationCategory!.CategoryId, StringComparison.OrdinalIgnoreCase);
+        bool requiresMembershipChange = crossCategory || sourceGroup?.Id != destinationGroupId;
+        IReadOnlyList<Guid> orderedTabIds = GetOrderedBrowserTabIds(destinationCategory);
+        if (!TryResolveDropAnchor(destinationCategory, orderedTabIds, sourceTabId, destinationGroupId, anchorTabId, placement, out Guid? resolvedAnchorTabId, out bool insertAfter))
         {
             return false;
         }
 
-        bool requiresReorder = TryBuildOrderedTabIds(orderedTabIds, sourceTabId, resolvedAnchorTabId, insertAfter, out IReadOnlyList<Guid> reorderedTabIds)
-            && !orderedTabIds.SequenceEqual(reorderedTabIds);
+        bool requiresReorder = crossCategory
+            || (TryBuildOrderedTabIds(orderedTabIds, sourceTabId, resolvedAnchorTabId, insertAfter, out IReadOnlyList<Guid> reorderedTabIds)
+                && !orderedTabIds.SequenceEqual(reorderedTabIds));
+        Guid? intentAnchorTabId = crossCategory
+            && placement is BrowserTabTreeDropPlacement.AppendToGroup or BrowserTabTreeDropPlacement.AppendToCategory
+                ? null
+                : placement is BrowserTabTreeDropPlacement.Before or BrowserTabTreeDropPlacement.After
+                    ? anchorTabId
+                    : resolvedAnchorTabId;
         intent = new BrowserTabTreeDropIntent(
-            category!.CategoryId,
+            sourceCategory.CategoryId,
             sourceTabId,
-            category.CategoryId,
+            destinationCategory.CategoryId,
             destinationGroupId,
-            placement is BrowserTabTreeDropPlacement.Before or BrowserTabTreeDropPlacement.After ? anchorTabId : resolvedAnchorTabId,
+            intentAnchorTabId,
             placement,
             requiresMembershipChange,
             requiresReorder);
@@ -1471,21 +1492,37 @@ public sealed class BrowserTabNavigation : UserControl
     }
 
     private bool TryGetDropDestination(
-        BrowserTabNavigationCategoryItem category,
+        BrowserTabNavigationCategoryItem sourceCategory,
         TreeNode target,
         int pointerY,
         Guid sourceTabId,
+        out BrowserTabNavigationCategoryItem? destinationCategory,
         out Guid? destinationGroupId,
         out Guid? anchorTabId,
         out BrowserTabTreeDropPlacement placement)
     {
+        destinationCategory = null;
         destinationGroupId = null;
         anchorTabId = null;
         placement = default;
+        string? targetCategoryId = target.Tag switch
+        {
+            GroupTag group => group.CategoryId,
+            CategoryTag category => category.CategoryId,
+            TabTag tab => tab.CategoryId,
+            _ => null
+        };
+        if (string.IsNullOrWhiteSpace(targetCategoryId)
+            || !TryFindCategory(targetCategoryId, out destinationCategory)
+            || destinationCategory!.Kind != BrowserTabStripCategoryItemKind.Category)
+        {
+            return false;
+        }
+
         if (target.Tag is GroupTag targetGroup)
         {
-            if (!string.Equals(targetGroup.CategoryId, category.CategoryId, StringComparison.OrdinalIgnoreCase)
-                || FindGroup(category, targetGroup.GroupId) == null) return false;
+            if (!string.Equals(targetGroup.CategoryId, destinationCategory.CategoryId, StringComparison.OrdinalIgnoreCase)
+                || FindGroup(destinationCategory, targetGroup.GroupId) == null) return false;
             destinationGroupId = targetGroup.GroupId;
             placement = BrowserTabTreeDropPlacement.AppendToGroup;
             return true;
@@ -1493,9 +1530,9 @@ public sealed class BrowserTabNavigation : UserControl
 
         if (target.Tag is CategoryTag targetCategory)
         {
-            if (!string.Equals(targetCategory.CategoryId, category.CategoryId, StringComparison.OrdinalIgnoreCase)
+            if (!string.Equals(targetCategory.CategoryId, destinationCategory.CategoryId, StringComparison.OrdinalIgnoreCase)
                 || target.Parent != null
-                || category.Kind != BrowserTabStripCategoryItemKind.Category) return false;
+                || destinationCategory.Kind != BrowserTabStripCategoryItemKind.Category) return false;
             placement = BrowserTabTreeDropPlacement.AppendToCategory;
             return true;
         }
@@ -1503,26 +1540,26 @@ public sealed class BrowserTabNavigation : UserControl
         if (target.Tag is not TabTag { BrowserTabId: { } targetTabId } targetTag
             || targetTabId == Guid.Empty
             || targetTabId == sourceTabId
-            || !string.Equals(targetTag.CategoryId, category.CategoryId, StringComparison.OrdinalIgnoreCase)
-            || !TryFindTab(category, targetTabId, out BrowserTabStripItem? targetTab)
+            || !string.Equals(targetTag.CategoryId, destinationCategory.CategoryId, StringComparison.OrdinalIgnoreCase)
+            || !TryFindTab(destinationCategory, targetTabId, out BrowserTabStripItem? targetTab)
             || targetTab!.Kind != BrowserTabStripItemKind.Browser
-            || IsSearchDerivedTab(category, targetTabId))
+            || IsSearchDerivedTab(destinationCategory, targetTabId))
         {
             return false;
         }
 
-        BrowserTabGroup? targetTabGroup = FindMemberGroup(category, targetTabId, out bool ambiguousTargetMembership);
+        BrowserTabGroup? targetTabGroup = FindMemberGroup(destinationCategory, targetTabId, out bool ambiguousTargetMembership);
         if (ambiguousTargetMembership) return false;
         if (target.Parent?.Tag is GroupTag parentGroup)
         {
             if (targetTabGroup?.Id != parentGroup.GroupId
-                || !string.Equals(parentGroup.CategoryId, category.CategoryId, StringComparison.OrdinalIgnoreCase)) return false;
+                || !string.Equals(parentGroup.CategoryId, destinationCategory.CategoryId, StringComparison.OrdinalIgnoreCase)) return false;
             destinationGroupId = parentGroup.GroupId;
         }
         else if (target.Parent?.Tag is CategoryTag parentCategory)
         {
             if (targetTabGroup != null
-                || !string.Equals(parentCategory.CategoryId, category.CategoryId, StringComparison.OrdinalIgnoreCase)) return false;
+                || !string.Equals(parentCategory.CategoryId, destinationCategory.CategoryId, StringComparison.OrdinalIgnoreCase)) return false;
         }
         else
         {
@@ -1682,7 +1719,13 @@ public sealed class BrowserTabNavigation : UserControl
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            ApplyNativeScrollBarTheme();
+            BeginInvoke(() =>
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    ApplyNativeScrollBarTheme();
+                }
+            });
         }
 
         protected override void OnHandleDestroyed(EventArgs e)

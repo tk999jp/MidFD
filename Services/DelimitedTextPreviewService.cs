@@ -6,15 +6,22 @@ public sealed record DelimitedTextTable(IReadOnlyList<string> Headers, IReadOnly
 
 public static class DelimitedTextPreviewService
 {
-    public static async Task<DelimitedTextTable> ReadAsync(string path, int maxBytes, CancellationToken token)
+    public static Task<DelimitedTextTable> ReadAsync(string path, int maxBytes, CancellationToken token)
+        => ReadAsync(path, maxBytes, TextPreviewEncodingOverride.Auto, token);
+
+    public static async Task<DelimitedTextTable> ReadAsync(
+        string path,
+        int maxBytes,
+        TextPreviewEncodingOverride encodingOverride,
+        CancellationToken token)
     {
-        string text = await PreviewService.GetTextPreviewAsync(path, maxBytes, token);
+        TextPreviewContent content = await TextPreviewContentService.LoadAsync(path, maxBytes, encodingOverride, token);
         token.ThrowIfCancellationRequested();
         char delimiter = string.Equals(Path.GetExtension(path), ".tsv", StringComparison.OrdinalIgnoreCase) ? '\t' : ',';
-        List<IReadOnlyList<string>> records = Parse(text, delimiter).ToList();
+        List<IReadOnlyList<string>> records = Parse(content.Text, delimiter).ToList();
         IReadOnlyList<string> headers = records.Count == 0 ? Array.Empty<string>() : records[0];
         IReadOnlyList<IReadOnlyList<string>> rows = records.Count <= 1 ? Array.Empty<IReadOnlyList<string>>() : records.Skip(1).ToList();
-        return new DelimitedTextTable(headers, rows, delimiter, "detected");
+        return new DelimitedTextTable(headers, rows, delimiter, content.EncodingLabel);
     }
 
     public static IReadOnlyList<IReadOnlyList<string>> Parse(string text, char delimiter)

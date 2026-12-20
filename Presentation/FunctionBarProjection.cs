@@ -123,17 +123,19 @@ internal static class FunctionBarProjection
     {
         if (string.IsNullOrWhiteSpace(commandId))
         {
-            return $"{slotPrefix}: 未割り当て";
+            return UiText.Format("functionbar.tooltip.unassigned", slotPrefix);
         }
         CommandDefinition? definition = registry.Find(commandId);
         var lines = new List<string>
         {
             shortLabel,
-            $"Command: {commandId}",
-            $"Function: {slotPrefix}"
+            UiText.Format("functionbar.tooltip.command", commandId),
+            UiText.Format("functionbar.tooltip.function", slotPrefix)
         };
-        if (!string.IsNullOrEmpty(keyHint)) lines.Add($"通常キー: {keyHint}");
-        lines.Add(definition?.Description ?? $"未登録のコマンドID: {commandId}");
+        if (!string.IsNullOrEmpty(keyHint)) lines.Add(UiText.Format("functionbar.tooltip.input", keyHint));
+        lines.Add(definition is null
+            ? UiText.Format("functionbar.tooltip.unregisteredCommand", commandId)
+            : CommandLocalization.ResolveDescription(definition));
         return string.Join("\r\n", lines);
     }
 

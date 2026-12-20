@@ -12,6 +12,7 @@ public enum CommandPalettePresentationMode
 }
 
 public sealed record CommandPaletteSection(
+    string Key,
     string Title,
     IReadOnlyList<CommandLauncherCommand> Commands,
     int TotalCount);
@@ -51,12 +52,14 @@ public sealed record CommandPalettePresentation(
     public static CommandPalettePresentation Mixed(
         IReadOnlyList<CommandLauncherCommand> layerCommands,
         IReadOnlyList<CommandLauncherCommand> standardCommands,
-        string? statusText)
+        string? statusText,
+        string layerCandidatesTitle,
+        string standardSearchTitle)
     {
         var sections = new[]
         {
-            new CommandPaletteSection("Layer候補", layerCommands, layerCommands.Count),
-            new CommandPaletteSection("通常検索", standardCommands, standardCommands.Count)
+            new CommandPaletteSection("layer-candidates", layerCandidatesTitle, layerCommands, layerCommands.Count),
+            new CommandPaletteSection("standard-search", standardSearchTitle, standardCommands, standardCommands.Count)
         };
 
         IReadOnlyList<CommandLauncherCommand> commands = sections

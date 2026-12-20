@@ -39,7 +39,7 @@ internal static class BrowserPathEntryCoordinator
             };
         }
 
-        if (result.TargetKind == BrowserPathEntryTargetKind.Directory)
+        if (result.TargetKind is BrowserPathEntryTargetKind.Directory or BrowserPathEntryTargetKind.UncServerRoot)
         {
             if (!navigateDirectory(result.ResolvedPath))
             {
@@ -47,7 +47,7 @@ internal static class BrowserPathEntryCoordinator
                 {
                     Succeeded = false,
                     ShouldCloseEditor = false,
-                    StatusMessage = "指定されたフォルダーへ移動できませんでした。"
+                    StatusMessage = UiText.Get("browser.pathEntry.navigationFailed")
                 };
             }
 

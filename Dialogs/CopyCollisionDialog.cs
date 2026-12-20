@@ -23,7 +23,7 @@ public sealed class CopyCollisionDialog : Form
 
         string fileName = Path.GetFileName(destPath);
 
-        Text = "同名ファイル衝突";
+        Text = UiText.Get("dialog.copy_collision.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -48,7 +48,7 @@ public sealed class CopyCollisionDialog : Form
             Height = 0,
             BorderStyle = BorderStyle.FixedSingle,
             TextAlign = ContentAlignment.MiddleLeft,
-            Text = $"コピー先に '{fileName}' があります"
+            Text = UiText.Format("dialog.copy_collision.destination_exists", fileName)
         };
         titleLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(titleLabel, titleLabel.Width, 28);
         currentTop = titleLabel.Bottom + sectionGap;
@@ -59,7 +59,7 @@ public sealed class CopyCollisionDialog : Form
             Top = currentTop,
             Width = updatedColumnWidth,
             Height = 24,
-            Text = "更新日時",
+            Text = UiText.Get("dialog.copy_collision.modified"),
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font, FontStyle.Bold)
         };
@@ -70,7 +70,7 @@ public sealed class CopyCollisionDialog : Form
             Top = currentTop,
             Width = sizeColumnWidth,
             Height = 24,
-            Text = "サイズ",
+            Text = UiText.Get("dialog.copy_collision.size"),
             TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font(Font, FontStyle.Bold)
         };
@@ -82,7 +82,7 @@ public sealed class CopyCollisionDialog : Form
             Top = currentTop,
             Width = labelColumnWidth,
             Height = 30,
-            Text = "コピー元",
+            Text = UiText.Get("dialog.copy_collision.source"),
             TextAlign = ContentAlignment.MiddleLeft
         };
 
@@ -96,7 +96,7 @@ public sealed class CopyCollisionDialog : Form
             Top = currentTop + 24,
             Width = labelColumnWidth,
             Height = 30,
-            Text = "コピー先",
+            Text = UiText.Get("dialog.copy_collision.destination"),
             TextAlign = ContentAlignment.MiddleLeft
         };
 
@@ -122,7 +122,7 @@ public sealed class CopyCollisionDialog : Form
             Top = currentTop,
             Width = contentWidth - 88,
             Height = 128,
-            Text = "コピー条件"
+            Text = UiText.Get("dialog.copy_collision.policy_group")
         };
 
         _newerOnlyRadioButton = new RadioButton
@@ -130,7 +130,7 @@ public sealed class CopyCollisionDialog : Form
             Left = 16,
             Top = 24,
             Width = 390,
-            Text = "新しい日付のファイルのみコピー",
+            Text = UiText.Get("dialog.copy_collision.policy_newer_only"),
             Checked = true
         };
 
@@ -139,7 +139,7 @@ public sealed class CopyCollisionDialog : Form
             Left = 16,
             Top = 48,
             Width = 390,
-            Text = "名前を変えてコピー"
+            Text = UiText.Get("dialog.copy_collision.policy_rename_copy")
         };
 
         _overwriteRadioButton = new RadioButton
@@ -147,7 +147,7 @@ public sealed class CopyCollisionDialog : Form
             Left = 16,
             Top = 72,
             Width = 390,
-            Text = "上書コピー"
+            Text = UiText.Get("dialog.copy_collision.policy_overwrite")
         };
 
         _skipRadioButton = new RadioButton
@@ -155,7 +155,7 @@ public sealed class CopyCollisionDialog : Form
             Left = 16,
             Top = 96,
             Width = 390,
-            Text = "同名はコピーしない"
+            Text = UiText.Get("dialog.copy_collision.policy_skip")
         };
 
         policyGroupBox.Controls.Add(_newerOnlyRadioButton);
@@ -165,7 +165,7 @@ public sealed class CopyCollisionDialog : Form
 
         var okButton = new Button
         {
-            Text = "OK(&Y)",
+            Text = UiText.Get("dialog.copy_collision.ok"),
             DialogResult = DialogResult.OK,
             UseMnemonic = true,
             MinimumSize = new Size(88, 30)
@@ -174,7 +174,7 @@ public sealed class CopyCollisionDialog : Form
 
         var applyAllButton = new Button
         {
-            Text = "以降全てOK(&A)",
+            Text = UiText.Get("dialog.copy_collision.apply_to_all"),
             DialogResult = DialogResult.OK,
             UseMnemonic = true,
             MinimumSize = new Size(124, 30)
@@ -183,7 +183,7 @@ public sealed class CopyCollisionDialog : Form
 
         var cancelButton = new Button
         {
-            Text = "キャンセル(&C)",
+            Text = UiText.Get("dialog.copy_collision.cancel"),
             DialogResult = DialogResult.Cancel,
             UseMnemonic = true,
             MinimumSize = new Size(104, 30)
@@ -265,7 +265,7 @@ public sealed class CopyCollisionDialog : Form
     private static string FormatTimestamp(string path)
     {
         return File.Exists(path)
-            ? File.GetLastWriteTime(path).ToString("yyyy-MM-dd HH:mm:ss")
+            ? File.GetLastWriteTime(path).ToString(System.Globalization.CultureInfo.CurrentCulture)
             : "-";
     }
 
@@ -279,7 +279,7 @@ public sealed class CopyCollisionDialog : Form
         long length = new FileInfo(path).Length;
         if (length < 1024)
         {
-            return $"{length:N0} バイト";
+            return UiText.Format("dialog.copy_collision.size_bytes", length);
         }
 
         return FileOperationService.FormatSize(length);

@@ -57,6 +57,22 @@ internal sealed class ViewerModeApplicationCoordinator
         }
 
         _workflow.CycleEncodingPreference();
+        RefreshPreviewForEncoding(ui);
+    }
+
+    public void SetEncodingAndRefresh(ViewerEncodingPreference preference, IViewerModeUiPort ui)
+    {
+        if (_state.Mode != ViewerApplicationMode.Viewer)
+        {
+            return;
+        }
+
+        _workflow.SetEncodingPreference(preference);
+        RefreshPreviewForEncoding(ui);
+    }
+
+    private void RefreshPreviewForEncoding(IViewerModeUiPort ui)
+    {
         ui.ApplyViewerStatus();
         PreviewKind? currentKind = _state.CurrentKind == PreviewKind.None
             ? null

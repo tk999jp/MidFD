@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using MidFD.Configuration;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Services.Workspace;
 
@@ -38,7 +39,7 @@ internal static class WorkspaceSnapshotImportSafety
         {
             if (!HasRootProperty(json!, "kind") || !HasRootProperty(json!, "payload"))
             {
-                errorMessage = "無効なスナップショットファイルです。";
+                errorMessage = UiText.Get("application.workspace.snapshot_file_invalid");
                 return false;
             }
 
@@ -48,7 +49,7 @@ internal static class WorkspaceSnapshotImportSafety
                 !IsSafeWorkspaceState(importFile.Payload))
             {
                 importFile = null;
-                errorMessage = "スナップショットの形式または内容が無効です。";
+                errorMessage = UiText.Get("application.workspace.snapshot_format_invalid");
                 return false;
             }
 
@@ -57,7 +58,7 @@ internal static class WorkspaceSnapshotImportSafety
         catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             importFile = null;
-            errorMessage = $"スナップショットの読込に失敗しました: {ex.Message}";
+            errorMessage = UiText.Format("application.workspace.snapshot_read_failed", ex.Message);
             return false;
         }
     }
@@ -79,7 +80,7 @@ internal static class WorkspaceSnapshotImportSafety
             if (!IsSafeWorkspaceState(state))
             {
                 state = null;
-                errorMessage = "スナップショットの形式または内容が無効です。";
+                errorMessage = UiText.Get("application.workspace.snapshot_format_invalid");
                 return false;
             }
             return true;
@@ -87,7 +88,7 @@ internal static class WorkspaceSnapshotImportSafety
         catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             state = null;
-            errorMessage = $"スナップショットの読込に失敗しました: {ex.Message}";
+            errorMessage = UiText.Format("application.workspace.snapshot_read_failed", ex.Message);
             return false;
         }
     }
@@ -100,7 +101,7 @@ internal static class WorkspaceSnapshotImportSafety
         json = Array.Empty<byte>();
         if (Encoding.UTF8.GetByteCount(payloadJson) > MaxSnapshotPayloadBytes)
         {
-            errorMessage = "個別スナップショットのpayloadが上限を超えています。";
+            errorMessage = UiText.Get("application.workspace.snapshot_payload_too_large");
             return false;
         }
 
@@ -156,7 +157,7 @@ internal static class WorkspaceSnapshotImportSafety
             {
                 if (snapshotsSeen)
                 {
-                    throw new InvalidDataException("バックアップセットにsnapshots項目が重複しています。");
+                    throw new InvalidDataException(UiText.Get("application.workspace.backup_set_duplicate_snapshots"));
                 }
                 snapshotsSeen = true;
                 reader.Expect((byte)'[');
@@ -215,7 +216,7 @@ internal static class WorkspaceSnapshotImportSafety
         if (!reader.EndOfStream || !kindSeen || kind != "MidFD.WorkspaceSnapshotBackupSet" ||
             schemaVersion != 1 || !snapshotsSeen || snapshotCount == 0)
         {
-            throw new InvalidDataException("バックアップセットの形式または内容が無効です。");
+            throw new InvalidDataException(UiText.Get("application.workspace.backup_set_invalid"));
         }
     }
 
@@ -244,14 +245,14 @@ internal static class WorkspaceSnapshotImportSafety
             if (!payloadSeen || payload.ValueKind != JsonValueKind.Object ||
                 Encoding.UTF8.GetByteCount(payload.GetRawText()) > MaxSnapshotPayloadBytes)
             {
-                errorMessage = "個別スナップショットのpayloadが上限を超えているか、形式が無効です。";
+                errorMessage = UiText.Get("application.workspace.snapshot_payload_invalid_or_too_large");
                 return false;
             }
 
             WorkspaceSnapshotExportFile? item = JsonSerializer.Deserialize<WorkspaceSnapshotExportFile>(snapshotJson, JsonOptions);
             if (item?.Kind != "MidFD.WorkspaceSnapshot" || item.SchemaVersion != 1 || !IsSafeWorkspaceState(item.Payload))
             {
-                errorMessage = "バックアップセットの形式または内容が無効です。";
+                errorMessage = UiText.Get("application.workspace.backup_set_invalid");
                 return false;
             }
 
@@ -262,7 +263,7 @@ internal static class WorkspaceSnapshotImportSafety
         }
         catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
         {
-            errorMessage = $"バックアップセットの読込に失敗しました: {ex.Message}";
+            errorMessage = UiText.Format("application.workspace.backup_set_read_failed", ex.Message);
             return false;
         }
     }
@@ -272,12 +273,12 @@ internal static class WorkspaceSnapshotImportSafety
         using JsonDocument document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = MaxJsonDepth });
         if (document.RootElement.ValueKind != JsonValueKind.String)
         {
-            throw new InvalidDataException("JSON property名が文字列ではありません。");
+            throw new InvalidDataException(UiText.Get("application.workspace.json_property_name_invalid"));
         }
         string value = document.RootElement.GetString() ?? string.Empty;
         if (!IsStringWithinBudget(value))
         {
-            throw new InvalidDataException("JSON内の文字列が上限を超えています。");
+            throw new InvalidDataException(UiText.Get("application.workspace.json_string_too_large"));
         }
         return value;
     }
@@ -291,7 +292,7 @@ internal static class WorkspaceSnapshotImportSafety
             using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (stream.Length > maxBytes)
             {
-                errorMessage = $"インポートファイルが上限サイズ（{maxBytes / (1024 * 1024)} MiB）を超えています。";
+                errorMessage = UiText.Format("application.workspace.import_file_too_large", maxBytes / (1024 * 1024));
                 return false;
             }
 
@@ -302,7 +303,7 @@ internal static class WorkspaceSnapshotImportSafety
             {
                 if (buffer.Length + read > maxBytes)
                 {
-                    errorMessage = $"インポートファイルが上限サイズ（{maxBytes / (1024 * 1024)} MiB）を超えています。";
+                    errorMessage = UiText.Format("application.workspace.import_file_too_large", maxBytes / (1024 * 1024));
                     return false;
                 }
                 buffer.Write(chunk, 0, read);
@@ -324,7 +325,7 @@ internal static class WorkspaceSnapshotImportSafety
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            errorMessage = $"インポートファイルを読み込めません: {ex.Message}";
+            errorMessage = UiText.Format("application.workspace.import_file_read_failed", ex.Message);
             return false;
         }
     }
@@ -341,7 +342,7 @@ internal static class WorkspaceSnapshotImportSafety
             {
                 if (++tokenCount > MaxJsonTokens)
                 {
-                    errorMessage = "JSONの項目数が上限を超えています。";
+                    errorMessage = UiText.Get("application.workspace.json_token_limit_exceeded");
                     return false;
                 }
 
@@ -352,7 +353,7 @@ internal static class WorkspaceSnapshotImportSafety
                         : reader.ValueSpan.Length <= MaxJsonStringBytes;
                     if (!withinStringBudget)
                     {
-                        errorMessage = "JSON内の文字列が上限を超えています。";
+                        errorMessage = UiText.Get("application.workspace.json_string_too_large");
                         return false;
                     }
                 }
@@ -365,7 +366,7 @@ internal static class WorkspaceSnapshotImportSafety
                         count++;
                         if (count > MaxArrayItems)
                         {
-                            errorMessage = "JSON配列の項目数が上限を超えています。";
+                            errorMessage = UiText.Get("application.workspace.json_array_limit_exceeded");
                             return false;
                         }
                     }
@@ -384,7 +385,7 @@ internal static class WorkspaceSnapshotImportSafety
         }
         catch (JsonException ex)
         {
-            errorMessage = $"JSONの形式が無効です: {ex.Message}";
+            errorMessage = UiText.Format("application.workspace.json_invalid", ex.Message);
             return false;
         }
 
@@ -496,7 +497,7 @@ internal static class WorkspaceSnapshotImportSafety
         {
             if (!TryConsume(expected))
             {
-                throw new InvalidDataException($"バックアップセットのJSON構造が無効です（'{(char)expected}'が必要です）。");
+                throw new InvalidDataException(UiText.Format("application.workspace.backup_set_json_expected_token", (char)expected));
             }
         }
 
@@ -506,7 +507,7 @@ internal static class WorkspaceSnapshotImportSafety
             int first = PeekByte();
             if (first < 0)
             {
-                throw new InvalidDataException("バックアップセットのJSONが途中で終了しています。");
+                throw new InvalidDataException(UiText.Get("application.workspace.backup_set_json_truncated"));
             }
 
             using var value = new MemoryStream(Math.Min(maxBytes, 64 * 1024));
@@ -544,7 +545,7 @@ internal static class WorkspaceSnapshotImportSafety
 
                 if (depth != 0 || inString)
                 {
-                    throw new InvalidDataException("バックアップセットのJSON値が途中で終了しています。");
+                    throw new InvalidDataException(UiText.Get("application.workspace.backup_set_json_value_truncated"));
                 }
             }
             else if (first == '"')
@@ -556,7 +557,7 @@ internal static class WorkspaceSnapshotImportSafety
                     int next = PeekByte();
                     if (next < 0)
                     {
-                        throw new InvalidDataException("バックアップセットのJSON文字列が途中で終了しています。");
+                        throw new InvalidDataException(UiText.Get("application.workspace.backup_set_json_string_truncated"));
                     }
                     byte current = ReadAndAppend(value, maxBytes);
                     if (escaped) escaped = false;
@@ -585,11 +586,11 @@ internal static class WorkspaceSnapshotImportSafety
             int current = ReadByte();
             if (current < 0)
             {
-                throw new InvalidDataException("バックアップセットのJSON値が途中で終了しています。");
+                throw new InvalidDataException(UiText.Get("application.workspace.backup_set_json_value_truncated"));
             }
             if (value.Length >= maxBytes)
             {
-                throw new InvalidDataException($"個別JSON値が上限サイズ（{maxBytes / (1024 * 1024)} MiB）を超えています。");
+                throw new InvalidDataException(UiText.Format("application.workspace.backup_set_json_value_too_large", maxBytes / (1024 * 1024)));
             }
             value.WriteByte((byte)current);
             return (byte)current;

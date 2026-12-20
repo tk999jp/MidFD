@@ -21,7 +21,7 @@ public static class TreeDialog
             Width = 500,
             Height = 600,
             FormBorderStyle = FormBorderStyle.Sizable,
-            Text = "フォルダの参照",
+            Text = MidFD.Services.UiText.Get("dialog.tree.title"),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = true,
@@ -62,7 +62,7 @@ public static class TreeDialog
 
         Button btnCancel = new Button()
         {
-            Text = "キャンセル",
+            Text = MidFD.Services.UiText.Get("dialog.tree.cancel"),
             Dock = DockStyle.Right,
             Width = 100,
             DialogResult = DialogResult.Cancel,
@@ -76,7 +76,7 @@ public static class TreeDialog
 
         Button btnOk = new Button()
         {
-            Text = "OK",
+            Text = MidFD.Services.UiText.Get("dialog.tree.ok"),
             Dock = DockStyle.Right,
             Width = 100,
             DialogResult = DialogResult.OK,
@@ -158,7 +158,7 @@ public static class TreeDialog
                 SelectedImageKey = "Drive"
             };
             // 子があるかもしれないのでダミーを追加
-            driveNode.Nodes.Add(DummyNodeKey, "loading...");
+            driveNode.Nodes.Add(DummyNodeKey, MidFD.Services.UiText.Get("dialog.tree.loading"));
             treeView.Nodes.Add(driveNode);
         }
     }
@@ -181,7 +181,7 @@ public static class TreeDialog
                 
                 // 更に下にディレクトリがあるかチェック（遅延展開用ダミー）
                 // 実際に中身を調べるのは重いので、常にダミーを置いて展開時にエラーハンドリングする方式
-                node.Nodes.Add(DummyNodeKey, "loading...");
+                node.Nodes.Add(DummyNodeKey, MidFD.Services.UiText.Get("dialog.tree.loading"));
                 
                 parentNode.Nodes.Add(node);
             }

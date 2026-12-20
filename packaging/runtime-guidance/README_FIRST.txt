@@ -66,45 +66,46 @@ rg.exeとlicenses/ripgrep folderをMidFD.exeと同じ配布folderに保持して
 MidFDには次の外部toolを同梱していません。
 
 - 7-Zip
-- ffplay
 - 外部editor
 
 これらは必要な機能だけ別途用意できます。
 
 - 7-Zip未設定時も、対応可能な圧縮・解凍は既存fallbackを使用します。
-- Browserで動画をEnterすると、MidFD内のMidPlayer Lite DLLで再生します。ViewerはMidFDと同じprocess内で動作し、MidPlayer.exeやNamed Pipeを使いません。対応音声のEnterとZによるWindows関連付け起動は別の外部再生経路です。
-- 対応音声のEnter／Ctrl+Enterはffplayで外部再生します。ffplay未設定時はWindowsの関連付けを使用します。
+- BrowserのEnterで対応音楽・MIDI・CUEを内蔵MidPlayerで再生します。内蔵対象外音声（OGG／Opus等）はEnterでWindowsの関連付けを使用します。音声のCtrl+Enterは未割当です。Zは関連付け起動です。
 - Browser動画はEnter／Ctrl+Enterで同梱のMidPlayer Lite DLLにより再生します。Vは内容probeによるPreviewで、通常動画はBinary表示となりMidPlayerは起動しません。ZはWindowsの関連付けを使用します。
 
 ----------------------------------------------------------------------
 配布物の確認
 ----------------------------------------------------------------------
 
-MidFD配布ZIPには、少なくとも次が含まれます。
+Standard配布ZIPには、少なくとも次が含まれます。
 
 - MidFD.exe
 - MidFD.dll、MidFD.deps.json、MidFD.runtimeconfig.json
-- MidPlayer.Lite.dll
+- MidPlayer.Lite.dll、MidPlayer.Playback.dll、およびNAudio／TagLibSharp等の再生依存DLL
 - MidFD.FileOperationHelper.exe
 - MidFD.FileOperationHelper.dll、MidFD.FileOperationHelper.deps.json、MidFD.FileOperationHelper.runtimeconfig.json
 - SusieHost32/SusieHost32.exe と同名の .dll、.deps.json、.runtimeconfig.json
 - SusieHost64/SusieHost64.exe と同名の .dll、.deps.json、.runtimeconfig.json
 
-この配布ZIPにはMidPlayer.Lite.dllを含みます。MidFDとは別に起動するMidPlayer.exeとそのruntime sidecarは含みません。
+このZIPはMidFD用です。単独起動用MidPlayer.exe／Full追加DLL／SoundFont・SFZ音源は同梱しません。単独版の公開有無はRelease一覧をご確認ください。
 - rg.exe
 - licenses/ripgrep/LICENSE-MIT
 - licenses/ripgrep/UNLICENSE
 - licenses/ripgrep/COPYING
 - licenses/ripgrep/manifest.json
+- THIRD-PARTY-NOTICES.txt
+- licenses/third-party/ (依存ライセンス・対応ソース提供資料)
 - README_FIRST.txt
 - README.md
-- CHANGELOG.md
+- CHANGELOG.md / CHANGELOG_en.md
+- documents.md / documents_en.md
 - LICENSE
 - UserDocs folder
 
 MidFD.FileOperationHelper.exeは、symlink／junctionの作成に権限が必要な場合だけ使用する補助programです。MidFD.exeと同じ配布folderから削除しないでください。
 
-画像／動画ViewerはMidFD内のMidPlayer.Lite.dllを同一processで使用し、Named PipeやMidPlayer.exeを介しません。動画再生はWindows Media Foundationのみです。LibVLC backendは採用せず、LibVLC／SkiaSharp payloadと外部字幕を含みません。SusieHost32／SusieHost64は別processで動作するため、MidFD.exeと同じ配布folderに保持してください。
+画像／動画ViewerはMidFD内のMidPlayer.Lite.dllを同一processで使用し、Named PipeやMidPlayer.exeを介しません。動画再生はWindows Media Foundationのみです。MidFD ZIPにはLibVLC／SkiaSharp payload、外部字幕、単独起動用MidPlayer.exeは含まれません。音楽・MIDIの共有Playback依存は同梱します。SusieHost32／SusieHost64は別processで動作するため、MidFD.exeと同じ配布folderに保持してください。
 
 ----------------------------------------------------------------------
 動作要件
@@ -114,5 +115,38 @@ MidFD.FileOperationHelper.exeは、symlink／junctionの作成に権限が必要
 - .NET 10.0 Desktop Runtime x64
 - 32-bit Susie SPI plugin使用時: .NET 10.0 Desktop Runtime x86
 
+旧版からの更新はMidFDを終了し、利用者データを含む既存フォルダーと設定をバックアップしてから行ってください。UserDocs/INSTALL.md に導入・更新・データ保全を記載しています。
+
 従来の.NET 8／9だけが導入された環境では起動できません。.NET 10.0 Desktop Runtimeを追加してください。
+======================================================================
+
+======================================================================
+Before starting MidFD (English)
+======================================================================
+
+Download MidFD-win-x64.zip from GitHub Releases, not a source code ZIP.
+Extract the entire archive to a writable folder and run MidFD.exe.
+Windows 10/11 x64 and .NET 10 Desktop Runtime (Windows x64) are required.
+Install the x86 Desktop Runtime as well for 32-bit Susie SPI plugins.
+
+Official runtime download:
+https://dotnet.microsoft.com/download/dotnet/10.0
+
+Choose .NET Desktop Runtime, not only .NET Runtime or ASP.NET Core Runtime.
+Advanced users can install the x64 runtime using:
+  winget install Microsoft.DotNet.DesktopRuntime.10
+
+The runtime is not bundled. .NET 8/9 alone is insufficient.
+Keep all companion DLLs, runtime sidecars, helper and Susie Host folders.
+See THIRD-PARTY-NOTICES.txt and licenses/third-party/ for
+third-party licenses, notices and corresponding source materials.
+ripgrep 15.2.0 is included; 7-Zip, external editors and SoundFont/SFZ
+sound data are optional and not included. Standard includes embedded
+music/MIDI and Media Foundation video playback, not standalone MidPlayer,
+Full additional DLLs, LibVLC or SkiaSharp.
+
+Close MidFD and back up the entire existing application folder and
+active profile data before updating. Do not replace the data directory.
+See UserDocs/en/INSTALL.md for storage and update details.
+Start with documents_en.md or README.md; English guides are in UserDocs/en/.
 ======================================================================

@@ -1,3 +1,5 @@
+extern alias MidPlayerPlayback;
+
 using System;
 using System.IO;
 using System.Text;
@@ -8,6 +10,7 @@ using MidFD.Helpers;
 using MidFD.Models;
 using MidFD.Services;
 using MidFD.ViewerIpc;
+using StandaloneMediaCatalog = MidPlayerPlayback::MidFD.Standalone.StandaloneMediaCatalog;
 
 namespace MidFD.Runtime;
 
@@ -16,6 +19,8 @@ internal enum ViewerOpenRoute
     ExecuteTarget,
     Archive,
     MediaViewer,
+    MediaPlayback,
+    DefaultOpen,
     InternalViewer
 }
 
@@ -25,18 +30,12 @@ internal readonly record struct ViewerOpenRequest(
     PreviewKind ViewerKind = PreviewKind.None,
     ViewerPresentationMode? PresentationMode = null);
 
-internal readonly record struct ViewerEnterDecision(
-    ViewerOpenRequest? OpenRequest,
-    bool UseExternalMediaPlayback,
-    bool IsAudio);
-
-internal readonly record struct ViewerAudioCtrlEnterDecision(bool Handled, bool UseExternalMediaPlayback);
+internal readonly record struct ViewerEnterDecision(ViewerOpenRequest? OpenRequest);
 
 internal enum BrowserCtrlEnterRoute
 {
     None,
-    OpenVideoPlaybackLocked,
-    PlayAudioExternally
+    OpenPlaybackLocked
 }
 
 internal readonly record struct ViewerPresentationAcknowledgement(
@@ -446,24 +445,35 @@ internal sealed class ViewerWorkflowApplicationCoordinator
         return next;
     }
 
+    public void SetEncodingPreference(ViewerEncodingPreference preference)
+        => _state.EncodingPreference = preference;
+
     public Encoding ResolveCurrentViewerEncoding()
     {
-        if (_state.CurrentKind == PreviewKind.LargeText
+        if (_state.EncodingPreference == ViewerEncodingPreference.Auto
+            && _state.CurrentKind == PreviewKind.LargeText
             && _state.LargeFileState?.DetectedEncoding != null)
         {
             return _state.LargeFileState.DetectedEncoding;
         }
-        if (_state.EncodingPreference == ViewerEncodingPreference.Utf8)
-        {
-            return Encoding.UTF8;
-        }
-        if (_state.EncodingPreference == ViewerEncodingPreference.ShiftJis)
-        {
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            return Encoding.GetEncoding("shift_jis");
-        }
-        return Encoding.UTF8;
+        return CreateEncoding(_state.EncodingPreference);
     }
+
+    private static Encoding CreateEncoding(ViewerEncodingPreference preference)
+        => preference switch
+        {
+            ViewerEncodingPreference.Utf8 => new UTF8Encoding(false, false),
+            ViewerEncodingPreference.ShiftJis => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Cp932, strict: false),
+            ViewerEncodingPreference.Utf16Le => new UnicodeEncoding(false, false, false),
+            ViewerEncodingPreference.Utf16Be => new UnicodeEncoding(true, false, false),
+            ViewerEncodingPreference.Windows1252 => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Windows1252, strict: false),
+            ViewerEncodingPreference.Windows1251 => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Windows1251, strict: false),
+            ViewerEncodingPreference.Gbk => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Gbk, strict: false),
+            ViewerEncodingPreference.Gb18030 => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Gb18030, strict: false),
+            ViewerEncodingPreference.Big5 => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Big5, strict: false),
+            ViewerEncodingPreference.Cp949 => TextEncodingCatalog.GetCodePage(TextEncodingCatalog.Cp949, strict: false),
+            _ => Encoding.UTF8
+        };
 
     public void ResetEncodingPreference()
         => _state.EncodingPreference = ViewerEncodingPreference.Auto;
@@ -623,6 +633,13 @@ internal sealed class ViewerWorkflowApplicationCoordinator
             return null;
         }
 
+        // Playback-locked opens are limited to image and video. Audio uses the regular Enter route.
+        if (StandaloneMediaCatalog.IsPlaybackExtension(Path.GetExtension(fullPath))
+            || PreviewService.IsSupportedAudioExtension(fullPath))
+        {
+            return null;
+        }
+
         // Keep Browser media metadata classification consistent for locked opens.
         PreviewKind kind = ResolveBrowserOpenMediaKind(fullPath, PreviewService.GetPreviewKind(fullPath));
         return kind is PreviewKind.Image or PreviewKind.Video
@@ -739,22 +756,25 @@ internal sealed class ViewerWorkflowApplicationCoordinator
 
     public ViewerEnterDecision ResolveEnter(string fullPath)
     {
+        if (StandaloneMediaCatalog.IsPlaybackExtension(Path.GetExtension(fullPath)))
+        {
+            return new ViewerEnterDecision(new ViewerOpenRequest(fullPath, ViewerOpenRoute.MediaPlayback));
+        }
+
+        // Audio outside the built-in catalog (e.g. ogg / opus) opens through the Windows association.
+        if (PreviewService.IsSupportedAudioExtension(fullPath))
+        {
+            return new ViewerEnterDecision(new ViewerOpenRequest(fullPath, ViewerOpenRoute.DefaultOpen));
+        }
+
         PreviewKind rawKind = PreviewService.GetPreviewKind(fullPath);
         if (rawKind == PreviewKind.Video)
         {
-            bool isAudio = PreviewService.IsSupportedAudioExtension(fullPath);
-            if (isAudio)
-            {
-                return new ViewerEnterDecision(null, true, isAudio);
-            }
-
             return new ViewerEnterDecision(
-                new ViewerOpenRequest(fullPath, ViewerOpenRoute.MediaViewer, PreviewKind.Video),
-                false,
-                false);
+                new ViewerOpenRequest(fullPath, ViewerOpenRoute.MediaViewer, PreviewKind.Video));
         }
 
-        return new ViewerEnterDecision(CreateBrowserOpenRequest(fullPath, allowExecuteTarget: true), false, false);
+        return new ViewerEnterDecision(CreateBrowserOpenRequest(fullPath, allowExecuteTarget: true));
     }
 
     public BrowserCtrlEnterRoute ResolveBrowserCtrlEnter(string fullPath)
@@ -764,21 +784,11 @@ internal sealed class ViewerWorkflowApplicationCoordinator
             return BrowserCtrlEnterRoute.None;
         }
 
-        if (PreviewService.IsSupportedAudioExtension(fullPath))
-        {
-            return BrowserCtrlEnterRoute.PlayAudioExternally;
-        }
-
         ViewerOpenRequest? request = CreatePlaybackLockedOpenRequest(fullPath);
         return request is { ViewerKind: PreviewKind.Image or PreviewKind.Video }
-            ? BrowserCtrlEnterRoute.OpenVideoPlaybackLocked
+            ? BrowserCtrlEnterRoute.OpenPlaybackLocked
             : BrowserCtrlEnterRoute.None;
     }
-
-    public ViewerAudioCtrlEnterDecision ResolveAudioCtrlEnter(string fullPath)
-        => PreviewService.IsSupportedAudioExtension(fullPath)
-            ? new ViewerAudioCtrlEnterDecision(true, true)
-            : new ViewerAudioCtrlEnterDecision(false, false);
 
     public PreviewKind ResolvePreviewLaunchKind(string fullPath)
     {

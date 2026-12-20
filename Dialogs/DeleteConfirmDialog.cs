@@ -96,14 +96,16 @@ internal static class DeleteConfirmDialog
         Button yesButton = new()
         {
             Text = requireAltYes
-                ? (usePermanentDelete ? "完全削除(Alt+Y)" : "はい(Alt+Y)")
-                : "はい(&Y)",
+                ? (usePermanentDelete
+                    ? MidFD.Services.UiText.Get("dialog.delete_confirm.permanent_alt_y")
+                    : MidFD.Services.UiText.Get("dialog.delete_confirm.yes_alt_y"))
+                : MidFD.Services.UiText.Get("dialog.delete_confirm.yes"),
             MinimumSize = new Size(96, 30),
             TabIndex = 0
         };
         Button noButton = new()
         {
-            Text = "いいえ(&N)",
+            Text = MidFD.Services.UiText.Get("dialog.delete_confirm.no"),
             MinimumSize = new Size(96, 30),
             DialogResult = DialogResult.No,
             TabIndex = 1

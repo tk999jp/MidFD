@@ -2,6 +2,7 @@
 using Microsoft.Data.Sqlite;
 using MidFD.Configuration;
 using MidFD.Models;
+using MidFD.Services;
 using SqliteConnection = Microsoft.Data.Sqlite.SqliteConnection;
 using SqliteConnectionStringBuilder = Microsoft.Data.Sqlite.SqliteConnectionStringBuilder;
 
@@ -53,11 +54,11 @@ public sealed class WorkspaceSnapshotStorage
             long payloadBytes = reader.GetInt64(10);
             if (nameBytes > WorkspaceSnapshotImportSafety.MaxJsonStringBytes)
             {
-                throw new InvalidDataException("スナップショット名がエクスポート上限を超えています。");
+                throw new InvalidDataException(UiText.Get("application.workspace.snapshot_name_export_limit"));
             }
             if (payloadBytes > WorkspaceSnapshotImportSafety.MaxSnapshotPayloadBytes)
             {
-                throw new InvalidDataException("個別スナップショットのpayloadが上限を超えています。");
+                throw new InvalidDataException(UiText.Get("application.workspace.snapshot_payload_too_large"));
             }
 
             var entry = new WorkspaceSnapshotEntry
@@ -124,7 +125,7 @@ public sealed class WorkspaceSnapshotStorage
                 state = JsonSerializer.Deserialize<WorkspaceState>(payloadJson!, JsonOptions);
                 if (!HasRestorableTabs(state))
                 {
-                    errorMessage = "スナップショットの内容が不正です。";
+                    errorMessage = UiText.Get("application.workspace.snapshot_content_invalid");
                     state = null;
                     return false;
                 }
@@ -132,7 +133,7 @@ public sealed class WorkspaceSnapshotStorage
             }
             catch (Exception ex)
             {
-                errorMessage = $"スナップショットの読込に失敗しました: {ex.Message}";
+                errorMessage = UiText.Format("application.workspace.snapshot_read_failed", ex.Message);
                 state = null;
                 return false;
             }
@@ -147,7 +148,7 @@ public sealed class WorkspaceSnapshotStorage
         errorMessage = string.Empty;
         if (!File.Exists(_dbPath))
         {
-            errorMessage = "スナップショットの内容が見つかりません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_content_missing");
             return false;
         }
         using var read = WorkspaceReadConnection.Open(_dbPath);
@@ -155,7 +156,7 @@ public sealed class WorkspaceSnapshotStorage
         using var transaction = connection.BeginTransaction(deferred: true);
         if (!HasSnapshotTable(connection))
         {
-            errorMessage = "スナップショットの内容が見つかりません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_content_missing");
             return false;
         }
         using var command = connection.CreateCommand();
@@ -170,18 +171,18 @@ public sealed class WorkspaceSnapshotStorage
         using SqliteDataReader reader = command.ExecuteReader();
         if (!reader.Read())
         {
-            errorMessage = "スナップショットの内容が見つかりません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_content_missing");
             return false;
         }
         if (reader.GetInt64(1) > WorkspaceSnapshotImportSafety.MaxSnapshotPayloadBytes)
         {
-            errorMessage = "個別スナップショットのpayloadが上限を超えています。";
+            errorMessage = UiText.Get("application.workspace.snapshot_payload_too_large");
             return false;
         }
         string json = reader.GetString(0);
         if (string.IsNullOrWhiteSpace(json))
         {
-            errorMessage = "スナップショットの内容が見つかりません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_content_missing");
             return false;
         }
 
@@ -275,7 +276,7 @@ public sealed class WorkspaceSnapshotStorage
         errorMessage = string.Empty;
         if (snapshots.Count == 0)
         {
-            errorMessage = "保存できるWorkspace状態がありません。";
+            errorMessage = UiText.Get("application.workspace.no_workspace_to_save");
             return false;
         }
 
@@ -338,7 +339,7 @@ public sealed class WorkspaceSnapshotStorage
 
             if (count == 0)
             {
-                throw new InvalidDataException("バックアップセットにスナップショットがありません。");
+                throw new InvalidDataException(UiText.Get("application.workspace.backup_set_empty"));
             }
 
             transaction.Commit();
@@ -372,21 +373,21 @@ public sealed class WorkspaceSnapshotStorage
         if (string.IsNullOrWhiteSpace(normalizedName))
         {
             errorMessage = isImport
-                ? "バックアップセットの形式または内容が無効です。"
-                : "スナップショット名を入力してください。";
+                ? UiText.Get("application.workspace.backup_set_invalid")
+                : UiText.Get("application.workspace.snapshot_name_required");
             return false;
         }
         if (!WorkspaceSnapshotImportSafety.IsStringWithinBudget(normalizedName))
         {
-            errorMessage = "スナップショット名が上限（128 KiB）を超えています。";
+            errorMessage = UiText.Get("application.workspace.snapshot_name_too_large");
             return false;
         }
 
         if (!WorkspaceSnapshotImportSafety.IsSafeWorkspaceState(state))
         {
             errorMessage = isImport
-                ? "バックアップセットの形式または内容が無効です。"
-                : "保存できるWorkspace状態がありません。";
+                ? UiText.Get("application.workspace.backup_set_invalid")
+                : UiText.Get("application.workspace.no_workspace_to_save");
             return false;
         }
 
@@ -398,8 +399,8 @@ public sealed class WorkspaceSnapshotStorage
         {
             payloadJson = string.Empty;
             errorMessage = isImport
-                ? $"バックアップセットの内容をJSONへ変換できません: {ex.Message}"
-                : $"Workspace状態を保存用JSONへ変換できません: {ex.Message}";
+                ? UiText.Format("application.workspace.backup_set_serialize_failed", ex.Message)
+                : UiText.Format("application.workspace.snapshot_serialize_failed", ex.Message);
             return false;
         }
 
@@ -431,7 +432,7 @@ public sealed class WorkspaceSnapshotStorage
         errorMessage = string.Empty;
         if (string.IsNullOrWhiteSpace(newName))
         {
-            errorMessage = "スナップショット名を入力してください。";
+            errorMessage = UiText.Get("application.workspace.snapshot_name_required");
             return false;
         }
 
@@ -452,7 +453,7 @@ public sealed class WorkspaceSnapshotStorage
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
         {
-            errorMessage = "同名のスナップショットがすでにあります。";
+            errorMessage = UiText.Get("application.workspace.snapshot_name_duplicate");
             return false;
         }
     }
@@ -532,7 +533,7 @@ public sealed class WorkspaceSnapshotStorage
         {
             if (!WorkspaceSnapshotImportSafety.IsStringWithinBudget(name))
             {
-                throw new InvalidDataException("インポート後のスナップショット名が上限（128 KiB）を超えています。");
+                throw new InvalidDataException(UiText.Get("application.workspace.imported_snapshot_name_too_large"));
             }
 
             if (SnapshotNameExists(connection, transaction, name))

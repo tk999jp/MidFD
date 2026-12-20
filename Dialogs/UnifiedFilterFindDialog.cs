@@ -13,7 +13,27 @@ public sealed record UnifiedFilterFindDialogResult(
 
 public sealed class UnifiedFilterFindDialog : Form
 {
-    private const string InvalidDateRangeError = "更新日時の「以降」が「以前」より後になっています。";
+    private sealed record EncodingOption(ContentSearchEncodingMode Mode, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private static EncodingOption[] BuildEncodingOptions() =>
+    [
+        new(ContentSearchEncodingMode.Auto, UiText.Get("dialog.unified_filter.encoding_auto")),
+        new(ContentSearchEncodingMode.Utf8, "UTF-8"),
+        new(ContentSearchEncodingMode.ShiftJis, "Shift_JIS"),
+        new(ContentSearchEncodingMode.Utf16Le, "UTF-16 LE"),
+        new(ContentSearchEncodingMode.Utf16Be, "UTF-16 BE"),
+        new(ContentSearchEncodingMode.Windows1252, UiText.Get("dialog.unified_filter.encoding_windows1252")),
+        new(ContentSearchEncodingMode.Windows1251, UiText.Get("dialog.unified_filter.encoding_windows1251")),
+        new(ContentSearchEncodingMode.Gbk, UiText.Get("dialog.unified_filter.encoding_gbk")),
+        new(ContentSearchEncodingMode.Gb18030, UiText.Get("dialog.unified_filter.encoding_gb18030")),
+        new(ContentSearchEncodingMode.Big5, UiText.Get("dialog.unified_filter.encoding_big5")),
+        new(ContentSearchEncodingMode.Cp949, UiText.Get("dialog.unified_filter.encoding_cp949"))
+    ];
+
+    private static readonly string InvalidDateRangeError = UiText.Get("dialog.unified_filter.invalid_date_range");
 
     private sealed class SegmentedDateTimeEditor : IDisposable
     {
@@ -38,19 +58,19 @@ public sealed class UnifiedFilterFindDialog : Form
         {
             Text = "▾",
             TabStop = true,
-            AccessibleName = "カレンダーを開く"
+            AccessibleName = UiText.Get("dialog.unified_filter.open_calendar")
         };
         private readonly Button _incrementButton = new()
         {
             Text = "▲",
             TabStop = true,
-            AccessibleName = "選択中の日時区画を増やす"
+            AccessibleName = UiText.Get("dialog.unified_filter.increment_date_segment")
         };
         private readonly Button _decrementButton = new()
         {
             Text = "▼",
             TabStop = true,
-            AccessibleName = "選択中の日時区画を減らす"
+            AccessibleName = UiText.Get("dialog.unified_filter.decrement_date_segment")
         };
         private readonly MonthCalendar _calendar = new() { MaxSelectionCount = 1 };
         private readonly ToolStripDropDown _calendarPopup = new() { AutoClose = true };
@@ -64,17 +84,17 @@ public sealed class UnifiedFilterFindDialog : Form
         public SegmentedDateTimeEditor(string namePrefix)
         {
             _validationLabel.Name = $"{namePrefix}ValidationMessage";
-            _validationLabel.AccessibleName = $"{namePrefix}入力エラー";
+            _validationLabel.AccessibleName = UiText.Format("dialog.unified_filter.date_input_error_accessible", namePrefix);
             for (int index = 0; index < _segments.Length; index++)
             {
                 int capturedIndex = index;
                 TextBox segment = new()
                 {
                     Name = $"{namePrefix}{SegmentNames[index]}Input",
-                    AccessibleName = $"{namePrefix}の{SegmentLabel(index)}",
+                    AccessibleName = UiText.Format("dialog.unified_filter.segment_accessible_name", namePrefix, SegmentLabel(index)),
                     AccessibleDescription = index == _segments.Length - 1
-                        ? "必要桁入力後もここに留まります。"
-                        : $"{DigitCounts[index]}桁入力すると{SegmentLabel(index + 1)}へ移動します。",
+                        ? UiText.Get("dialog.unified_filter.stay_after_full_entry")
+                        : UiText.Format("dialog.unified_filter.auto_advance_hint", DigitCounts[index], SegmentLabel(index + 1)),
                     MaxLength = DigitCounts[index],
                     TextAlign = HorizontalAlignment.Center,
                     BorderStyle = BorderStyle.FixedSingle,
@@ -285,7 +305,7 @@ public sealed class UnifiedFilterFindDialog : Form
                     || !int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out parts[index]))
                 {
                     invalidInput = _segments[index];
-                    error = $"{SegmentLabel(index)}を{DigitCounts[index]}桁で入力してください。";
+                    error = UiText.Format("dialog.unified_filter.segment_digits_required", SegmentLabel(index), DigitCounts[index]);
                     return false;
                 }
             }
@@ -293,32 +313,32 @@ public sealed class UnifiedFilterFindDialog : Form
             if (parts[0] is < MinimumSupportedYear or > MaximumSupportedYear)
             {
                 invalidInput = _segments[0];
-                error = $"年は{MinimumSupportedYear}〜{MaximumSupportedYear}で入力してください。";
+                error = UiText.Format("dialog.unified_filter.year_range", MinimumSupportedYear, MaximumSupportedYear);
                 return false;
             }
             if (parts[1] is < 1 or > 12)
             {
                 invalidInput = _segments[1];
-                error = "月は01〜12で入力してください。";
+                error = UiText.Get("dialog.unified_filter.month_range");
                 return false;
             }
             int daysInMonth = DateTime.DaysInMonth(parts[0], parts[1]);
             if (parts[2] < 1 || parts[2] > daysInMonth)
             {
                 invalidInput = _segments[2];
-                error = $"日は01〜{daysInMonth:D2}で入力してください。";
+                error = UiText.Format("dialog.unified_filter.day_range", daysInMonth);
                 return false;
             }
             if (parts[3] is < 0 or > 23)
             {
                 invalidInput = _segments[3];
-                error = "時は00〜23で入力してください。";
+                error = UiText.Get("dialog.unified_filter.hour_range");
                 return false;
             }
             if (parts[4] is < 0 or > 59)
             {
                 invalidInput = _segments[4];
-                error = "分は00〜59で入力してください。";
+                error = UiText.Get("dialog.unified_filter.minute_range");
                 return false;
             }
 
@@ -352,7 +372,7 @@ public sealed class UnifiedFilterFindDialog : Form
                 if (enteredDigits < DigitCounts[index])
                 {
                     invalidInput = _segments[index];
-                    error = $"{SegmentLabel(index)}を{DigitCounts[index]}桁で入力してください。";
+                    error = UiText.Format("dialog.unified_filter.segment_digits_required", SegmentLabel(index), DigitCounts[index]);
                     SetValidationError(invalidInput, error);
                     return false;
                 }
@@ -547,28 +567,28 @@ public sealed class UnifiedFilterFindDialog : Form
         {
             if (!int.TryParse(_segments[index].Text, NumberStyles.None, CultureInfo.InvariantCulture, out int value))
             {
-                return $"{SegmentLabel(index)}を{DigitCounts[index]}桁で入力してください。";
+                return UiText.Format("dialog.unified_filter.segment_digits_required", SegmentLabel(index), DigitCounts[index]);
             }
 
             if (index == 1 && value is < 1 or > 12)
             {
-                return "月は01〜12で入力してください。";
+                return UiText.Get("dialog.unified_filter.month_range");
             }
             if (index == 2)
             {
                 return TryGetDaysInCurrentMonth(out int daysInMonth)
-                    ? $"日は01〜{daysInMonth:D2}で入力してください。"
-                    : "先に有効な年と月を入力してください。";
+                    ? UiText.Format("dialog.unified_filter.day_range", daysInMonth)
+                    : UiText.Get("dialog.unified_filter.year_month_required");
             }
             if (index == 3 && value > 23)
             {
-                return "時は00〜23で入力してください。";
+                return UiText.Get("dialog.unified_filter.hour_range");
             }
             if (index == 4 && value > 59)
             {
-                return "分は00〜59で入力してください。";
+                return UiText.Get("dialog.unified_filter.minute_range");
             }
-            return $"{SegmentLabel(index)}を{DigitCounts[index]}桁で入力してください。";
+            return UiText.Format("dialog.unified_filter.segment_digits_required", SegmentLabel(index), DigitCounts[index]);
         }
 
         private bool HasPartialInputInProgress()
@@ -619,17 +639,17 @@ public sealed class UnifiedFilterFindDialog : Form
             error = null;
             if (!TryReadSegment(index, out int value))
             {
-                error = $"{SegmentLabel(index)}を{DigitCounts[index]}桁で入力してください。";
+                    error = UiText.Format("dialog.unified_filter.segment_digits_required", SegmentLabel(index), DigitCounts[index]);
                 return false;
             }
 
             switch (index)
             {
                 case 0 when value is < MinimumSupportedYear or > MaximumSupportedYear:
-                    error = $"年は{MinimumSupportedYear}〜{MaximumSupportedYear}で入力してください。";
+                    error = UiText.Format("dialog.unified_filter.year_range", MinimumSupportedYear, MaximumSupportedYear);
                     return false;
                 case 1 when value is < 1 or > 12:
-                    error = "月は01〜12で入力してください。";
+                    error = UiText.Get("dialog.unified_filter.month_range");
                     return false;
                 case 2:
                     if (!TryReadSegment(0, out int year)
@@ -637,21 +657,21 @@ public sealed class UnifiedFilterFindDialog : Form
                         || !TryReadSegment(1, out int month)
                         || month is < 1 or > 12)
                     {
-                        error = "先に有効な年と月を入力してください。";
+                        error = UiText.Get("dialog.unified_filter.year_month_required");
                         return false;
                     }
                     int daysInMonth = DateTime.DaysInMonth(year, month);
                     if (value < 1 || value > daysInMonth)
                     {
-                        error = $"日は01〜{daysInMonth:D2}で入力してください。";
+                        error = UiText.Format("dialog.unified_filter.day_range", daysInMonth);
                         return false;
                     }
                     break;
                 case 3 when value is < 0 or > 23:
-                    error = "時は00〜23で入力してください。";
+                    error = UiText.Get("dialog.unified_filter.hour_range");
                     return false;
                 case 4 when value is < 0 or > 59:
-                    error = "分は00〜59で入力してください。";
+                    error = UiText.Get("dialog.unified_filter.minute_range");
                     return false;
             }
             return true;
@@ -721,7 +741,7 @@ public sealed class UnifiedFilterFindDialog : Form
             }
             if (adjusted.Year < MinimumSupportedYear || adjusted.Year > MaximumSupportedYear)
             {
-                SetValidationError(_segments[index], $"年は{MinimumSupportedYear}〜{MaximumSupportedYear}の範囲で操作してください。");
+                SetValidationError(_segments[index], UiText.Format("dialog.unified_filter.year_operation_range", MinimumSupportedYear, MaximumSupportedYear));
                 return;
             }
 
@@ -759,11 +779,11 @@ public sealed class UnifiedFilterFindDialog : Form
         private static string SegmentLabel(int index)
             => index switch
             {
-                0 => "年",
-                1 => "月",
-                2 => "日",
-                3 => "時",
-                _ => "分"
+                0 => UiText.Get("dialog.unified_filter.year"),
+                1 => UiText.Get("dialog.unified_filter.month"),
+                2 => UiText.Get("dialog.unified_filter.day"),
+                3 => UiText.Get("dialog.unified_filter.hour"),
+                _ => UiText.Get("dialog.unified_filter.minute")
             };
 
         private void SetValidationError(TextBox? input, string? message)
@@ -779,15 +799,15 @@ public sealed class UnifiedFilterFindDialog : Form
 
     private sealed class DetailsEditor
     {
-        public GroupBox Group { get; } = new() { Text = "詳細条件" };
+        public GroupBox Group { get; } = new() { Text = UiText.Get("dialog.unified_filter.details") };
         public TextBox ExtensionText { get; } = new();
         public CheckBox FromCheck { get; } = new();
         public SegmentedDateTimeEditor FromDateTime { get; }
         public CheckBox ToCheck { get; } = new();
         public SegmentedDateTimeEditor ToDateTime { get; }
         public CheckBox GitUnignored { get; } = new();
-        public Label ExtensionLabel { get; } = new() { Text = "対象拡張子(&E)（カンマ区切り）", AutoSize = true };
-        public Label ExtensionExample { get; } = new() { Text = "例: cs, md, txt", AutoSize = true };
+        public Label ExtensionLabel { get; } = new() { Text = UiText.Get("dialog.unified_filter.extensions"), AutoSize = true };
+        public Label ExtensionExample { get; } = new() { Text = UiText.Get("dialog.unified_filter.extension_examples"), AutoSize = true };
 
         public DetailsEditor(int top)
         {
@@ -803,17 +823,17 @@ public sealed class UnifiedFilterFindDialog : Form
             ExtensionText.TabIndex = 0;
             ExtensionExample.SetBounds(14, 67, 220, 20);
 
-            FromCheck.Text = "更新日時 以降";
+            FromCheck.Text = UiText.Get("dialog.unified_filter.modified_after");
             FromCheck.SetBounds(14, 91, 112, 24);
             FromCheck.TabIndex = 1;
 
-            ToCheck.Text = "更新日時 以前";
+            ToCheck.Text = UiText.Get("dialog.unified_filter.modified_before");
             ToCheck.SetBounds(14, 120, 112, 24);
             int nextTabIndex = FromDateTime.AssignTabIndexes(2);
             ToCheck.TabIndex = nextTabIndex++;
             nextTabIndex = ToDateTime.AssignTabIndexes(nextTabIndex);
 
-            GitUnignored.Text = "Gitで無視されていない項目のみ";
+            GitUnignored.Text = UiText.Get("dialog.unified_filter.git_unignored_only");
             GitUnignored.SetBounds(14, 151, 300, 24);
             GitUnignored.TabIndex = nextTabIndex;
             Group.Controls.AddRange([
@@ -916,7 +936,7 @@ public sealed class UnifiedFilterFindDialog : Form
                 if (!FromDateTime.CommitPendingInput(out TextBox? pendingInput, out string? pendingError))
                 {
                     state = new TabFilterLockState();
-                    error = $"「更新日時 以降」{pendingError}";
+                    error = UiText.Format("dialog.unified_filter.date_bound_error", UiText.Get("dialog.unified_filter.modified_after"), pendingError);
                     invalidInput = pendingInput;
                     FromDateTime.ShowValidationError(pendingInput!, error);
                     return false;
@@ -924,7 +944,7 @@ public sealed class UnifiedFilterFindDialog : Form
                 if (!FromDateTime.TryGetValue(out DateTime fromValue, out TextBox? fromInvalidInput, out string? fromError))
                 {
                     state = new TabFilterLockState();
-                    error = $"「更新日時 以降」{fromError}";
+                    error = UiText.Format("dialog.unified_filter.date_bound_error", UiText.Get("dialog.unified_filter.modified_after"), fromError);
                     invalidInput = fromInvalidInput;
                     FromDateTime.ShowValidationError(fromInvalidInput!, error);
                     return false;
@@ -937,7 +957,7 @@ public sealed class UnifiedFilterFindDialog : Form
                 if (!ToDateTime.CommitPendingInput(out TextBox? pendingInput, out string? pendingError))
                 {
                     state = new TabFilterLockState();
-                    error = $"「更新日時 以前」{pendingError}";
+                    error = UiText.Format("dialog.unified_filter.date_bound_error", UiText.Get("dialog.unified_filter.modified_before"), pendingError);
                     invalidInput = pendingInput;
                     ToDateTime.ShowValidationError(pendingInput!, error);
                     return false;
@@ -945,7 +965,7 @@ public sealed class UnifiedFilterFindDialog : Form
                 if (!ToDateTime.TryGetValue(out DateTime toValue, out TextBox? toInvalidInput, out string? toError))
                 {
                     state = new TabFilterLockState();
-                    error = $"「更新日時 以前」{toError}";
+                    error = UiText.Format("dialog.unified_filter.date_bound_error", UiText.Get("dialog.unified_filter.modified_before"), toError);
                     invalidInput = toInvalidInput;
                     ToDateTime.ShowValidationError(toInvalidInput!, error);
                     return false;
@@ -1020,8 +1040,8 @@ public sealed class UnifiedFilterFindDialog : Form
     }
 
     private readonly TabControl _pages = new() { TabStop = false };
-    private readonly TabPage _filterPage = new("フィルタ(&F)");
-    private readonly TabPage _searchPage = new("検索(&S)");
+    private readonly TabPage _filterPage = new(UiText.Get("dialog.unified_filter.filter_tab"));
+    private readonly TabPage _searchPage = new(UiText.Get("dialog.unified_filter.search_tab"));
     private readonly TextBox _filterNamePattern = new();
     private readonly CheckBox _filterNameRegex = new();
     private readonly CheckBox _filterNameCaseSensitive = new();
@@ -1030,7 +1050,7 @@ public sealed class UnifiedFilterFindDialog : Form
     private readonly CheckBox _searchNameCaseSensitive = new();
     private readonly TextBox _searchContentPattern = new();
     private readonly ComboBox _searchEncoding = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly Label _searchEncodingLabel = new() { Text = "文字コード", AutoSize = true };
+    private readonly Label _searchEncodingLabel = new() { Text = UiText.Get("dialog.unified_filter.encoding"), AutoSize = true };
     private readonly CheckBox _searchContentCaseSensitive = new();
     private readonly DetailsEditor _filterDetails;
     private readonly DetailsEditor _searchDetails;
@@ -1044,7 +1064,7 @@ public sealed class UnifiedFilterFindDialog : Form
     public UnifiedFilterFindDialog(UnifiedFilterFindInteractionRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        Text = "フィルタ / 検索";
+        Text = UiText.Get("dialog.unified_filter.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -1054,7 +1074,7 @@ public sealed class UnifiedFilterFindDialog : Form
         _searchDetails = new DetailsEditor(top: 210);
         ClientSize = new Size(620, 520);
 
-        _rootLabel.Text = $"対象: {request.RootPath}";
+        _rootLabel.Text = UiText.Format("dialog.unified_filter.target_root", request.RootPath);
         _rootLabel.AutoEllipsis = true;
         _rootLabel.SetBounds(16, 12, 585, 22);
 
@@ -1071,15 +1091,15 @@ public sealed class UnifiedFilterFindDialog : Form
         };
         FontChanged += (_, _) => ApplyContentDerivedLayout();
 
-        _clearButton.Text = "条件をクリア";
+        _clearButton.Text = UiText.Get("dialog.unified_filter.clear_conditions");
         _clearButton.SetBounds(16, 472, 110, 30);
         _clearButton.TabIndex = 1;
         _clearButton.Click += (_, _) => ClearActiveDraft();
-        _executeButton.Text = "実行";
+        _executeButton.Text = UiText.Get("dialog.unified_filter.execute");
         _executeButton.SetBounds(420, 472, 80, 30);
         _executeButton.TabIndex = 2;
         _executeButton.Click += (_, _) => Accept();
-        _cancelButton.Text = "キャンセル";
+        _cancelButton.Text = UiText.Get("dialog.unified_filter.cancel");
         _cancelButton.SetBounds(510, 472, 90, 30);
         _cancelButton.DialogResult = DialogResult.Cancel;
         _cancelButton.TabIndex = 3;
@@ -1180,14 +1200,14 @@ public sealed class UnifiedFilterFindDialog : Form
     private void LayoutPageChildren()
     {
         int gap = Math.Max(4, Font.Height / 4);
-        Label filterNameLabel = _filterPage.Controls.OfType<Label>().First(label => label.Text == "ファイル名(&N)");
+        Label filterNameLabel = _filterPage.Controls.OfType<Label>().First(label => label.Name == "FilterNameLabel");
         _filterNamePattern.Top = filterNameLabel.Bottom + gap;
         _filterNameRegex.Top = _filterNamePattern.Top;
         _filterNameCaseSensitive.Top = Math.Max(_filterNamePattern.Bottom, _filterNameRegex.Bottom) + gap;
         _filterDetails.LayoutForContent(_filterNameCaseSensitive.Bottom + gap);
 
-        Label searchNameLabel = _searchPage.Controls.OfType<Label>().First(label => label.Text == "ファイル名(&N)");
-        Label searchContentLabel = _searchPage.Controls.OfType<Label>().First(label => label.Text == "ファイル内容(&C)");
+        Label searchNameLabel = _searchPage.Controls.OfType<Label>().First(label => label.Name == "SearchNameLabel");
+        Label searchContentLabel = _searchPage.Controls.OfType<Label>().First(label => label.Name == "SearchContentLabel");
         _searchNamePattern.Top = searchNameLabel.Bottom + gap;
         searchContentLabel.Top = _searchNamePattern.Bottom + gap;
         _searchContentPattern.Top = searchContentLabel.Bottom + gap;
@@ -1209,16 +1229,16 @@ public sealed class UnifiedFilterFindDialog : Form
 
     private void BuildFilterPage(UnifiedFilterFindCriteria currentCriteria)
     {
-        var nameLabel = new Label { Text = "ファイル名(&N)", AutoSize = true };
+        var nameLabel = new Label { Name = "FilterNameLabel", Text = UiText.Get("dialog.unified_filter.filename_label"), AutoSize = true };
         nameLabel.SetBounds(12, 18, 110, 22);
         _filterNamePattern.SetBounds(12, 41, 425, 24);
         _filterNamePattern.TabIndex = 0;
         _filterNamePattern.Text = currentCriteria.NamePattern ?? string.Empty;
-        _filterNameRegex.Text = "正規表現";
+        _filterNameRegex.Text = UiText.Get("dialog.unified_filter.regex");
         _filterNameRegex.SetBounds(444, 41, 110, 24);
         _filterNameRegex.TabIndex = 1;
         _filterNameRegex.Checked = currentCriteria.NameUseRegex;
-        _filterNameCaseSensitive.Text = "大文字小文字を区別";
+        _filterNameCaseSensitive.Text = UiText.Get("dialog.unified_filter.case_sensitive");
         _filterNameCaseSensitive.SetBounds(12, 69, 220, 24);
         _filterNameCaseSensitive.TabIndex = 2;
         _filterNameCaseSensitive.Checked = currentCriteria.NameCaseSensitive;
@@ -1231,34 +1251,36 @@ public sealed class UnifiedFilterFindDialog : Form
 
     private void BuildSearchPage(UnifiedFilterFindCriteria? searchDraft)
     {
-        var nameLabel = new Label { Text = "ファイル名(&N)", AutoSize = true };
+        var nameLabel = new Label { Name = "SearchNameLabel", Text = UiText.Get("dialog.unified_filter.filename_label"), AutoSize = true };
         nameLabel.SetBounds(12, 10, 110, 22);
         _searchNamePattern.SetBounds(12, 33, 425, 24);
         _searchNamePattern.TabIndex = 0;
         _searchNamePattern.Text = searchDraft?.NamePattern ?? string.Empty;
 
-        var contentLabel = new Label { Text = "ファイル内容(&C)", AutoSize = true };
+        var contentLabel = new Label { Name = "SearchContentLabel", Text = UiText.Get("dialog.unified_filter.file_contents_label"), AutoSize = true };
         contentLabel.SetBounds(12, 66, 120, 22);
         _searchContentPattern.SetBounds(12, 89, 425, 24);
         _searchContentPattern.TabIndex = 1;
         _searchContentPattern.Text = searchDraft?.ContentPattern ?? string.Empty;
-        _searchRegex.Text = "正規表現";
+        _searchRegex.Text = UiText.Get("dialog.unified_filter.regex");
         _searchRegex.SetBounds(12, 120, 110, 24);
         _searchRegex.TabIndex = 2;
         _searchRegex.Checked = searchDraft?.NameUseRegex == true || searchDraft?.ContentUseRegex == true;
-        _searchNameCaseSensitive.Text = "ファイル名の大文字小文字を区別";
+        _searchNameCaseSensitive.Text = UiText.Get("dialog.unified_filter.filename_case_sensitive");
         _searchNameCaseSensitive.SetBounds(12, 149, 280, 24);
         _searchNameCaseSensitive.TabIndex = 3;
         _searchNameCaseSensitive.Checked = searchDraft?.NameCaseSensitive == true;
-        _searchContentCaseSensitive.Text = "内容の大文字小文字を区別";
+        _searchContentCaseSensitive.Text = UiText.Get("dialog.unified_filter.content_case_sensitive");
         _searchContentCaseSensitive.SetBounds(12, 178, 280, 24);
         _searchContentCaseSensitive.TabIndex = 4;
         _searchContentCaseSensitive.Checked = searchDraft?.ContentCaseSensitive == true;
         _searchEncodingLabel.SetBounds(12, 207, 90, 24);
         _searchEncoding.SetBounds(110, 207, 190, 24);
         _searchEncoding.TabIndex = 5;
-        _searchEncoding.Items.AddRange(["自動", "UTF-8", "Shift_JIS", "UTF-16 LE", "UTF-16 BE"]);
-        _searchEncoding.SelectedIndex = (int)(searchDraft?.ContentEncoding ?? ContentSearchEncodingMode.Auto);
+        EncodingOption[] encodingOptions = BuildEncodingOptions();
+        _searchEncoding.Items.AddRange(encodingOptions);
+        _searchEncoding.SelectedItem = encodingOptions.FirstOrDefault(option =>
+            option.Mode == (searchDraft?.ContentEncoding ?? ContentSearchEncodingMode.Auto));
 
         // Normal Search begins with independent drafts; a Search rerun can restore its own draft.
         _searchDetails.Group.TabIndex = 6;
@@ -1314,7 +1336,7 @@ public sealed class UnifiedFilterFindDialog : Form
     }
 
     private void UpdateExecuteButtonText()
-        => _executeButton.Text = _pages.SelectedTab == _filterPage ? "適用" : "検索";
+        => _executeButton.Text = UiText.Get(_pages.SelectedTab == _filterPage ? "dialog.unified_filter.apply" : "dialog.unified_filter.search");
 
     internal static UnifiedFilterFindMode ResolveEffectiveMode(bool filterSelected, string? contentPattern)
         => filterSelected
@@ -1366,7 +1388,7 @@ public sealed class UnifiedFilterFindDialog : Form
         CheckBox nameCase = isFilter ? _filterNameCaseSensitive : _searchNameCaseSensitive;
         if (!NamePatternMatcher.TryValidate(namePattern.Text, nameUseRegex, out string? nameError))
         {
-            MessageBox.Show(this, $"名前条件の正規表現が不正です。\n{nameError}", "フィルタ / 検索", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Format("dialog.unified_filter.name_regex_invalid", nameError), UiText.Get("dialog.unified_filter.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             FocusControl(namePattern);
             return;
         }
@@ -1377,7 +1399,7 @@ public sealed class UnifiedFilterFindDialog : Form
         if (mode == UnifiedFilterFindMode.SearchContentsRecursively
             && !TryValidateContentPattern(_searchContentPattern.Text, contentUseRegex, out string? contentError))
         {
-            MessageBox.Show(this, $"内容検索の正規表現が不正です。\n{contentError}", "フィルタ / 検索", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Format("dialog.unified_filter.content_regex_invalid", contentError), UiText.Get("dialog.unified_filter.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             FocusControl(_searchContentPattern);
             return;
         }
@@ -1400,7 +1422,9 @@ public sealed class UnifiedFilterFindDialog : Form
                 ContentPattern = isFilter ? string.Empty : _searchContentPattern.Text,
                 ContentUseRegex = contentUseRegex,
                 ContentCaseSensitive = !isFilter && _searchContentCaseSensitive.Checked,
-                ContentEncoding = isFilter ? ContentSearchEncodingMode.Auto : (ContentSearchEncodingMode)_searchEncoding.SelectedIndex
+                ContentEncoding = isFilter
+                    ? ContentSearchEncodingMode.Auto
+                    : (_searchEncoding.SelectedItem as EncodingOption)?.Mode ?? ContentSearchEncodingMode.Auto
             });
         DialogResult = DialogResult.OK;
         Close();

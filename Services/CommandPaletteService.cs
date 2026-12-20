@@ -45,7 +45,12 @@ public static class CommandPaletteService
             return layeredPresentation;
         }
 
-        return CommandPalettePresentation.Mixed(layeredPresentation.Commands, standardCommands, layeredPresentation.StatusText);
+        return CommandPalettePresentation.Mixed(
+            layeredPresentation.Commands,
+            standardCommands,
+            layeredPresentation.StatusText,
+            UiText.Get("palette.section.layerCandidates"),
+            UiText.Get("palette.section.standardSearch"));
     }
 
 }

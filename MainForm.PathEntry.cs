@@ -25,7 +25,7 @@ public partial class MainForm
 
     private void OpenBrowserPathEntry()
     {
-        ClearBrowserNamePrefixJump();
+        ClearBrowserIncrementalSearch();
         if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser || IsCurrentDirectoryBusy())
         {
             return;
@@ -301,7 +301,7 @@ public partial class MainForm
 
         if (!string.IsNullOrWhiteSpace(result.StatusMessage))
         {
-            ShowStatusMessage(result.StatusMessage, 2000);
+            ShowBrowserPathEntryStatus(result.StatusMessage, 2000);
         }
 
         if (result.ShouldCloseEditor)
@@ -311,6 +311,27 @@ public partial class MainForm
         }
 
         FocusBrowserPathEntryEditor(selectAll: true);
+    }
+
+    private void ShowBrowserPathEntryStatus(string message, int holdMs)
+    {
+        string template = UiText.Get("browser.pathEntry.pathResolveFailed");
+        int placeholderIndex = template.IndexOf("{0}", StringComparison.Ordinal);
+        if (placeholderIndex >= 0)
+        {
+            string prefix = template[..placeholderIndex];
+            if (message.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                string exceptionMessage = message[prefix.Length..];
+                ShowLocalizedStatusMessage(
+                    message,
+                    $"パス解決に失敗しました: {exceptionMessage}",
+                    holdMs);
+                return;
+            }
+        }
+
+        ShowStatusMessage(message, holdMs);
     }
 
     private string? NavigateToBrowserPathEntryFile(string fullPath)

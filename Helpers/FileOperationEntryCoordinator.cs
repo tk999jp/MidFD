@@ -90,8 +90,13 @@ public sealed class FileOperationEntryCoordinator
 
     public SelectionDialogContext CreateSelectionDialogContext(SelectionResult selection, string? currentPath)
     {
-        string firstName = selection.FirstFileName ?? "(不明)";
-        string summaryText = $"{selection.Count} 件の対象が選択されています。{Environment.NewLine}先頭項目: {firstName}";
+        string firstName = selection.FirstFileName ?? UiText.Get("common.unknown");
+        string summaryText = selection.Count switch
+        {
+            0 => UiText.Get("dialog.file_operation.selection_summary_empty"),
+            1 => UiText.Format("dialog.file_operation.selection_summary_single", firstName),
+            _ => UiText.Format("dialog.file_operation.selection_summary", selection.Count, firstName)
+        };
         string? outsideWarning = FileOperationPresentationHelper.GetSelectionOutsideCurrentDirectoryWarning(selection, currentPath);
         return new SelectionDialogContext(summaryText, outsideWarning);
     }
@@ -113,7 +118,34 @@ public sealed class FileOperationEntryCoordinator
             currentPath,
             normalizedDestinationDirectory,
             operationDisplayName);
+        return CreateDestinationEntryPlan(validationError, normalizedDestinationDirectory);
+    }
 
+    internal DestinationEntryPlan CreateDestinationEntryPlan(
+        string? input,
+        string currentPath,
+        string normalizedDestinationDirectory,
+        MidFD.Runtime.FileOperationCommandKind operationKind,
+        string canceledMessage)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return new DestinationEntryPlan(false, canceledMessage, null, string.Empty, false);
+        }
+
+        string? validationError = FileOperationPresentationHelper.GetDestinationPathErrorMessage(
+            input,
+            currentPath,
+            normalizedDestinationDirectory,
+            operationKind);
+
+        return CreateDestinationEntryPlan(validationError, normalizedDestinationDirectory);
+    }
+
+    private static DestinationEntryPlan CreateDestinationEntryPlan(
+        string? validationError,
+        string normalizedDestinationDirectory)
+    {
         if (validationError != null)
         {
             return new DestinationEntryPlan(false, null, validationError, normalizedDestinationDirectory, false);

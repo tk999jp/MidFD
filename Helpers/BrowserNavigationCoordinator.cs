@@ -20,6 +20,22 @@ public sealed class BrowserNavigationCoordinator
 
     public DirectoryNavigationRequest? CreateParentNavigationRequest(string currentPath)
     {
+        if (MidFD.Services.NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out _))
+        {
+            return null;
+        }
+
+        if (MidFD.Services.NetworkPathResolutionPolicy.TryGetUncShareRootParent(currentPath, out string serverRoot, out string shareName))
+        {
+            return new DirectoryNavigationRequest
+            {
+                TargetPath = serverRoot,
+                FocusTargetName = shareName,
+                IsHistoryNavigation = false,
+                SuppressRecent = false
+            };
+        }
+
         var parent = Directory.GetParent(currentPath);
         if (parent == null)
         {

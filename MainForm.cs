@@ -1,3 +1,5 @@
+extern alias MidPlayerPlayback;
+
 using System.IO;
 using System.Drawing;
 using System.Diagnostics;
@@ -21,8 +23,12 @@ using MidFD.Controls;
 using MidFD.Services.TrashManifestStore;
 using MidFD.Services.Workspace;
 using MidFD.Runtime;
+using MidPlayerPlaybackSessionFactory = MidPlayerPlayback::MidFD.Standalone.StandalonePlaybackSessionFactory;
+using MidPlayerPlaybackSession = MidPlayerPlayback::MidFD.Standalone.StandalonePlaybackSession;
+using MidPlayerPlaybackSettingsStore = MidPlayerPlayback::MidFD.Standalone.StandalonePlayerSettingsStore;
+using MidPlayerPlaybackSettingsEditor = MidPlayerPlayback::MidFD.Standalone.StandalonePlaybackSettingsEditor;
 namespace MidFD;
-public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort, IViewerModeUiPort, IBrowserWorkspaceSnapshotUiPort, IFileOperationUiPort, ICommandApplicationShellPort, ICommandApplicationBackgroundResultPort, IUnifiedSearchResultActivationUiPort
+public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort, IViewerModeUiPort, IBrowserWorkspaceSnapshotUiPort, IBrowserServerShareEnumerationUiPort, IFileOperationUiPort, ICommandApplicationShellPort, ICommandApplicationBackgroundResultPort, IUnifiedSearchResultActivationUiPort
 {
     // Shell guarded delete is fast for small batches, but progress/cancel timing depends on Shell callbacks.
     // Use the MidFD-controlled path for larger batches so cancel stops before the next item and progress is truthful.
@@ -62,7 +68,6 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string FreeText);
     private BreadcrumbPathControl? _breadcrumbPathControl;
     private readonly BrowserInputRouter _browserInputRouter = new();
-    private readonly BrowserNamePrefixJumpSession _browserNamePrefixJumpSession = new();
     private readonly BrowserMarkInteractionController _browserMarkInteractionController = new();
     private readonly BrowserFileListRenderer _browserFileListRenderer = new();
     private readonly CommandStateCoordinator _commandStateCoordinator = new();
@@ -77,13 +82,21 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private readonly SettingsApplicationCoordinator _settingsCoordinator;
     private SettingsForm? _settingsTransferTarget;
     private bool _closingFromExitCommand;
+    private bool _settingsRestartClosePending;
+    internal bool RestartAfterNormalExitRequested { get; private set; }
     private FileListColorResolver.ResolvedColors? _resolvedColors;
     // Diagnostic logging: unique ID for each selection change
     private static long _selectionIdCounter = 0;
     private FeatureGateService _featureGate = new(FeatureProfile.Full);
     private FileOperationItemProgressState? _fileOperationItemProgressState;
-    private FileOperationProgressDialog? _fileOperationProgressDialog;
+    private FileOperationProgressFallbackForm? _fileOperationProgressDialog;
+    private readonly object _transferQueueUiPostSync = new();
+    private IReadOnlyList<TransferQueueTaskView>? _pendingTransferQueueUiSnapshot;
+    private bool _transferQueueUiPostPending;
+    private ToolStripStatusLabel? _transferQueueStatusLabel;
     private readonly List<ImageViewerSessionClient> _imageViewers = new(); // 起動中の独立画像ビューア
+    private MidPlayerPlaybackSession? _midPlayerPlaybackSession;
+    private long _midPlayerPlaybackSessionGeneration;
     private ImageViewerSessionClient? _imageViewerPrewarm;
     private bool _imageViewerPrewarmScheduled;
     private bool _imageViewerShutdownStarted;
@@ -159,6 +172,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string Title,
         string ExecutableName,
         string StatusText,
+        string StatusSourceText,
         bool IsLaunchable,
         ExternalToolCommandDefinition Tool);
     private static readonly HashSet<char> ReservedExternalToolAltSlots = new() { 'F', 'V', 'G', 'T', 'H' };
@@ -200,7 +214,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private const string ReadOnlyBrowserTabBlockedMessage = "このタブは ReadOnly のため、この操作は実行できません。";
     private const int BrowserTabStripMultiRowHeight = 56;
     private const int BrowserTabStripSingleRowHeight = 30;
-    private const int MarkSlotCount = 5;
+    internal const int MarkSlotCount = 5;
     private ToolStripMenuItem? _toggleBrowserTabLockMenuItem;
     private ToolStripMenuItem? _toggleBrowserTabReadOnlyMenuItem;
     private ToolStripMenuItem? _fileDisplayModeNameOnlyMenuItem;
@@ -244,6 +258,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private BrowserTabStripCategoryItemKind _browserTabCategoryContextKind = BrowserTabStripCategoryItemKind.Category;
     private DateTime _lastBrowserTabLimitBeepUtc = DateTime.MinValue;
     private bool _isClosingFromEscExitPath;
+    private bool _waitingForTransferQueueShutdownToClose;
     private bool _isExitConfirmationPending;
     private readonly MainFormIntegrationSeam? _integrationSeam;
     private bool _quickAccessMigrationPersistenceFailed;
@@ -295,6 +310,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private readonly ViewerPreviewApplicationCoordinator _viewerPreviewApplicationCoordinator;
     private readonly ViewerModeApplicationCoordinator _viewerModeApplicationCoordinator;
     private readonly FileOperationApplicationCoordinator _fileOperationApplicationCoordinator;
+    private readonly string? _isolatedPersistentStateDirectory;
+    private readonly bool _activateAfterLanguageRestart;
+    private bool _languageRestartActivationScheduled;
+    private bool _languageRestartActivationAttempted;
+    private bool _languageRestartActivationObservationPending;
+    private bool _languageRestartActivationObserved;
     internal bool AuthorToolsEnabled { get; }
     public MainForm(string? startupProfileOverride = null, bool authorToolsEnabled = false)
         : this(startupProfileOverride, authorToolsEnabled, integrationSeam: null)
@@ -314,14 +335,27 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string? startupProfileOverride,
         bool authorToolsEnabled,
         MainFormIntegrationSeam? integrationSeam,
-        StartupOptions startupOptions)
+        StartupOptions startupOptions,
+        AppSettings? preloadedSettings = null,
+        SettingsManager.SettingsLoadMetadata? preloadedSettingsMetadata = null,
+        bool activateAfterLanguageRestart = false)
     {
         _integrationSeam = integrationSeam;
+        _activateAfterLanguageRestart = activateAfterLanguageRestart;
+        _isolatedPersistentStateDirectory = integrationSeam?.IsolatePersistentState == true
+            ? ResolveIsolatedPersistentStateDirectory(integrationSeam.IsolatedPersistentStateDirectory)
+            : null;
         var browserState = new BrowserSessionState();
         var viewerState = new ViewerSessionState();
         var fileOperationState = new FileOperationState();
         var settingsState = new SettingsSessionState();
-        _settingsCoordinator = new SettingsApplicationCoordinator(settingsState);
+        SettingsSqliteStore? isolatedSettingsStore = _isolatedPersistentStateDirectory is null
+            ? null
+            : new SettingsSqliteStore(
+                Path.Combine(_isolatedPersistentStateDirectory, "settings.db"),
+                Path.Combine(_isolatedPersistentStateDirectory, "settings.json"),
+                Path.Combine(_isolatedPersistentStateDirectory, "settings-backups"));
+        _settingsCoordinator = new SettingsApplicationCoordinator(settingsState, isolatedSettingsStore);
         _settingsCoordinator.SetStartupProfileOverride(startupProfileOverride);
         _browserApplicationCoordinator = new BrowserApplicationCoordinator(
             browserState,
@@ -332,7 +366,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             new BrowserWorkspacePersistenceApplicationCoordinator(
                 _browserApplicationCoordinator,
                 _settingsCoordinator,
-                _browserTabGroupRuntimeState);
+                _browserTabGroupRuntimeState,
+                _isolatedPersistentStateDirectory is null
+                    ? null
+                    : Path.Combine(_isolatedPersistentStateDirectory, "markslots.json"));
         _browserWorkspaceLifecycleApplicationCoordinator =
             new BrowserWorkspaceLifecycleApplicationCoordinator(
                 _browserApplicationCoordinator,
@@ -435,10 +472,17 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             () => IsDisposed || Disposing || _isExitConfirmationPending || _isClosingFromEscExitPath,
             action => BeginInvoke(action),
             ApplyCompletedMarkSummary);
-        LoadSettingsAndApplyProfile();
+        LoadSettingsAndApplyProfile(preloadedSettings, preloadedSettingsMetadata);
         InitializePersistenceStores();
         InitializeStartupStoresAndHints();
-        _browserWorkspacePersistenceApplicationCoordinator.InitializeMarkSlots(MarkSlotCount);
+        if (_integrationSeam?.IsolatePersistentState == true)
+        {
+            _browserWorkspacePersistenceApplicationCoordinator.InitializeIsolatedMarkSlots(MarkSlotCount);
+        }
+        else
+        {
+            _browserWorkspacePersistenceApplicationCoordinator.InitializeMarkSlots(MarkSlotCount);
+        }
         InitializePreviewAndLargeTextControls();
         InitializeViewerTextBoxEvents();
         InitializeStartupSessionState();
@@ -466,6 +510,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private void InitializeCoreWindowChrome()
     {
         InitializeComponent();
+        viewerMessageLabel.Text = UiText.Get("viewer.preview.unavailable");
         EnableDoubleBuffering(browserPanel);
         this.MinimumSize = new Size(MinimumNormalWindowWidth, MinimumNormalWindowHeight);
         statusStrip.ShowItemToolTips = false;
@@ -481,11 +526,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Visible = false,
             Overflow = ToolStripItemOverflow.Never
         };
-        _markdownRenderedModeStatusLabel = CreateMarkdownModeStatusLabel("Rendered", MarkdownViewerMode.Rendered);
-        _markdownRawModeStatusLabel = CreateMarkdownModeStatusLabel("Raw", MarkdownViewerMode.Raw);
+        _markdownRenderedModeStatusLabel = CreateMarkdownModeStatusLabel(UiText.Get("viewer.markdown.rendered"), MarkdownViewerMode.Rendered);
+        _markdownRawModeStatusLabel = CreateMarkdownModeStatusLabel(UiText.Get("viewer.markdown.raw"), MarkdownViewerMode.Raw);
         _viewerEditorStatusLabel = new ToolStripStatusLabel
         {
-            Text = "E: Editor",
+            Text = UiText.Get("viewer.editor.status"),
             Alignment = ToolStripItemAlignment.Right,
             AutoSize = true,
             Visible = false,
@@ -495,10 +540,24 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Overflow = ToolStripItemOverflow.Never
         };
         _viewerEditorStatusLabel.Click += (_, _) => DispatchTextViewerExternalEditor("Viewer.StatusStrip.Editor");
+        _transferQueueStatusLabel = new ToolStripStatusLabel
+        {
+            Text = string.Empty,
+            Alignment = ToolStripItemAlignment.Right,
+            AutoSize = true,
+            Visible = false,
+            IsLink = true,
+            ToolTipText = UiText.Get("transfer.queue.statusTooltip"),
+            Margin = new Padding(4, 1, 4, 1),
+            Padding = new Padding(0, 1, 0, 1),
+            Overflow = ToolStripItemOverflow.Never
+        };
+        WireTransferQueueStatusLabel(_transferQueueStatusLabel);
         statusStrip.Items.Add(_markdownModeSpacer);
         statusStrip.Items.Add(_markdownRenderedModeStatusLabel);
         statusStrip.Items.Add(_markdownRawModeStatusLabel);
         statusStrip.Items.Add(_viewerEditorStatusLabel);
+        statusStrip.Items.Add(_transferQueueStatusLabel);
         NormalizeStatusLabelLayout();
         try
         {
@@ -520,13 +579,40 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         _browserFileNameToolTip.AutoPopDelay = 5000;
         _browserFileNameToolTip.ShowAlways = false;
     }
-    private void LoadSettingsAndApplyProfile()
+    private void LoadSettingsAndApplyProfile(
+        AppSettings? preloadedSettings = null,
+        SettingsManager.SettingsLoadMetadata? preloadedSettingsMetadata = null)
     {
-        _settingsCoordinator.ReloadFromStorage(out SettingsManager.SettingsLoadMetadata settingsLoadMetadata);
+        SettingsManager.SettingsLoadMetadata settingsLoadMetadata;
+        if (preloadedSettings is null)
+        {
+            _settingsCoordinator.ReloadFromStorage(out settingsLoadMetadata);
+        }
+        else
+        {
+            _settingsCoordinator.ReplaceLoadedValue(preloadedSettings);
+            settingsLoadMetadata = preloadedSettingsMetadata ?? new SettingsManager.SettingsLoadMetadata();
+        }
+
         ApplyFeatureProfile(settingsLoadMetadata.IsMouseGesturesExplicit);
+        _browserApplicationCoordinator.SetShiftIncrementalSearchModeEnabled(
+            _settingsCoordinator.Value.Input?.EnableShiftIncrementalSearch == true);
+    }
+    private static string ResolveIsolatedPersistentStateDirectory(string? configuredDirectory)
+    {
+        string directory = string.IsNullOrWhiteSpace(configuredDirectory)
+            ? Path.Combine(Path.GetTempPath(), "MidFD-isolated-state", Guid.NewGuid().ToString("N"))
+            : Path.GetFullPath(configuredDirectory);
+        Directory.CreateDirectory(directory);
+        return directory;
     }
     private void InitializePersistenceStores()
     {
+        if (_isolatedPersistentStateDirectory is { } isolatedStateDirectory)
+        {
+            _browserWorkspacePersistenceApplicationCoordinator.InitializeIsolatedStores(isolatedStateDirectory);
+            return;
+        }
         _browserWorkspacePersistenceApplicationCoordinator.InitializeStores();
     }
     private void InitializeStartupStoresAndHints()
@@ -542,7 +628,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         LogAltHint($"Startup rows={startupHintRows.Count} first={startupFirstHint}");
         // Phase 36: ヘッダ初期化
         lblTitle.Text = "<< MidFD >>";
-        lblClock.Text = DateTime.Now.ToString("yyyy-MM-dd(ddd) HH:mm:ss");
+        lblClock.Text = FormatHeaderClockText(DateTime.Now);
     }
     private void InitializePreviewAndLargeTextControls()
     {
@@ -631,7 +717,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 TextViewerCopyOrigin.EmbeddedViewer,
                 selectedText: selectedText));
 
-        messageTimer.Tick += (_, _) =>
+        _notificationService.NormalNotificationExpired += (_, _) =>
         {
             if (_viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer)
             {
@@ -646,9 +732,28 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private void InitializeRuntimeTimersAndOverlay()
     {
+        sepAfterRow4.TabStop = false;
+        typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?.SetValue(sepAfterRow4, true);
+        sepAfterRow4.Paint += sepAfterRow4_Paint;
+        FormClosed += (_, e) =>
+        {
+            DisposeIncrementalSearchIndicatorFont();
+            if (!_settingsRestartClosePending) return;
+            _settingsRestartClosePending = false;
+            RestartAfterNormalExitRequested = e.CloseReason == CloseReason.UserClosing;
+        };
         KeyUp += MainForm_KeyUp;
+        fileListView.Leave += (_, _) =>
+        {
+            ClearBrowserIncrementalSearch();
+            _activeSearchGestureToken = null;
+        };
+        fileListView.MouseDown += (_, _) => ClearBrowserIncrementalSearch();
         Deactivate += (_, _) =>
         {
+            ClearBrowserIncrementalSearch();
+            _activeSearchGestureToken = null;
             CleanupBrowserRightInteraction(clearContextMenuSuppression: true);
             LogAltHintContext("Deactivate");
             _isAltHintHeld = false;
@@ -686,9 +791,15 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private void InitializeMainUiSurface()
     {
         // ウィンドウ位置・サイズの復元
-        if (SessionRestorePolicy.ShouldRestoreWindowBounds(_settingsCoordinator.Value.Session))
+        bool hasSavedWindowBounds = _settingsCoordinator.Value.Window.X != -1 &&
+                                    _settingsCoordinator.Value.Window.Y != -1;
+        if (SessionRestorePolicy.ShouldRestoreWindowBounds(_settingsCoordinator.Value.Session) && hasSavedWindowBounds)
         {
             RestoreWindowSettings();
+        }
+        else if (!hasSavedWindowBounds)
+        {
+            ApplyInitialMainWindowBounds();
         }
         // Phase 3-layout-fix6: Resize 配線を ApplyFontSettings より前に移動
         this.functionBarPanel.Resize += (s, e) => LayoutFunctionBar();
@@ -701,6 +812,33 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         ApplyBrowserTabStripDisplaySettings();
         InitializeMenuStrip();
         LogAltHintContext("InitializeMenuStrip");
+        RefreshBrowserShiftRoutePriorityIndicator();
+    }
+
+    private void ApplyInitialMainWindowBounds()
+    {
+        Rectangle workingArea = Screen.FromControl(this).WorkingArea;
+        Rectangle bounds = CalculateInitialMainWindowBounds(workingArea);
+        StartPosition = FormStartPosition.Manual;
+        if (workingArea.Width < MinimumNormalWindowWidth || workingArea.Height < MinimumNormalWindowHeight)
+        {
+            MinimumSize = new Size(
+                Math.Min(MinimumNormalWindowWidth, Math.Max(1, workingArea.Width)),
+                Math.Min(MinimumNormalWindowHeight, Math.Max(1, workingArea.Height)));
+        }
+        SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+        LogService.Info($"[WindowVisibility] InitialBounds Applied={FormatBoundsForLog(bounds)} WorkingArea={FormatBoundsForLog(workingArea)}");
+    }
+
+    internal static Rectangle CalculateInitialMainWindowBounds(Rectangle workingArea)
+    {
+        int workingWidth = Math.Max(1, workingArea.Width);
+        int workingHeight = Math.Max(1, workingArea.Height);
+        int width = Math.Min(WindowSettings.DefaultWidth, workingWidth);
+        int height = Math.Min(WindowSettings.DefaultHeight, workingHeight);
+        int x = workingArea.Left + Math.Max(0, (workingWidth - width) / 2);
+        int y = workingArea.Top + Math.Max(0, (workingHeight - height) / 2);
+        return new Rectangle(x, y, width, height);
     }
     private void RestoreBrowserStartupState(string startupPath)
     {
@@ -728,15 +866,27 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             if (restoration.TabLimitApplied)
             {
-                ShowStatusMessage($"保存タブが上限を超えたため、{restoration.MaxTabCount} 個まで復元しました。");
+                ShowLocalizedStatusMessage(
+                    UiText.Format("mainForm.status.tabsRestoreLimit", restoration.MaxTabCount),
+                    $"保存タブが上限を超えたため、{restoration.MaxTabCount} 個まで復元しました。");
             }
-            ShowStatusMessage(restoration.SkippedTabCount > 0
-                ? $"前回のタブ {restoration.RestoredTabCount} 件を復元しました（{restoration.SkippedTabCount} 件は見つからず除外）。"
-                : $"前回のタブ {restoration.RestoredTabCount} 件を復元しました。");
+            ShowLocalizedStatusMessage(
+                restoration.SkippedTabCount > 0
+                    ? UiText.Format("mainForm.status.tabsRestoredWithSkipped", restoration.RestoredTabCount, restoration.SkippedTabCount)
+                    : UiText.Format("mainForm.status.tabsRestored", restoration.RestoredTabCount),
+                restoration.SkippedTabCount > 0
+                    ? $"前回のタブ {restoration.RestoredTabCount} 件を復元しました（{restoration.SkippedTabCount} 件は見つからず除外）。"
+                    : $"前回のタブ {restoration.RestoredTabCount} 件を復元しました。");
         }
         else if (restoration.RestoreEnabled && restoration.HadSavedTabs)
         {
-            ShowStatusMessage("前回のタブは見つからないため、通常の開始状態で開きました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.noSavedTabsFound"), "前回のタブは見つからないため、通常の開始状態で開きました。");
+        }
+        if (restoration.WorkspaceStoreLoadFailed)
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.workspaceLoadFailedKept"),
+                "Workspace DB の読み込みに失敗したため自動保存を停止しました（既存データは保持されます）。");
         }
         RefreshBrowserTabHeaders();
         UpdateMenuStripState();
@@ -769,17 +919,43 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         this.FormClosing += (s, e) =>
         {
+            _browserApplicationCoordinator.CancelPendingServerShareEnumeration();
             if (TryHandleSyncExternalDropCloseRequest("MainForm.FormClosing"))
             {
+                CancelSettingsRestartCloseAttempt(showStatus: true);
                 e.Cancel = true;
                 return;
             }
 
             if (!_closingFromExitCommand)
             {
+                CancelSettingsRestartCloseAttempt(showStatus: true);
                 e.Cancel = true;
                 BeginInvoke(new Action(() =>
                     _ = ExecuteCommandFromUi(CommandIds.AppExit, CommandScope.Global, "Window.FormClosing")));
+                return;
+            }
+
+            if (_settingsRestartClosePending
+                && (_waitingForTransferQueueShutdownToClose
+                    || _fileOperationApplicationCoordinator.HasActiveTransferTasks))
+            {
+                CancelSettingsRestartCloseAttempt(showStatus: true);
+                e.Cancel = true;
+                return;
+            }
+
+            if (_waitingForTransferQueueShutdownToClose)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            if (_fileOperationApplicationCoordinator.HasActiveTransferTasks)
+            {
+                e.Cancel = true;
+                _waitingForTransferQueueShutdownToClose = true;
+                _ = CancelTransferQueueAndCloseAsync();
                 return;
             }
 
@@ -792,6 +968,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             CleanupBrowserRightInteraction(clearContextMenuSuppression: true);
             _isExitConfirmationPending = true;
             _settingsCoordinator.SaveFailed -= HandleSettingsSaveFailed;
+            CloseMidPlayerPlayback();
             ShutdownImageViewers();
             _directoryRefreshDebounceTimer.Stop();
             StopDirectoryCountAudit(dispose: true);
@@ -807,24 +984,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             _headerStatusResponsiveOwnedFont = null;
             _filterHeaderEmphasisFont?.Dispose();
             _filterHeaderEmphasisFont = null;
+            CloseAllTransferRegistrationDialogs();
+            CloseTransferQueueUi();
             CloseFileOperationProgressDialog();
             DisposeCurrentDirectoryWatcher();
             SaveWindowSettings();
             SavePreviewSettings();
-            if (_browserItemContextMenu != null)
-            {
-                _browserItemContextMenu.Close();
-                ClearAndDisposeMenuItems(_browserItemContextMenu);
-                _browserItemContextMenu.Dispose();
-                _browserItemContextMenu = null;
-            }
-            if (_browserBlankContextMenu != null)
-            {
-                _browserBlankContextMenu.Close();
-                ClearAndDisposeMenuItems(_browserBlankContextMenu);
-                _browserBlankContextMenu.Dispose();
-                _browserBlankContextMenu = null;
-            }
+            DisposeBrowserMenuResources();
             _browserApplicationCoordinator.Dispose();
             _viewerApplicationCoordinator.Dispose();
             _fileOperationApplicationCoordinator.Dispose();
@@ -846,6 +1012,16 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         };
         this.Resize += (s, e) =>
         {
+            if (this.WindowState == FormWindowState.Minimized)
+            {
+                if (_transferPresentationIntent == TransferQueuePresentationIntent.Manager)
+                {
+                    SuppressTransferQueuePresentation();
+                    _transferQueueManagerDialog?.Hide();
+                }
+                SuppressCompactTransferPresentation(returnFocus: false);
+                return;
+            }
             if (this.WindowState != FormWindowState.Minimized)
             {
                 // Window bounds collapse guard: Normal state recovery
@@ -882,7 +1058,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         if (_quickAccessMigrationPersistenceFailed)
         {
-            ShowStatusMessage("QuickAccessの移行保存に失敗しました。現在の起動中は利用できますが、永続化されていません。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.quickAccessMigrationSaveFailed"),
+                "QuickAccessの移行保存に失敗しました。現在の起動中は利用できますが、永続化されていません。");
         }
 
         // 初回表示レイアウト完了直後に確実にフォーカスを置く
@@ -904,6 +1082,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     browserPanel.Focus();
                 }
             }));
+        }
+
+        if (_activateAfterLanguageRestart && !_languageRestartActivationScheduled)
+        {
+            _languageRestartActivationScheduled = true;
+            BeginInvoke(new Action(ActivateAfterLanguageRestartOnce));
         }
 
         ScheduleImageViewerPrewarm();
@@ -1034,7 +1218,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 return;
             case BrowserStartupLegacyMarkRestoreKind.SkippedMissing:
                 LogService.Info($"[MarkPersistence] Restore skipped because all persisted paths were missing. Missing={result.SkippedCount}");
-                ShowStatusMessage("前回のマークは見つからないため復元しませんでした。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.marksNotFoundForRestore"), "前回のマークは見つからないため復元しませんでした。");
                 return;
             case BrowserStartupLegacyMarkRestoreKind.Restored:
                 InvalidateMarkSummaryCache();
@@ -1044,9 +1228,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     hasMarks: _browserApplicationCoordinator.Selection.Count > 0);
                 RefreshMarkUi();
                 LogService.Info($"[MarkPersistence] Restored={result.RestoredPaths.Count} Missing={result.SkippedCount} OutOfDir={CountMarksOutsideCurrentDirectory()}");
-                ShowStatusMessage(result.SkippedCount > 0
-                    ? $"前回のマーク {result.RestoredPaths.Count} 件を復元しました（{result.SkippedCount} 件は見つからず除外）。"
-                    : $"前回のマーク {result.RestoredPaths.Count} 件を復元しました。");
+                ShowLocalizedStatusMessage(
+                    result.SkippedCount > 0
+                        ? UiText.Format("mainForm.status.marksRestoredWithSkipped", result.RestoredPaths.Count, result.SkippedCount)
+                        : UiText.Format("mainForm.status.marksRestored", result.RestoredPaths.Count),
+                    result.SkippedCount > 0
+                        ? $"前回のマーク {result.RestoredPaths.Count} 件を復元しました（{result.SkippedCount} 件は見つからず除外）。"
+                        : $"前回のマーク {result.RestoredPaths.Count} 件を復元しました。");
                 return;
         }
     }
@@ -1215,6 +1403,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private void MainForm_Activated(object? sender, EventArgs e)
     {
+        if (_languageRestartActivationObservationPending)
+        {
+            _languageRestartActivationObserved = true;
+        }
         if (_viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser)
         {
             // browserPanel にフォーカスを強制回復（遅延実行で確実に本体へ戻す）
@@ -1242,6 +1434,109 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 TryCaptureCurrentNormalBounds();
             }
         }
+    }
+
+    private void ActivateAfterLanguageRestartOnce()
+    {
+        if (!_activateAfterLanguageRestart || _languageRestartActivationAttempted) return;
+        _languageRestartActivationAttempted = true;
+
+        if (IsDisposed || Disposing || !IsHandleCreated || !Visible || WindowState == FormWindowState.Minimized)
+        {
+            LogService.Info(
+                $"[LanguageRestartActivation] childPid={Environment.ProcessId} skipped=true " +
+                $"disposed={IsDisposed} disposing={Disposing} visible={Visible} windowState={WindowState}");
+            return;
+        }
+
+        IntPtr mainHandle = Handle;
+        IntPtr foregroundBefore = GetLanguageRestartForegroundWindow();
+        _languageRestartActivationObserved = false;
+        _languageRestartActivationObservationPending = true;
+        bool apiAttempted;
+        bool apiAccepted;
+        try
+        {
+            apiAttempted = TryActivateLanguageRestartWindow(
+                _activateAfterLanguageRestart,
+                Visible,
+                WindowState == FormWindowState.Minimized,
+                mainHandle,
+                foregroundBefore,
+                SetLanguageRestartForegroundWindow,
+                out apiAccepted);
+        }
+        catch (Exception ex)
+        {
+            apiAttempted = true;
+            apiAccepted = false;
+            LogService.Warn($"[LanguageRestartActivation] SetForegroundWindow threw. childPid={Environment.ProcessId} error={ex.Message}");
+        }
+
+        if (!apiAttempted)
+        {
+            _languageRestartActivationObservationPending = false;
+            LogService.Info(
+                $"[LanguageRestartActivation] childPid={Environment.ProcessId} skipped=true " +
+                $"alreadyForeground={foregroundBefore == mainHandle} hwnd=0x{mainHandle.ToInt64():X} " +
+                $"foreground=0x{foregroundBefore.ToInt64():X} apiAttempted=false " +
+                $"mainFormActivatedObserved={Form.ActiveForm == this || Focused || ContainsFocus}");
+            return;
+        }
+
+        IntPtr foregroundAfter = GetLanguageRestartForegroundWindow();
+        BeginInvoke(new Action(() =>
+        {
+            bool activatedObserved = _languageRestartActivationObserved || Form.ActiveForm == this || Focused || ContainsFocus;
+            _languageRestartActivationObservationPending = false;
+            LogService.Info(
+                $"[LanguageRestartActivation] childPid={Environment.ProcessId} hwnd=0x{mainHandle.ToInt64():X} " +
+                $"foregroundBefore=0x{foregroundBefore.ToInt64():X} apiAccepted={apiAccepted} " +
+                $"foregroundAfter=0x{foregroundAfter.ToInt64():X} mainFormActivatedObserved={activatedObserved}");
+        }));
+    }
+
+    private IntPtr GetLanguageRestartForegroundWindow()
+        => _integrationSeam?.LanguageRestartForegroundWindowOverride?.Invoke() ?? GetForegroundWindow();
+
+    private bool SetLanguageRestartForegroundWindow(IntPtr window)
+        => _integrationSeam?.LanguageRestartSetForegroundWindowOverride?.Invoke(window) ?? SetForegroundWindow(window);
+
+    internal static bool ShouldActivateLanguageRestartWindow(
+        bool restartMarkerConsumed,
+        bool visible,
+        bool minimized,
+        IntPtr mainHandle,
+        IntPtr foregroundHandle)
+        => restartMarkerConsumed
+            && visible
+            && !minimized
+            && mainHandle != IntPtr.Zero
+            && mainHandle != foregroundHandle;
+
+    internal static bool TryActivateLanguageRestartWindow(
+        bool restartMarkerConsumed,
+        bool visible,
+        bool minimized,
+        IntPtr mainHandle,
+        IntPtr foregroundHandle,
+        Func<IntPtr, bool> setForegroundWindow,
+        out bool apiAccepted)
+    {
+        ArgumentNullException.ThrowIfNull(setForegroundWindow);
+        apiAccepted = false;
+        if (!ShouldActivateLanguageRestartWindow(
+                restartMarkerConsumed,
+                visible,
+                minimized,
+                mainHandle,
+                foregroundHandle))
+        {
+            return false;
+        }
+
+        apiAccepted = setForegroundWindow(mainHandle);
+        return true;
     }
     private void LogAltHint(string message)
     {
@@ -1322,7 +1617,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             _lastLoggedCommandHintPanelSize != panelSize)
         {
             string firstRow = _commandHintRows.Count > 0
-                ? $"{_commandHintRows[0].SlotLabel}:{_commandHintRows[0].Title}:{_commandHintRows[0].StatusText}"
+                ? $"{_commandHintRows[0].SlotLabel}:{_commandHintRows[0].Title}:{_commandHintRows[0].StatusSourceText}"
                 : "<none>";
             LogAltHint($"DrawCommandHintOverlay Bounds={overlayRect} Panel={panelSize} RowCount={_commandHintRows.Count} First={firstRow}");
             _lastLoggedCommandHintRowCount = _commandHintRows.Count;
@@ -1345,7 +1640,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         Rectangle titleRect = new(overlayRect.Left + padding, overlayRect.Top + padding - 2, contentWidth, metrics.TitleHeight);
         TextRenderer.DrawText(
             g,
-            "External Tool Alt Slot Launcher",
+            UiText.Get("mainForm.commandHint.title"),
             titleFont,
             titleRect,
             Color.Yellow,
@@ -1354,7 +1649,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         Rectangle explanationRect = new(overlayRect.Left + padding, titleRect.Bottom + metrics.TitleGap, contentWidth, metrics.ExplanationHeight);
         TextRenderer.DrawText(
             g,
-            "Alt+英数字は外部ツールの namespace。Alt+F1〜F12 は Function layer と別です。",
+            UiText.Get("mainForm.commandHint.explanation"),
             bodyFont,
             explanationRect,
             MidFDColors.ListNormalFore,
@@ -1363,7 +1658,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         Rectangle contextRect = new(overlayRect.Left + padding, explanationRect.Bottom + 2, contentWidth, metrics.ContextLineHeight);
         TextRenderer.DrawText(
             g,
-            string.IsNullOrWhiteSpace(_commandHintContextLine1) ? "Target: (unknown)" : _commandHintContextLine1,
+            string.IsNullOrWhiteSpace(_commandHintContextLine1)
+                ? UiText.Get("mainForm.commandHint.contextTargetUnknown")
+                : _commandHintContextLine1,
             bodyFont,
             contextRect,
             MidFDColors.ListNormalFore,
@@ -1373,7 +1670,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         TextRenderer.DrawText(
             g,
             string.IsNullOrWhiteSpace(_commandHintContextLine2)
-                ? "Selected: (unknown)"
+                ? UiText.Get("mainForm.commandHint.contextSelectedUnknown")
                 : _commandHintContextLine2,
             bodyFont,
             contextLine2Rect,
@@ -1386,10 +1683,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         Rectangle titleHeaderRect = new(slotHeaderRect.Right, headerTop, titleWidth, metrics.HeaderHeight);
         Rectangle exeHeaderRect = new(titleHeaderRect.Right, headerTop, exeWidth, metrics.HeaderHeight);
         Rectangle statusHeaderRect = new(exeHeaderRect.Right, headerTop, statusWidth, metrics.HeaderHeight);
-        TextRenderer.DrawText(g, "Slot", bodyFont, slotHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-        TextRenderer.DrawText(g, "Title", bodyFont, titleHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-        TextRenderer.DrawText(g, "Exe", bodyFont, exeHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-        TextRenderer.DrawText(g, "Status", bodyFont, statusHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g, UiText.Get("mainForm.commandHint.slot"), bodyFont, slotHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g, UiText.Get("mainForm.commandHint.toolTitle"), bodyFont, titleHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g, UiText.Get("mainForm.commandHint.executable"), bodyFont, exeHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g, UiText.Get("mainForm.commandHint.status"), bodyFont, statusHeaderRect, Color.Yellow, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
         int rowTop = slotHeaderRect.Bottom + 4;
         int rowHeight = metrics.RowHeight;
         int visibleRows = Math.Max(1, (overlayRect.Bottom - padding - rowTop) / rowHeight);
@@ -1441,7 +1738,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Rectangle moreRect = new(overlayRect.Left + padding, rowTop + (visibleRows * rowHeight), contentWidth, rowHeight);
             TextRenderer.DrawText(
                 g,
-                $"ほか {remain} 件 / ↑↓ で選択 / Enter で起動 / Esc で閉じる",
+                UiText.Format("mainForm.commandHint.moreRows", remain),
                 bodyFont,
                 moreRect,
                 Color.Yellow,
@@ -1453,7 +1750,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Rectangle emptyRect = new(overlayRect.Left + padding, rowTop, contentWidth, rowHeight);
             TextRenderer.DrawText(
                 g,
-                "Alt 直起動に割当済みのスロットがありません",
+                UiText.Get("mainForm.commandHint.emptySlots"),
                 bodyFont,
                 emptyRect,
                 MidFDColors.ListNormalFore,
@@ -1484,7 +1781,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             GetBrowserFileDisplayModeShortcutHint = mode => ResolveBrowserFileDisplayModeShortcutHint(
                 CurrentFunctionKeyProfileValue,
                 mode,
-                ResolveBrowserKeyCommandMap()),
+                ResolveBrowserRuntimeKeyCommandMap()),
             IsWorkspaceSnapshotEnabled = () => _featureGate.IsEnabled(FeatureId.WorkspaceSnapshot),
             ExecuteBrowserOpen = () => _ = ExecuteCommandFromUi(CommandIds.BrowserExecute, CommandScope.Browser, "Menu.File.Open"),
             ExecuteBrowserDefaultOpenMarked = () => _ = ExecuteCommandFromUi(CommandIds.BrowserDefaultOpenMarked, CommandScope.Browser, "Menu.File.DefaultOpenMarked"),
@@ -1541,6 +1838,19 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 this),
             ShowSystemInformation = () => OpenSystemInformationFromUi("Menu.Tools.SystemInformation"),
             OpenSettings = () => ExecuteCommandFromUi(CommandIds.AppOpenSettings, CommandScope.Global, "Menu.Tools.Settings"),
+            LanguageMenuText = UiText.Get("menu.view.language"),
+            AutomaticLanguageMenuText = UiText.Get("menu.view.language.automatic"),
+            EnglishLanguageMenuText = UiText.Get("menu.view.language.english"),
+            JapaneseLanguageMenuText = UiText.Get("menu.view.language.japanese"),
+            GetRequestedUiLanguage = () => _settingsCoordinator.Value.UiLanguage,
+            SelectUiLanguage = SelectUiLanguageFromMenu,
+            OpenTransferQueue = () => ExecuteCommandFromUi(CommandIds.AppOpenTransferQueue, CommandScope.Global, "Menu.File.TransferQueue"),
+            OpenTransferHistory = () => ExecuteCommandFromUi(CommandIds.AppOpenTransferQueue, new CommandExecutionContext
+            {
+                Scope = CommandScope.Global,
+                Source = "Menu.File.TransferHistory",
+                TransferQueueInitialSection = TransferQueueInitialSection.History
+            }),
             OpenManagedTrashDialog = () => ExecuteCommandFromUi(CommandIds.AppOpenManagedTrash, CommandScope.Global, "Menu.Tools.ManagedTrash"),
             ShowMenuKeyHint = () => _ = ExecuteCommandFromUi(CommandIds.BrowserShowHelp, CommandScope.Browser, "Menu.Help.KeyHint"),
             ShowCommandList = () => _ = ExecuteCommandFromUi(CommandIds.AppOpenCommandList, CommandScope.Global, "Menu.Help.CommandList"),
@@ -1555,9 +1865,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         _toggleBrowserTabLockMenuItem = menuBuildResult.ToggleBrowserTabLockMenuItem;
         _toggleBrowserTabReadOnlyMenuItem = menuBuildResult.ToggleBrowserTabReadOnlyMenuItem;
         ToolStripMenuItem viewMenu = menuBuildResult.ViewMenu;
-        ToolStripMenuItem browserTabLayoutMenu = new MidFD.Controls.TightCascadeToolStripMenuItem("タブ表示位置");
-        ToolStripMenuItem horizontalBrowserTabLayoutMenuItem = new("横型", null, (_, _) => SetBrowserTabLayoutFromMenu(BrowserTabLayoutMode.Horizontal));
-        ToolStripMenuItem verticalBrowserTabLayoutMenuItem = new("縦側", null, (_, _) => SetBrowserTabLayoutFromMenu(BrowserTabLayoutMode.Vertical));
+        ToolStripMenuItem browserTabLayoutMenu = new MidFD.Controls.TightCascadeToolStripMenuItem(BrowserMenuText.Translate("タブ表示位置"));
+        ToolStripMenuItem horizontalBrowserTabLayoutMenuItem = new(BrowserMenuText.Translate("横型"), null, (_, _) => SetBrowserTabLayoutFromMenu(BrowserTabLayoutMode.Horizontal));
+        ToolStripMenuItem verticalBrowserTabLayoutMenuItem = new(BrowserMenuText.Translate("縦側"), null, (_, _) => SetBrowserTabLayoutFromMenu(BrowserTabLayoutMode.Vertical));
         browserTabLayoutMenu.DropDownItems.Add(horizontalBrowserTabLayoutMenuItem);
         browserTabLayoutMenu.DropDownItems.Add(verticalBrowserTabLayoutMenuItem);
         browserTabLayoutMenu.DropDownOpening += (_, _) =>
@@ -1574,23 +1884,23 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             if (_toggleBrowserTabLockMenuItem != null)
             {
                 _toggleBrowserTabLockMenuItem.Text = IsActiveBrowserTabLocked()
-                    ? "現在のタブ固定を解除(&K)"
-                    : "現在のタブを固定(&K)";
+                    ? BrowserMenuText.Translate("現在のタブ固定を解除(&K)")
+                    : BrowserMenuText.Translate("現在のタブを固定(&K)");
             }
             if (_toggleBrowserTabReadOnlyMenuItem != null)
             {
                 _toggleBrowserTabReadOnlyMenuItem.Text = IsActiveBrowserTabReadOnly()
-                    ? "現在のタブの ReadOnly を解除(&Y)"
-                    : "現在のタブを ReadOnly にする(&Y)";
+                    ? BrowserMenuText.Translate("現在のタブの ReadOnly を解除(&Y)")
+                    : BrowserMenuText.Translate("現在のタブを ReadOnly にする(&Y)");
             }
         };
-        ToolStripMenuItem favoritesMenu = new ToolStripMenuItem("お気に入り(&A)") { Name = "favoritesMenu" };
+        ToolStripMenuItem favoritesMenu = new ToolStripMenuItem(BrowserMenuText.Translate("お気に入り(&A)")) { Name = "favoritesMenu" };
         favoritesMenu.DropDownOpening += (s, e) => BuildFavoritesMenu(favoritesMenu, QuickAccessService.GetRegisteredEntries(_browserApplicationCoordinator.Workspace.QuickAccessSnapshot));
 
         _btnMenuBack = new ToolStripButton
         {
-            Text = "←戻る",
-            ToolTipText = "戻る (Alt+Left)",
+            Text = BrowserMenuText.Translate("←戻る"),
+            ToolTipText = BrowserMenuText.Translate("戻る (Alt+Left)"),
             DisplayStyle = ToolStripItemDisplayStyle.Text,
             Font = new Font("Yu Gothic UI", 9F),
             Padding = new Padding(2, 3, 2, 3),
@@ -1600,8 +1910,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         _btnMenuForward = new ToolStripButton
         {
-            Text = "→進む",
-            ToolTipText = "進む (Alt+Right)",
+            Text = BrowserMenuText.Translate("→進む"),
+            ToolTipText = BrowserMenuText.Translate("進む (Alt+Right)"),
             DisplayStyle = ToolStripItemDisplayStyle.Text,
             Font = new Font("Yu Gothic UI", 9F),
             Padding = new Padding(2, 3, 2, 3),
@@ -1611,8 +1921,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         _btnMenuUp = new ToolStripButton
         {
-            Text = "↑上へ",
-            ToolTipText = "親フォルダへ (Backspace / Alt+Up)",
+            Text = BrowserMenuText.Translate("↑上へ"),
+            ToolTipText = BrowserMenuText.Translate("親フォルダへ (Backspace / Alt+Up)"),
             DisplayStyle = ToolStripItemDisplayStyle.Text,
             Font = new Font("Yu Gothic UI", 9F),
             Padding = new Padding(2, 3, 2, 3),
@@ -1622,8 +1932,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         _btnMenuReload = new ToolStripButton
         {
-            Text = "↻更新",
-            ToolTipText = "再読込 (Ctrl+R / F5)",
+            Text = BrowserMenuText.Translate("↻更新"),
+            ToolTipText = BrowserMenuText.Translate("再読込 (Ctrl+R / F5)"),
             DisplayStyle = ToolStripItemDisplayStyle.Text,
             Font = new Font("Yu Gothic UI", 9F),
             Padding = new Padding(2, 3, 2, 3),
@@ -1652,6 +1962,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             menuBuildResult.ToolsMenu,
             menuBuildResult.HelpMenu
         });
+        BrowserMenuText.TranslateTree(mainMenuStrip.Items);
 
         string menuPreset = UiThemeResolver.MapFromDisplayColor(_settingsCoordinator.Value.Appearance?.ColorTheme);
         var menuThemeColors = UiThemeResolver.Resolve(menuPreset);
@@ -1660,7 +1971,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             menuThemeColors.ChromeForeColor);
 
         mainMenuStrip.ContextMenuStrip = new ContextMenuStrip();
-        var hideItem = new ToolStripMenuItem("戻る・進む・上へ・更新ボタンを非表示にする");
+        var hideItem = new ToolStripMenuItem(BrowserMenuText.Translate("戻る・進む・上へ・更新ボタンを非表示にする"));
         hideItem.Click += (s, e) =>
         {
             if (_settingsCoordinator.Value.Appearance != null)
@@ -1736,7 +2047,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         if (string.IsNullOrWhiteSpace(itemPath))
         {
-            ShowStatusMessage("QuickAccess に登録できる項目がありません。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.quickAccessEmpty"), "QuickAccess に登録できる項目がありません。");
             return;
         }
 
@@ -1911,7 +2222,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string? shortcutHint = null,
         string? commandId = null)
     {
-        var item = new ToolStripMenuItem(text);
+        var item = new ToolStripMenuItem(BrowserMenuText.Translate(text));
         item.Click += onClick;
         if (!string.IsNullOrWhiteSpace(shortcutHint))
         {
@@ -1976,6 +2287,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private void DismissTransientContextMenus()
     {
+        DismissActiveNativeContextMenuSession();
         _browserItemContextMenu?.Close();
         _browserBlankContextMenu?.Close();
         _browserTabContextMenu?.Close();
@@ -2016,7 +2328,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             canUndo: _unifiedUndoRedoCoordinator.CanUndo,
             canRedo: _unifiedUndoRedoCoordinator.CanRedo,
             filterPattern: _browserApplicationCoordinator.FilterPattern,
-            filterDetailActive: BrowserCommandUiProjection.ResolveFilterDetailActive(activeTab));
+            filterDetailActive: BrowserCommandUiProjection.ResolveFilterDetailActive(activeTab),
+            canQueueTransfers: _fileOperationApplicationCoordinator.CanAcceptTransferRequests,
+            transferQueueActive: _fileOperationApplicationCoordinator.HasActiveTransferTasks);
         return _cachedCommandUiSnapshot;
     }
     private int GetLightweightSelectionCount(ListViewItem? currentItem)
@@ -2068,7 +2382,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private string ResolveBrowserCommandShortcutHint(string commandId)
     {
-        var hints = new List<string>(ResolveBrowserKeyCommandMap()
+        var hints = new List<string>(ResolveBrowserRuntimeKeyCommandMap()
             .Where(pair => string.Equals(pair.Value, commandId, StringComparison.OrdinalIgnoreCase))
             .Select(pair => pair.Key));
         FunctionKeyProfile profile = FunctionKeyProfileService.ResolveProfile(CurrentFunctionKeyProfileValue);
@@ -2121,35 +2435,36 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
 
             string hint = ResolveBrowserCommandShortcutHint(commandId);
+            string displayName = CommandLocalization.ResolveDisplayName(definition);
             return string.IsNullOrWhiteSpace(hint)
-                ? definition.DisplayName
-                : $"{definition.DisplayName}: {hint}";
+                ? displayName
+                : $"{displayName}: {hint}";
         }
 
-        return
-            "メニューバーは補助導線です。実効CommandのRegistry表示名と割当を表示します。\n\n" +
-            $"{DescribeCommand(CommandIds.BrowserExecute)}\n" +
-            $"{DescribeCommand(CommandIds.BrowserDefaultOpen)}\n" +
-            $"{DescribeCommand(CommandIds.BrowserOpenCommandDialog)}\n" +
-            $"{DescribeCommand(CommandIds.BrowserPreview)}\n" +
-            $"{DescribeCommand(CommandIds.FileCopy)}\n" +
-            $"{DescribeCommand(CommandIds.FileMove)}\n" +
-            $"{DescribeCommand(CommandIds.FileRename)}\n" +
-            $"{DescribeCommand(CommandIds.BrowserQuickAccess)}";
+        return UiText.Format(
+            "help.keyHints.body",
+            DescribeCommand(CommandIds.BrowserExecute),
+            DescribeCommand(CommandIds.BrowserDefaultOpen),
+            DescribeCommand(CommandIds.BrowserOpenCommandDialog),
+            DescribeCommand(CommandIds.BrowserPreview),
+            DescribeCommand(CommandIds.FileCopy),
+            DescribeCommand(CommandIds.FileMove),
+            DescribeCommand(CommandIds.FileRename),
+            DescribeCommand(CommandIds.BrowserQuickAccess));
     }
     private void ShowMenuKeyHint()
     {
         MessageBox.Show(
             BuildMenuKeyHintMessage(),
-            "キー操作ヒント",
+            UiText.Get("help.keyHints.title"),
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
     }
     private void ShowVersionInfo()
     {
         MessageBox.Show(
-            $"MidFD\nMenuStrip を補助導線として導入したビルドです。\n\nVersion: {Application.ProductVersion}",
-            "バージョン情報",
+            UiText.Format("help.about.body", Application.ProductVersion),
+            UiText.Get("help.about.title"),
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
     }
@@ -2168,8 +2483,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         DialogResult confirm = MessageBox.Show(
             this,
-            $"現在のカテゴリ/タブ構成を、選択したスナップショットで置き換えます。\n\n名前: {entry.Name}\nカテゴリ: {entry.CategoryCount}\nタブ: {entry.TabCount}\nマーク: {entry.MarkedCount}\nアクティブ: {entry.ActivePath}\n\n必要に応じて先に現在状態をスナップショット保存してください。",
-            "Workspace スナップショット復元",
+            UiText.Format("workspace.snapshot.restore.confirm", entry.Name, entry.CategoryCount, entry.TabCount, entry.MarkedCount, entry.ActivePath),
+            UiText.Get("workspace.snapshot.restore.title"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2);
@@ -2226,6 +2541,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         viewerPanel.Visible = false;
         browserPanel.Visible = true;
+        SyncHeaderSeparatorHeightForCurrentMode();
         browserPanel.BringToFront();
         browserPanel.Focus();
     }
@@ -2240,15 +2556,17 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         else
         {
-            statusLabel.Text = "Ready.";
+            statusLabel.Text = UiText.Get("common.ready");
         }
     }
 
     private void ShowViewerSurfaceForMode()
     {
+        ClearBrowserIncrementalSearch();
         browserPanel.Visible = false;
         fileListView.Visible = false;
         viewerPanel.Visible = true;
+        SyncHeaderSeparatorHeightForCurrentMode();
         viewerPanel.BringToFront();
         viewerPanel.Focus();
     }
@@ -2269,13 +2587,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             _settingsCoordinator.Value.WorkspaceSnapshotEnabledOverride);
         UpdateWorkspaceSnapshotContextMenuAvailability();
     }
-    private bool GuardFeatureDisabled(FeatureId featureId, string disabledMessage)
+    private bool GuardFeatureDisabled(FeatureId featureId, string disabledMessage, string sourceMessage)
     {
         if (_featureGate.IsEnabled(featureId))
         {
             return false;
         }
-        ShowStatusMessage(disabledMessage);
+        ShowLocalizedStatusMessage(disabledMessage, sourceMessage);
         return true;
     }
     private bool GuardClipboardBusy(string? message = null)
@@ -2322,10 +2640,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private void ShowSettingsRecoveryNotice(SettingsRecoveryState recovery)
     {
         if (IsDisposed || Disposing || !IsHandleCreated) return;
-        ShowStatusMessage(recovery.UserMessage);
+        string userMessage = recovery.UiMessageKey is not null
+            ? UiText.Format(recovery.UiMessageKey, recovery.UiMessageArguments ?? Array.Empty<object?>())
+            : recovery.UserMessage;
+        ShowStatusMessage(userMessage);
         BeginInvoke((Action)(() =>
         {
-            if (!IsDisposed && !Disposing && IsHandleCreated) MessageBox.Show(this, recovery.UserMessage, "設定の復旧", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!IsDisposed && !Disposing && IsHandleCreated) MessageBox.Show(this, userMessage, UiText.Get("settings.recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }));
     }
     private bool RequestActiveFileOperationCancel(string source)
@@ -2414,48 +2735,25 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private bool TryHandleBrowserKeyDown(KeyEventArgs e)
     {
         if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser) return false;
-        if (e.KeyCode == Keys.Escape && e.Modifiers == Keys.None && TryRouteActiveFileOperationCancel("BrowserKeyDown"))
+        if (e.KeyCode == Keys.Escape
+            && e.Modifiers == Keys.None
+            && !ShouldDeferActiveCancelToTransferEscape()
+            && TryRouteActiveFileOperationCancel("BrowserKeyDown"))
         {
             e.Handled = true;
             e.SuppressKeyPress = true;
             return true;
         }
-        if (_browserNamePrefixJumpSession.IsActive && TryHandleBrowserNamePrefixJumpKeyDown(e))
+        if (TryHandleBrowserIncrementalSearchKeyDown(e))
         {
             return true;
         }
         // WinFDライクな操作: ESC は段階的な「閉じる」
         if (e.KeyCode == Keys.Escape && e.Modifiers == Keys.None)
         {
-            if (TabFilterLockService.IsActive(
-                    _browserApplicationCoordinator.FilterPattern,
-                    GetActiveTabFilterLock()))
+            if (TryHandleBrowserEscapeInteraction(e))
             {
-                _ = ExecuteCommandFromUi(
-                    CommandIds.BrowserFilterClear,
-                    CommandScope.Browser,
-                    "Browser.KeyDown.Escape.FilterClear");
-                e.Handled = true;
-                e.SuppressKeyPress = true;
                 return true;
-            }
-            if (_browserApplicationCoordinator.Selection.Count > 0)
-            {
-                var beforeSnapshot = _browserApplicationCoordinator.Selection.Snapshot();
-                int clearedCount = beforeSnapshot.Count;
-                int outsideCount = CountMarksOutsideCurrentDirectory();
-                BeginPendingEscExitMarkPersistence(beforeSnapshot);
-                string outsideInfo = outsideCount > 0 ? $" (現在ディレクトリ外 {outsideCount} 件を含む)" : "";
-                _ = ExecuteCommandFromUi(CommandIds.BrowserMarkClear, new CommandExecutionContext
-                {
-                    Scope = CommandScope.Browser,
-                    Source = "Browser.KeyDown.Escape.MarkClear",
-                    BrowserMarkClear = new BrowserMarkClearCommandContext(
-                        BrowserMarkClearScope.CurrentTab,
-                        BuildBrowserTabStateFromCurrentUi(),
-                        StatusMessageOverride: $"{clearedCount} 件のマークを解除しました{outsideInfo}",
-                        PreservePendingEscExitState: true)
-                });
             }
             else
             {
@@ -2468,7 +2766,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     $"hasCts={_fileOperationApplicationCoordinator.CancellationTokenSource != null}, requested={_fileOperationApplicationCoordinator.CancellationTokenSource?.IsCancellationRequested ?? false}, " +
                     $"activeOperation={_fileOperationApplicationCoordinator.ActiveOperationName ?? "<none>"}, " +
                     $"markedCount={_browserApplicationCoordinator.Selection.Count}, thread={Environment.CurrentManagedThreadId}");
-                var result = MessageBox.Show("終了しますか？", "確認", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                var result = MessageBox.Show(
+                    UiText.Get("common.exit.confirm"),
+                    UiText.Get("common.confirm"),
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
                 LogService.Warn(
                     $"[CancelProvenance] MidFD browser ESC exit confirm result. result={result}, " +
                     $"busy={_fileOperationApplicationCoordinator.IsClipboardBusy}, " +
@@ -2544,7 +2846,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         if (e.KeyCode == Keys.D || e.KeyCode == Keys.Delete)
         {
-            ShowStatusMessage($"未割当キーです: {InputSettings.ToKeyGestureText(e.KeyData)}");
+            string gesture = InputSettings.ToKeyGestureText(e.KeyData);
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.unassignedKey", gesture), $"未割当キーです: {gesture}");
             e.Handled = true;
             e.SuppressKeyPress = true;
             return true;
@@ -2563,9 +2866,58 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             return true;
         }
         // 処理されなかったコマンド候補キーは未対応として表示
-        ShowStatusMessage($"未対応キーです: {e.KeyCode}");
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.unsupportedKey", e.KeyCode), $"未対応キーです: {e.KeyCode}");
         e.Handled = true;
         return true;
+    }
+
+    private bool TryHandleBrowserEscapeInteraction(KeyEventArgs e)
+    {
+        if (TabFilterLockService.IsActive(
+                _browserApplicationCoordinator.FilterPattern,
+                GetActiveTabFilterLock()))
+        {
+            _ = ExecuteCommandFromUi(
+                CommandIds.BrowserFilterClear,
+                CommandScope.Browser,
+                "Browser.KeyDown.Escape.FilterClear");
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return true;
+        }
+
+        if (_browserApplicationCoordinator.Selection.Count > 0)
+        {
+            var beforeSnapshot = _browserApplicationCoordinator.Selection.Snapshot();
+            int clearedCount = beforeSnapshot.Count;
+            int outsideCount = CountMarksOutsideCurrentDirectory();
+            BeginPendingEscExitMarkPersistence(beforeSnapshot);
+            string statusOverride = outsideCount > 0
+                ? UiText.Format("mainForm.status.marksClearedWithOutside", clearedCount, outsideCount)
+                : UiText.Format("mainForm.status.marksCleared", clearedCount);
+            _ = ExecuteCommandFromUi(CommandIds.BrowserMarkClear, new CommandExecutionContext
+            {
+                Scope = CommandScope.Browser,
+                Source = "Browser.KeyDown.Escape.MarkClear",
+                BrowserMarkClear = new BrowserMarkClearCommandContext(
+                    BrowserMarkClearScope.CurrentTab,
+                    BuildBrowserTabStateFromCurrentUi(),
+                    StatusMessageOverride: statusOverride,
+                    PreservePendingEscExitState: true)
+            });
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return true;
+        }
+
+        if (TryRouteRunningTransferEscape())
+        {
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return true;
+        }
+
+        return false;
     }
     /// <summary>
     /// Phase 3-input-cmdkey-mark1: ProcessCmdKey における Browser 文脈の一括マーク操作を helper 化。
@@ -2577,7 +2929,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 includeDirectories,
                 out IReadOnlyList<string> paths))
         {
-            ShowStatusMessage("現在の一覧情報を取得できないため、一括Markを実行できません。再読込してください。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.bulkMarkSnapshotUnavailable"),
+                "現在の一覧情報を取得できないため、一括Markを実行できません。再読込してください。");
             return Array.Empty<string>();
         }
         return paths;
@@ -2664,18 +3018,19 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             RematerializeBrowserPageIfCapacityChanged();
         }
-        ShowStatusMessage(mode switch
+        (string statusKey, string sourceMessage) = mode switch
         {
-            BrowserFileDisplayMode.NameSize => "表示モード: サイズ",
-            BrowserFileDisplayMode.NameSizeDate => "表示モード: サイズ・更新日時",
-            BrowserFileDisplayMode.NameExtensionAligned => "表示モード: 拡張子整列",
-            _ => "表示モード: ファイル名のみ"
-        });
+            BrowserFileDisplayMode.NameSize => ("mainForm.status.displayMode.nameSize", "表示モード: サイズ"),
+            BrowserFileDisplayMode.NameSizeDate => ("mainForm.status.displayMode.nameSizeDate", "表示モード: サイズ・更新日時"),
+            BrowserFileDisplayMode.NameExtensionAligned => ("mainForm.status.displayMode.extensionAligned", "表示モード: 拡張子整列"),
+            _ => ("mainForm.status.displayMode.nameOnly", "表示モード: ファイル名のみ")
+        };
+        ShowLocalizedStatusMessage(UiText.Get(statusKey), sourceMessage);
     }
     private void UpdateFileDisplayModeMenuChecks()
     {
         BrowserFileDisplayMode mode = GetBrowserFileDisplayMode();
-        Dictionary<string, string> effectiveBindings = ResolveBrowserKeyCommandMap();
+        Dictionary<string, string> effectiveBindings = ResolveBrowserRuntimeKeyCommandMap();
         if (_fileDisplayModeNameOnlyMenuItem != null)
         {
             _fileDisplayModeNameOnlyMenuItem.Checked = mode == BrowserFileDisplayMode.NameOnly;
@@ -2833,7 +3188,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             CachedDriveFree = driveInfo.Free
         };
         // 3. 表示文字列の生成をヘルパーに委譲
-        var display = HeaderPresentationHelper.Build(state);
+        var display = HeaderPresentationHelper.Build(state, UiText.Get);
         // 4. UI への適用
         lblPage.Text = display.Page;
         lblTotal.Text = display.Total;
@@ -2842,7 +3197,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         //   FitMarkSummaryCompact によるMarkSize省略を廃止し、実測幅優先・省略禁止に変更。
         //   右側blockは実文字列測定幅+paddingで確保し、pathRightMaxWidthで切り詰めない。
         bool hasMarks = display.MarkCount > 0 && !string.IsNullOrWhiteSpace(display.MarkSizeText);
-        string pathRightText = BrowserHeaderProjection.BuildRightText(display, hasMarks);
+        string pathRightText = BrowserHeaderProjection.BuildRightText(display, hasMarks, UiText.Get);
         lblSort.Text = pathRightText;
         ApplyFilterHeaderEmphasis(display.FilterActive);
         lblSort.Visible = !string.IsNullOrWhiteSpace(pathRightText);
@@ -3154,6 +3509,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (item.Text == "..")
         {
             return true;
+        }
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out string serverRoot))
+        {
+            return !string.IsNullOrEmpty(fullPath) &&
+                   _browserApplicationCoordinator.TryResolveCurrentServerShareTarget(serverRoot, fullPath, out _);
         }
         if (!string.IsNullOrEmpty(fullPath) && Directory.Exists(fullPath))
         {
@@ -3471,7 +3831,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             {
                 string dir = Path.GetDirectoryName(path) ?? "";
                 string nameWithoutExt = Path.GetFileNameWithoutExtension(path);
-                menu.DropDownItems.Add(new ToolStripMenuItem("ここに展開", null, (s, e) =>
+                menu.DropDownItems.Add(new ToolStripMenuItem(BrowserMenuText.Translate("ここに展開"), null, (s, e) =>
                 {
                     if (GuardReadOnlyBrowserTab("解凍")) return;
                     _ = ExecuteCommandFromUi(CommandIds.ArchiveUnpack, new CommandExecutionContext
@@ -3487,7 +3847,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                         }
                     });
                 }));
-                menu.DropDownItems.Add(new ToolStripMenuItem($"\"{nameWithoutExt}\\\" に展開", null, (s, e) =>
+                menu.DropDownItems.Add(new ToolStripMenuItem(UiText.Format("menu.tools.sevenZip.extractToFolder", nameWithoutExt), null, (s, e) =>
                 {
                     if (GuardReadOnlyBrowserTab("解凍")) return;
                     _ = ExecuteCommandFromUi(CommandIds.ArchiveUnpack, new CommandExecutionContext
@@ -3505,7 +3865,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }));
                 if (File.Exists(sevenZipFM))
                 {
-                    menu.DropDownItems.Add(new ToolStripMenuItem("7-Zip File Manager で開く", null, (s, e) =>
+                    menu.DropDownItems.Add(new ToolStripMenuItem(BrowserMenuText.Translate("7-Zip File Manager で開く"), null, (s, e) =>
                         ExecuteCommandFromUi(CommandIds.ArchiveOpenInSevenZipFileManager, new CommandExecutionContext
                         {
                             Scope = CommandScope.Browser,
@@ -3524,44 +3884,60 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             passivePathKinds,
             allowFileSystemFallback: false);
         bool canHash = passiveFacts.HasHashableSelection;
-        var hashMenu = new ToolStripMenuItem("CRC/SHA")
+        menu.Tag = new BrowserContextMenuItemMetadata(BrowserContextMenuItemRole.SevenZipContainer);
+        if (canHash)
         {
-            Enabled = canHash
-        };
-        hashMenu.DropDownItems.Add(new ToolStripMenuItem("CRC-32", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Crc32", SevenZipHashAlgorithm.Crc32)));
-        hashMenu.DropDownItems.Add(new ToolStripMenuItem("CRC-64", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Crc64", SevenZipHashAlgorithm.Crc64)));
-        hashMenu.DropDownItems.Add(new ToolStripMenuItem("SHA-1", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Sha1", SevenZipHashAlgorithm.Sha1)));
-        hashMenu.DropDownItems.Add(new ToolStripMenuItem("SHA-256", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Sha256", SevenZipHashAlgorithm.Sha256)));
-        hashMenu.DropDownItems.Add(new ToolStripSeparator());
-        hashMenu.DropDownItems.Add(new ToolStripMenuItem("すべて (*)", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.All", SevenZipHashAlgorithm.All)));
-        menu.DropDownItems.Add(hashMenu);
-        menu.DropDownItems.Add(new ToolStripSeparator());
-        var packItem = new ToolStripMenuItem("圧縮...", null, (s, e) => ExecuteCommandFromUi(CommandIds.ArchivePack, CommandScope.Browser, "Menu.Tools.Pack.Direct"))
+            var hashMenu = new ToolStripMenuItem("CRC/SHA")
+            {
+                Enabled = true
+            };
+            hashMenu.DropDownItems.Add(new ToolStripMenuItem("CRC-32", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Crc32", SevenZipHashAlgorithm.Crc32, res)));
+            hashMenu.DropDownItems.Add(new ToolStripMenuItem("CRC-64", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Crc64", SevenZipHashAlgorithm.Crc64, res)));
+            hashMenu.DropDownItems.Add(new ToolStripMenuItem("SHA-1", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Sha1", SevenZipHashAlgorithm.Sha1, res)));
+            hashMenu.DropDownItems.Add(new ToolStripMenuItem("SHA-256", null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.Sha256", SevenZipHashAlgorithm.Sha256, res)));
+            hashMenu.DropDownItems.Add(new ToolStripSeparator());
+            hashMenu.DropDownItems.Add(new ToolStripMenuItem(BrowserMenuText.Translate("すべて (*)"), null, (s, e) => _ = ExecuteCommandWithHashAlgorithmFromUi(CommandIds.ArchiveHash, CommandScope.Browser, "Menu.Tools.ArchiveHash.All", SevenZipHashAlgorithm.All, res)));
+            menu.DropDownItems.Add(hashMenu);
+            menu.DropDownItems.Add(new ToolStripSeparator());
+        }
+        var packItem = new ToolStripMenuItem(BrowserMenuText.Translate("圧縮..."), null, (s, e) => ExecuteCommandFromUi(CommandIds.ArchivePack, CommandScope.Browser, "Menu.Tools.Pack.Direct", res))
         {
-            Enabled = !isReadOnly && res.Count > 0
+            Enabled = !isReadOnly && res.Count > 0,
+            Tag = new BrowserContextMenuItemMetadata(
+                BrowserContextMenuItemRole.StandardMidFdOnly,
+                flatModeLabelOverride: UiText.Get("menu.tools.sevenZip.midfdCompress"))
         };
         menu.DropDownItems.Add(packItem);
-        var unpackItem = new ToolStripMenuItem("解凍...", null, (s, e) => ExecuteCommandFromUi(CommandIds.ArchiveUnpack, CommandScope.Browser, "Menu.Tools.Unpack.Direct"))
+        if (res.FullPaths.Any(FileOperationApplicationCoordinator.IsArchiveTarget))
         {
-            Enabled = !isReadOnly && res.Count > 0 && res.FullPaths.Any(FileOperationApplicationCoordinator.IsArchiveTarget)
-        };
-        menu.DropDownItems.Add(unpackItem);
-        var packEachFolderItemSub = new ToolStripMenuItem("個別圧縮...", null, (s, e) =>
-            _ = ExecuteCommandFromUi(CommandIds.ArchivePack, new CommandExecutionContext
+            var unpackItem = new ToolStripMenuItem(BrowserMenuText.Translate("解凍..."), null, (s, e) => ExecuteCommandFromUi(CommandIds.ArchiveUnpack, CommandScope.Browser, "Menu.Tools.Unpack.Direct", res))
             {
-                Scope = CommandScope.Browser,
-                Source = "BrowserContextMenu.SevenZip.PackEachFolder",
-                SelectionSnapshot = res,
-                ForcePackEachFolderIndividually = true
-            }))
+                Enabled = !isReadOnly && res.Count > 0,
+                Tag = new BrowserContextMenuItemMetadata(
+                    BrowserContextMenuItemRole.StandardMidFdOnly,
+                    flatModeLabelOverride: UiText.Get("menu.tools.sevenZip.midfdExtract"))
+            };
+            menu.DropDownItems.Add(unpackItem);
+        }
+        if (FileOperationApplicationCoordinator.CanPackEachFolderIndividually(res))
         {
-            Enabled = !isReadOnly && FileOperationApplicationCoordinator.CanPackEachFolderIndividually(res)
-        };
-        menu.DropDownItems.Add(packEachFolderItemSub);
+            var packEachFolderItemSub = new ToolStripMenuItem(BrowserMenuText.Translate("フォルダーごとに圧縮..."), null, (s, e) =>
+                _ = ExecuteCommandFromUi(CommandIds.ArchivePack, new CommandExecutionContext
+                {
+                    Scope = CommandScope.Browser,
+                    Source = "BrowserContextMenu.SevenZip.PackEachFolder",
+                    SelectionSnapshot = res,
+                    ForcePackEachFolderIndividually = true
+                }))
+            {
+                Enabled = !isReadOnly
+            };
+            menu.DropDownItems.Add(packEachFolderItemSub);
+        }
         // 従来の 7z 直接コマンド (クイック圧縮など) も残す場合はここ。
-        // ユーザー指示の「推奨配置」を優先し、既存の「圧縮して追加...」は下部へ。
+        // ユーザー指示の「推奨配置」を優先し、既存の「既存アーカイブに追加...」は下部へ。
         menu.DropDownItems.Add(new ToolStripSeparator());
-        var quickPackItem = new ToolStripMenuItem("圧縮して追加 (7z直接)...", null, (s, e) =>
+        var quickPackItem = new ToolStripMenuItem(BrowserMenuText.Translate("既存アーカイブに追加..."), null, (s, e) =>
         {
             if (GuardReadOnlyBrowserTab("圧縮")) return;
             if (res.FullPaths.Any())
@@ -3579,6 +3955,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Enabled = !isReadOnly && res.Count > 0
         };
         menu.DropDownItems.Add(quickPackItem);
+        BrowserMenuText.TranslateTree(menu.DropDownItems);
         return menu;
     }
     [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
@@ -3633,7 +4010,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         else
         {
-            ShowStatusMessage("複数プロパティ一括表示は未対応です。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.multiPropertyDisplayUnavailable"), "複数プロパティ一括表示は未対応です。");
             return true;
         }
     }
@@ -3647,18 +4024,22 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             _ = ExecuteBrowserCursorMoveCommand(newIndex, "Browser.MouseDoubleClick.Cursor");
             ListViewItem item = fileListView.Items[newPageLocalIndex];
-            var (commandId, selectionSnapshot) = ResolveBrowserDoubleClickCommand(item);
+            var (commandId, selectionSnapshot) = ResolveBrowserDoubleClickCommand(
+                item,
+                NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _));
             _ = ExecuteCommandFromUi(commandId, CommandScope.Browser, "Browser.MouseDoubleClick", selectionSnapshot);
         }
     }
 
-    internal static (string CommandId, SelectionResult? SelectionSnapshot) ResolveBrowserDoubleClickCommand(ListViewItem item)
+    internal static (string CommandId, SelectionResult? SelectionSnapshot) ResolveBrowserDoubleClickCommand(
+        ListViewItem item,
+        bool isUncServerRoot = false)
     {
         if (item.Text == "..")
             return (CommandIds.BrowserNavigateParent, null);
 
         string? itemPath = item.Tag as string;
-        string commandId = itemPath != null && Directory.Exists(itemPath)
+        string commandId = itemPath != null && (isUncServerRoot || Directory.Exists(itemPath))
             ? CommandIds.BrowserExecute
             : CommandIds.BrowserDefaultOpen;
         // Cursor synchronization does not define the command target; existing marks remain untouched.
@@ -3681,7 +4062,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private void ToggleBrowserMouseMarkByIndex(int index)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
             return;
         }
@@ -3706,7 +4087,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private void AddBrowserMouseMarkRange(int anchorIndex, int clickedIndex)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
             return;
         }
@@ -3821,6 +4202,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private void BrowserPanel_DragDrop(object? sender, DragEventArgs e)
     {
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+        {
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.serverRootDropUnavailable"), "UNCサーバールートではドロップ操作を実行できません。");
+            return;
+        }
+
         if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser)
         {
             LogService.Info(DragDropDataObjectDiagnosticHelper.GetDiagnosticLog("DragDrop", _viewerApplicationCoordinator.Mode.ToString(), IsActiveBrowserTabReadOnly(), _fileOperationApplicationCoordinator.IsClipboardBusy, false, e.Data, e.Effect, "uiModeNotBrowser"));
@@ -3841,14 +4228,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         if (_fileOperationApplicationCoordinator.IsClipboardBusy)
         {
-            ShowStatusMessage("処理中のため画像取り込みできません。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.imageDropBusy"), "処理中のため画像取り込みできません。");
             return;
         }
         // Systematically classify and resolve intent using resolver, respecting remembered decision
         var decision = ResolveIncomingDropDecision(e);
         if (decision.Intent == BrowserDragDropIntent.None)
         {
-            ShowStatusMessage("ドロップ不可な操作または状態です。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.dropStateUnavailable"), "ドロップ不可な操作または状態です。");
             return;
         }
 
@@ -3894,14 +4281,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (BrowserImageDropService.HasImageData(e.Data))
         {
             LogBrowserImageImportWarn($"Source=BrowserDragUnsupportedImage Data={BrowserImageDropService.DescribeDataObject(e.Data)}");
-            ShowStatusMessage("画像ドロップ取り込み失敗: このブラウザの画像ドロップ形式には未対応です。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.imageDropUnsupportedBrowserFormat"), "画像ドロップ取り込み失敗: このブラウザの画像ドロップ形式には未対応です。");
             return;
         }
 
         if (BrowserDropUrlResolverService.HasPotentialUrlData(e.Data))
         {
             LogBrowserImageImportWarn($"Source=BrowserDropUrlUnresolved Data={BrowserImageDropService.DescribeDataObject(e.Data)}");
-            ShowStatusMessage("画像ドロップ取り込み失敗: 画像URLを特定できませんでした。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.imageDropUrlMissing"), "画像ドロップ取り込み失敗: 画像URLを特定できませんでした。");
         }
         RefreshBrowserStatusSummary();
     }
@@ -4156,7 +4543,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             {
                 foreach (BrowserTabListTabSnapshot tab in category.Tabs)
                 {
-                    string tabTitle = string.IsNullOrWhiteSpace(tab.Title) ? "新しいタブ" : tab.Title;
+                    string tabTitle = string.IsNullOrWhiteSpace(tab.Title) ? UiText.Get("mainForm.menu.newTab") : tab.Title;
                     if (tab.IsLocked)
                     {
                         tabTitle = "■ " + tabTitle;
@@ -4188,7 +4575,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
             else
             {
-                ToolStripMenuItem emptyItem = new ToolStripMenuItem("(空のカテゴリ)") { Enabled = false };
+                ToolStripMenuItem emptyItem = new ToolStripMenuItem(UiText.Get("mainForm.menu.emptyCategory")) { Enabled = false };
                 categoryMenuItem.DropDownItems.Add(emptyItem);
             }
 
@@ -4256,6 +4643,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                         Math.Abs(e.Y - _dragStartPoint.Y) > SystemInformation.DragSize.Height;
         if (exceeded)
         {
+            if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+            {
+                return;
+            }
+
             if (e.Button == MouseButtons.Right && _browserRightInteractionState != BrowserRightInteractionState.FileDragTracking)
             {
                 return;
@@ -4318,7 +4710,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 if (mayPrepareArchive)
                 {
                     browserPanel.Cursor = Cursors.WaitCursor;
-                    ShowStatusMessage("ドラッグ用ZIPを作成中...");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.dragZipCreating"), "ドラッグ用ZIPを作成中...");
                     statusStrip.Update();
                 }
 
@@ -4378,8 +4770,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                         zipSizeBytes: diagnosticZipSizeBytes,
                         reason: "failure");
                     dragDiagnostics?.Flush();
-                    MessageBox.Show(this, errorMessage, "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    ShowStatusMessage("ドラッグ用ZIPの作成に失敗しました。");
+                    MessageBox.Show(this, errorMessage, UiText.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.dragZipCreateFailed"), "ドラッグ用ZIPの作成に失敗しました。");
                     return;
                 }
                 if (preparation.FileDropPaths.Count == 0)
@@ -4466,10 +4858,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     MessageBox.Show(
                         this,
                         $"ドラッグ用ZIPの作成に失敗しました:\n{exception.Message}",
-                        "エラー",
+                        UiText.Get("common.error"),
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
-                    ShowStatusMessage("ドラッグ用ZIPの作成に失敗しました。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.dragZipCreateFailed"), "ドラッグ用ZIPの作成に失敗しました。");
                 }
             }
             finally
@@ -4724,21 +5116,25 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         if (!TryResolveMouseGestureCommandId(gesture, out string commandId))
         {
-            ShowStatusMessage($"ジェスチャー未割り当て: {gesture}");
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.gestureUnassigned", gesture), $"ジェスチャー未割り当て: {gesture}");
             return true;
         }
 
         if (string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            ShowStatusMessage($"ジェスチャー無効: {gesture}");
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.gestureDisabled", gesture), $"ジェスチャー無効: {gesture}");
             return true;
         }
 
         string commandName = ResolveMouseGestureCommandDisplayName(commandId);
         bool executed = ExecuteCommandFromUi(commandId, CommandScope.Browser, $"MouseGesture:{gesture}");
-        ShowStatusMessage(executed
-            ? $"ジェスチャー実行: {gesture} / {commandName}"
-            : $"ジェスチャー未実行: {gesture} / {commandName}");
+        ShowLocalizedStatusMessage(
+            executed
+                ? UiText.Format("mainForm.status.gestureExecuted", gesture, commandName)
+                : UiText.Format("mainForm.status.gestureNotExecuted", gesture, commandName),
+            executed
+                ? $"ジェスチャー実行: {gesture} / {commandName}"
+                : $"ジェスチャー未実行: {gesture} / {commandName}");
         return executed;
     }
     private void ShowMouseGestureInputStatus(string gesture)
@@ -4750,17 +5146,20 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         if (!TryResolveMouseGestureCommandId(gesture, out string commandId))
         {
-            ShowStatusMessage($"ジェスチャー入力中: {gesture} / 割り当て: 未割り当て");
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.gestureTrackingUnassigned", gesture), $"ジェスチャー入力中: {gesture} / 割り当て: 未割り当て");
             return;
         }
 
         if (string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            ShowStatusMessage($"ジェスチャー入力中: {gesture} / 割り当て: 無効");
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.gestureTrackingDisabled", gesture), $"ジェスチャー入力中: {gesture} / 割り当て: 無効");
             return;
         }
 
-        ShowStatusMessage($"ジェスチャー入力中: {gesture} / 割り当て: {ResolveMouseGestureCommandDisplayName(commandId)}");
+        string commandDisplayName = ResolveMouseGestureCommandDisplayName(commandId);
+        ShowLocalizedStatusMessage(
+            UiText.Format("mainForm.status.gestureTrackingAssigned", gesture, commandDisplayName),
+            $"ジェスチャー入力中: {gesture} / 割り当て: {commandDisplayName}");
     }
     private string ResolveMouseGestureCommandDisplayName(string commandId)
     {
@@ -5068,9 +5467,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
 
         if (!string.Equals(commandId, CommandIds.BrowserNamePrefixJump, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(commandId, CommandIds.BrowserIncrementalSearch, StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(commandId, CommandIds.FileOperationCancel, StringComparison.OrdinalIgnoreCase))
         {
-            ClearBrowserNamePrefixJump();
+            ClearBrowserIncrementalSearch();
         }
 
         bool applied = ApplyCommandApplicationResultWithFailure(commandResult, out effectFailureMessage);
@@ -5239,7 +5639,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             case BrowserDerivedTabNavigationInteractionRequest derivedNavigation:
                 if (!string.IsNullOrWhiteSpace(derivedNavigation.PreInteractionMessage))
                 {
-                    ShowStatusMessage(derivedNavigation.PreInteractionMessage);
+                    ShowLocalizedStatusMessage(
+                        UiText.Get("commandapplication.effect.browser_locked_root_missing"),
+                        derivedNavigation.PreInteractionMessage);
                 }
                 return new BrowserDerivedTabNavigationInteractionResponse(
                     ShowBrowserDerivedTabNavigationConfirmation());
@@ -5249,13 +5651,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     ? MessageBox.Show(
                         this,
                         BuildMarkSlotImportConfirmationMessage(slotNumber, importedSlot),
-                        "マークスロットインポート確認",
+                        UiText.Get("mainForm.dialog.markSlotImportConfirmTitle"),
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Question) == DialogResult.Yes
                     : MessageBox.Show(
                         this,
-                        "このバックアップを全スロットへインポートします。現在の全スロット内容を置き換えます。\n現在タブのマークは自動変更しません。よろしいですか？",
-                        "全マークスロットインポート確認",
+                        UiText.Get("mainForm.dialog.markSlotsImportAllConfirm"),
+                        UiText.Get("mainForm.dialog.markSlotsImportAllConfirmTitle"),
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Warning) == DialogResult.Yes;
                 return new BrowserMarkSlotImportInteractionResponse(accepted);
@@ -5263,8 +5665,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             case TextViewerSearchCommandInteractionRequest textViewerSearch:
             {
                 string? query = SimpleInputDialog.ShowNullable(
-                    "検索:",
-                    textViewerSearch.Context.IsLargeFile ? "LargeText 検索 (Ctrl+F)" : "Viewer 検索 (Ctrl+F)",
+                    UiText.Get("mainForm.dialog.viewerSearchPrompt"),
+                    UiText.Get(textViewerSearch.Context.IsLargeFile
+                        ? "mainForm.dialog.largeTextSearchTitle"
+                        : "mainForm.dialog.viewerSearchTitle"),
                     textViewerSearch.Context.Query);
                 return new TextViewerSearchCommandInteractionResponse(query != null, query);
             }
@@ -5279,7 +5683,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     try
                     {
                         LogService.Info($"Archive contents loaded: {archive.ArchivePath} Entries={archive.Contents.Entries.Count}");
-                        ShowStatusMessage($"archive 内容一覧を表示します: {Path.GetFileName(archive.ArchivePath)}");
+                        string archiveName = Path.GetFileName(archive.ArchivePath);
+                        ShowLocalizedStatusMessage(
+                            UiText.Format("mainForm.status.archiveListingShown", archiveName),
+                            $"archive 内容一覧を表示します: {archiveName}");
                         using var dialog = new ArchiveListDialog(
                             archive.ArchivePath,
                             archive.Contents.Entries,
@@ -5310,7 +5717,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                                     Scope = CommandScope.ArchiveContents,
                                     Source = "ArchiveListDialog.TextPreview",
                                     ArchiveTextPreview = request
-                                }));
+                                }),
+                            quickAccessStore: _browserApplicationCoordinator.Workspace.QuickAccessSnapshot);
                         _activeArchiveListDialog = dialog;
                         dialog.ShowDialog(this);
                         return new ArchiveListCommandInteractionResponse(dialog.PendingExtractRequest);
@@ -5331,8 +5739,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             case CategoryRenameCommandInteractionRequest rename:
             {
                 string? displayName = SimpleInputDialog.ShowNullable(
-                    "カテゴリ名を入力してください。",
-                    "カテゴリ名変更",
+                    UiText.Get("mainForm.dialog.categoryRenamePrompt"),
+                    UiText.Get("browser.category.rename.title"),
                     rename.DisplayName);
                 return new CategoryRenameCommandInteractionResponse(
                     !string.IsNullOrWhiteSpace(displayName),
@@ -5345,9 +5753,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 {
                     groupId = BrowserTabGroupPickerDialog.Show(
                         this,
-                        tabGroup.Kind == BrowserTabGroupInteractionKind.Rename
-                            ? "名前を変更するグループを選択"
-                            : "タブをグループへ移動",
+                        UiText.Get(tabGroup.Kind == BrowserTabGroupInteractionKind.Rename
+                            ? "mainForm.dialog.tabGroupRenameSelectionTitle"
+                            : "mainForm.dialog.tabGroupMoveSelectionTitle"),
                         groups);
                     if (groupId == null)
                     {
@@ -5360,12 +5768,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     return new BrowserTabGroupCommandInteractionResponse(groupId != null, groupId);
                 }
 
-                string title = tabGroup.Kind == BrowserTabGroupInteractionKind.Create
-                    ? "タブグループを作成"
-                    : "タブグループ名変更";
-                string prompt = tabGroup.Kind == BrowserTabGroupInteractionKind.Create
-                    ? "グループ名を入力してください。"
-                    : "新しいグループ名を入力してください。";
+                string title = UiText.Get(tabGroup.Kind == BrowserTabGroupInteractionKind.Create
+                    ? "mainForm.dialog.tabGroupCreateTitle"
+                    : "mainForm.dialog.tabGroupRenameTitle");
+                string prompt = UiText.Get(tabGroup.Kind == BrowserTabGroupInteractionKind.Create
+                    ? "mainForm.dialog.tabGroupCreatePrompt"
+                    : "mainForm.dialog.tabGroupRenamePrompt");
                 string? initialDisplayName = tabGroup.DisplayName
                     ?? tabGroup.Groups?.FirstOrDefault(group => group.Id == groupId)?.DisplayName;
                 string? displayName = SimpleInputDialog.ShowNullable(prompt, title, initialDisplayName ?? string.Empty);
@@ -5377,16 +5785,16 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             case CategoryDeleteCommandInteractionRequest delete:
                 return new CategoryDeleteCommandInteractionResponse(
                     MessageBox.Show(
-                        $"カテゴリ '{delete.DisplayName}' を削除します。よろしいですか？",
-                        "カテゴリ削除",
+                        UiText.Format("mainForm.dialog.categoryDeleteConfirm", delete.DisplayName),
+                        UiText.Get("mainForm.dialog.categoryDeleteTitle"),
                         MessageBoxButtons.OKCancel,
                         MessageBoxIcon.Warning,
                         MessageBoxDefaultButton.Button2) == DialogResult.OK);
             case TabCloseCategoryRemovalInteractionRequest tabClose:
                 return new TabCloseCategoryRemovalInteractionResponse(
                     MessageBox.Show(
-                        $"このタブを閉じると、カテゴリ「{tabClose.DisplayName}」も削除されます。\nカテゴリごと削除しますか？",
-                        "タブを閉じる",
+                        UiText.Format("mainForm.dialog.closeTabDeletesCategory", tabClose.DisplayName),
+                        UiText.Get("mainForm.dialog.closeTabTitle"),
                         MessageBoxButtons.OKCancel,
                         MessageBoxIcon.Warning,
                         MessageBoxDefaultButton.Button2) == DialogResult.OK);
@@ -5394,8 +5802,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 return new WorkspaceSnapshotOverwriteInteractionResponse(
                     MessageBox.Show(
                         overwrite.Command.Owner ?? this,
-                        $"同名のスナップショットがすでにあります。上書きしますか？\n\n{overwrite.Command.Name}",
-                        "Workspace スナップショット保存",
+                        UiText.Format("mainForm.dialog.snapshotOverwriteConfirm", overwrite.Command.Name),
+                        UiText.Get("mainForm.dialog.snapshotSaveTitle"),
                         MessageBoxButtons.OKCancel,
                         MessageBoxIcon.Warning,
                         MessageBoxDefaultButton.Button2) == DialogResult.OK);
@@ -5450,8 +5858,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         return MessageBox.Show(
             this,
-            $"{directoryCount}件のディレクトリを新しいタブで開きますか？",
-            $"複数ディレクトリを開く（{threshold}件以上）",
+            UiText.Format("mainForm.dialog.openMultipleDirectoriesConfirm", directoryCount),
+            UiText.Format("mainForm.dialog.openMultipleDirectoriesTitle", threshold),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2) == DialogResult.OK;
@@ -5506,7 +5914,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         ApplyDirectoryPostLoadEffects(completion.PostLoadEffects);
         UpdateMenuStripState();
-        ShowStatusMessage("カテゴリを切り替えました。");
+        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.categorySwitched"), "カテゴリを切り替えました。");
         return true;
     }
 
@@ -5585,6 +5993,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             scope,
             "Other",
             StringComparison.Ordinal)
+            ? UiText.Get("mainForm.status.otherTabsClosed")
+            : scope switch
+            {
+                "Left" => UiText.Get("mainForm.status.leftTabsClosed"),
+                "Right" => UiText.Get("mainForm.status.rightTabsClosed"),
+                _ => UiText.Get("mainForm.status.tabsClosed")
+            };
+        string classifierSource = string.Equals(scope, "Other", StringComparison.Ordinal)
             ? "このタブ以外を閉じました。"
             : scope switch
             {
@@ -5592,7 +6008,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 "Right" => "右側のタブを閉じました。",
                 _ => "タブを閉じました。"
             };
-        ShowStatusMessage(message);
+        ShowLocalizedStatusMessage(message, classifierSource);
         return true;
     }
 
@@ -5601,7 +6017,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         BrowserTabCloseDecision decision = execution.Decision;
         if (decision.Kind == BrowserTabCloseDecisionKind.Locked)
         {
-            ShowStatusMessage("固定タブは閉じられません。先に固定を解除してください。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.pinnedTabCannotClose"), "固定タブは閉じられません。先に固定を解除してください。");
             return false;
         }
 
@@ -5614,8 +6030,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
 
             DialogResult confirmation = MessageBox.Show(
-                $"このタブを閉じると、カテゴリ「{category.DisplayName}」も削除されます。\nカテゴリごと削除しますか？",
-                "タブを閉じる",
+                UiText.Format("mainForm.dialog.closeTabCategoryRemovalConfirm", category.DisplayName),
+                UiText.Get("mainForm.dialog.closeTabCategoryRemovalTitle"),
                 MessageBoxButtons.OKCancel,
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
@@ -5629,7 +6045,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         if (decision.Kind is BrowserTabCloseDecisionKind.LastTab or BrowserTabCloseDecisionKind.RequiresCategoryRemoval)
         {
-            ShowStatusMessage("最後のタブは閉じられません。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.lastTabCannotClose"), "最後のタブは閉じられません。");
             return false;
         }
 
@@ -5643,7 +6059,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             return false;
         }
-        ShowStatusMessage("タブを閉じました。");
+        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.tabClosed"), "タブを閉じました。");
         return true;
     }
 
@@ -5656,7 +6072,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             if (!transition.PersistenceSucceeded)
             {
                 MessageBox.Show(
-                    "QuickAccess を保存できませんでした。ストレージを確認してください。",
+                    UiText.Get("mainForm.status.quickAccessSaveFailed"),
                     "QuickAccess",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
@@ -5666,11 +6082,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             if (transition.PersistenceSucceeded)
             {
-                ShowStatusMessage("QuickAccess を更新しました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.quickAccessUpdated"), "QuickAccess を更新しました。");
                 return true;
             }
 
-            ShowStatusMessage("QuickAccess を保存できませんでした。ストレージを確認してください。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.quickAccessSaveFailed"), "QuickAccess を保存できませんでした。ストレージを確認してください。");
             return false;
         }
         if (string.IsNullOrWhiteSpace(transition.NavigationPath))
@@ -5688,7 +6104,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             {
                 MessageBox.Show(
                     $"指定されたパスが見つかりません: {transition.NavigationPath}",
-                    "エラー",
+                    UiText.Get("common.error"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
                 return false;
@@ -5710,7 +6126,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(ex.Message, UiText.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
     }
@@ -5725,7 +6141,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             MessageBox.Show(
                 pathEntry.StatusMessage,
-                "エラー",
+                UiText.Get("common.error"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
             return false;
@@ -5737,7 +6153,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         if (effect.DirectoryNavigation is not { } navigation)
         {
-            ShowStatusMessage("指定したファイルを選択できませんでした。", 2000);
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.fileSelectionFailed"), "指定したファイルを選択できませんでした。", 2000);
             return false;
         }
         if (navigation.Load is { Succeeded: true } load)
@@ -5749,7 +6165,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             ApplyDirectoryPostLoadEffects(navigation.PostLoadEffects);
             if (pathEntry.TargetKind == BrowserPathEntryTargetKind.File)
             {
-                ShowStatusMessage($"ファイルを選択しました: {Path.GetFileName(pathEntry.ResolvedPath)}", 2000);
+                string selectedName = Path.GetFileName(pathEntry.ResolvedPath);
+                ShowLocalizedStatusMessage(UiText.Format("mainForm.status.fileSelected", selectedName), $"ファイルを選択しました: {selectedName}", 2000);
             }
             return true;
         }
@@ -5774,7 +6191,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             return false;
         }
-        ShowStatusMessage($"カテゴリを削除しました: {categoryName}");
+        ShowLocalizedStatusMessage(UiText.Format("mainForm.status.categoryDeleted", categoryName), $"カテゴリを削除しました: {categoryName}");
         return true;
     }
 
@@ -5793,13 +6210,15 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 return effect.BrowserDragOutPreparation is not null;
             case CommandApplicationEffectKind.CursorNoOp:
                 return true;
+            case CommandApplicationEffectKind.InvokeShellContextMenu:
+                return InvokeActiveShellContextMenu(effect.ShellContextInvocation);
             case CommandApplicationEffectKind.BeginNamePrefixJump:
-                if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser || IsCurrentDirectoryBusy())
-                {
-                    return false;
-                }
-                _browserNamePrefixJumpSession.Begin();
-                ShowBrowserNamePrefixJumpStatus();
+                return effect.IncrementalSearch is { } beginSearch && ApplyIncrementalSearchEffect(beginSearch);
+            case CommandApplicationEffectKind.ApplyIncrementalSearch:
+                return effect.IncrementalSearch is { } searchExecution && ApplyIncrementalSearchEffect(searchExecution);
+            case CommandApplicationEffectKind.ApplyBrowserShiftRoutePriority:
+                ClearBrowserIncrementalSearch();
+                RefreshBrowserShiftRoutePriorityIndicator();
                 return true;
             case CommandApplicationEffectKind.ApplyDirectoryNavigation:
                 if (effect.DirectoryNavigation is not { } directoryNavigation)
@@ -5808,7 +6227,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 if (!string.IsNullOrWhiteSpace(effect.MessageValue))
                 {
-                    ShowStatusMessage(effect.MessageValue);
+                    ShowCommandApplicationStatus(effect.MessageValue, effect.PresentationMessageValue);
                 }
                 if (effect.BoolValue)
                 {
@@ -5861,58 +6280,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 return effect.ManualRefresh is { } manualRefresh &&
                     ApplyManualRefreshExecutionForCommandResult(manualRefresh, "現在ディレクトリを再読込しました。");
             case CommandApplicationEffectKind.ApplyCursorNavigation:
-                if (effect.CursorNavigation is not { } cursorNavigation)
-                {
-                    return false;
-                }
-                if (!IsCursorNavigationEffectCurrent(cursorNavigation))
-                {
-                    return false;
-                }
-                if (cursorNavigation.Load is { Succeeded: false, Error: { } cursorLoadError })
-                {
-                    NotifyDirectoryLoadFailure(cursorLoadError);
-                    return false;
-                }
-                if (!cursorNavigation.Cursor.Applied)
-                {
-                    return false;
-                }
-                bool cursorSelectionPathChanged;
-                if (cursorNavigation.Load is { Succeeded: true } cursorLoad)
-                {
-                    ApplyDirectoryLoadUiForCommandResult(cursorLoad, applySelectionChanged: _ => { });
-                    cursorSelectionPathChanged = SyncBrowserSelectionForCommandResult();
-                    ApplyDirectoryPostLoadEffects(cursorNavigation.PostLoadEffects);
-                }
-                else if (cursorNavigation.Load == null)
-                {
-                    cursorSelectionPathChanged = SyncBrowserSelectionForCommandResult();
-                }
-                else
-                {
-                    return false;
-                }
-                if (!IsCursorNavigationEffectCurrent(cursorNavigation))
-                {
-                    return false;
-                }
-                if (cursorSelectionPathChanged)
-                {
-                    RequestPreviewRefresh();
-                }
-                ListViewItem? cursorItem = GetCurrentBrowserItem();
-                string? focusTargetName = cursorItem == null ? null : GetItemFullName(cursorItem);
-                if (cursorNavigation.TargetTabId is Guid cursorTargetTabId)
-                {
-                    _browserTabWorkflowApplicationCoordinator.UpdateActiveTabCursorFocusForCurrentGeneration(
-                        cursorTargetTabId,
-                        cursorNavigation.TargetDirectoryNavigationGeneration,
-                        cursorNavigation.TargetDirectoryContentGeneration,
-                        cursorNavigation.Cursor.CurrentIndex,
-                        focusTargetName);
-                }
-                return true;
+                return effect.CursorNavigation is { } cursorNavigation && ApplyCursorNavigationEffect(cursorNavigation);
             case CommandApplicationEffectKind.ApplyBulkMarks:
                 if (effect.BulkMarks is not { } bulkMarks)
                 {
@@ -5946,7 +6314,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 bool created = ApplyBrowserTabSwitchResultForCommandResult(tabActivation);
                 if (created)
                 {
-                    ShowStatusMessage("新しいタブを作成しました。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.newTabCreated"), "新しいタブを作成しました。");
                 }
                 return created;
             case CommandApplicationEffectKind.ApplyTabCreationBatch:
@@ -5961,7 +6329,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                         return false;
                     }
                     RefreshBrowserTabHeaders();
-                    ShowStatusMessage("複数のディレクトリを開けなかったため、変更を取り消しました。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.multipleDirectoriesOpenRolledBack"), "複数のディレクトリを開けなかったため、変更を取り消しました。");
                     return false;
                 }
                 RefreshBrowserTabHeaders();
@@ -5973,7 +6341,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                         return false;
                     }
                 }
-                ShowStatusMessage("複数のディレクトリを新しいタブで開きました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.multipleDirectoriesOpenedInTabs"), "複数のディレクトリを新しいタブで開きました。");
                 return true;
             case CommandApplicationEffectKind.ApplyTabBatchHistory:
                 if (effect.TabBatchHistory is not { } history)
@@ -5992,13 +6360,22 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 {
                     if (!string.IsNullOrWhiteSpace(history.Reason))
                     {
-                        ShowStatusMessage(history.Reason);
+                        ShowTabHistoryMessage(history.Reason);
                     }
                     return false;
                 }
-                ShowStatusMessage(history.Kind == BrowserTabBatchHistoryExecutionKind.Redone
-                    ? "やり直しました。"
-                    : history.Reason ?? "元に戻しました。");
+                if (history.Kind == BrowserTabBatchHistoryExecutionKind.Redone)
+                {
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.tabBatch.redone"), "やり直しました。");
+                }
+                else if (!string.IsNullOrWhiteSpace(history.Reason))
+                {
+                    ShowTabHistoryMessage(history.Reason);
+                }
+                else
+                {
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.tabBatch.undone"), "元に戻しました。");
+                }
                 return true;
             case CommandApplicationEffectKind.ApplyTabSwitch:
                 if (effect.BoolValue)
@@ -6111,7 +6488,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                             _integrationSeam?.ConfiguredEditorLaunchOverride);
                 if (!string.IsNullOrWhiteSpace(launch.Message))
                 {
-                    editorSession.View.SetActionStatus(launch.Message);
+                    editorSession.View.SetActionStatus(LocalizeConfiguredEditorMessage(launch.Message));
                 }
                 return true;
             }
@@ -6127,7 +6504,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 {
                     if (!string.IsNullOrWhiteSpace(tabHistory.Message))
                     {
-                        ShowStatusMessage(tabHistory.Message);
+                        ShowTabHistoryMessage(tabHistory.Message);
                     }
                     return false;
                 }
@@ -6145,7 +6522,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 {
                     if (effect.CategoryAdd is { Added: false })
                     {
-                        MessageBox.Show("同じ表示名のカテゴリがすでにあります。", "カテゴリ追加", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show(UiText.Get("browser.category.duplicateName"), UiText.Get("browser.category.add.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     return false;
                 }
@@ -6157,9 +6534,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 string displayName = categoryAdd.CategoryId is { } categoryId
                     ? FindBrowserTabCategoryDefinition(categoryId)?.DisplayName ?? effect.TextValue ?? string.Empty
                     : effect.TextValue ?? string.Empty;
-                ShowStatusMessage(string.IsNullOrWhiteSpace(displayName)
-                    ? "カテゴリを追加しました。"
-                    : $"カテゴリを追加しました: {displayName}");
+                ShowLocalizedStatusMessage(
+                    string.IsNullOrWhiteSpace(displayName)
+                        ? UiText.Get("browser.category.added")
+                        : UiText.Format("browser.category.addedWithName", displayName),
+                    string.IsNullOrWhiteSpace(displayName)
+                        ? "カテゴリを追加しました。"
+                        : $"カテゴリを追加しました: {displayName}");
                 return true;
             case CommandApplicationEffectKind.ApplyCategoryReorder:
                 if (effect.CategoryReorder is not { } categoryReorder || !categoryReorder.Applied)
@@ -6168,7 +6549,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 RefreshBrowserTabHeaders();
                 _lastBrowserTabHeaderSnapshotKey = null;
-                ShowStatusMessage(effect.TextValue ?? $"カテゴリを移動しました: {categoryReorder.DisplayName}");
+                string categoryMoveSource = effect.TextValue ?? $"カテゴリを移動しました: {categoryReorder.DisplayName}";
+                ShowCommandApplicationStatus(
+                    categoryMoveSource,
+                    effect.PresentationTextValue ?? (effect.TextValue is null
+                        ? UiText.Format("mainForm.status.categoryMoved", categoryReorder.DisplayName)
+                        : effect.TextValue));
                 return true;
             case CommandApplicationEffectKind.ApplyTabReorder:
                 RefreshBrowserTabHeaders();
@@ -6178,18 +6564,21 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 if (!string.IsNullOrWhiteSpace(effect.MessageValue))
                 {
-                    ShowStatusMessage(effect.MessageValue);
+                    ShowCommandApplicationStatus(effect.MessageValue, effect.PresentationMessageValue);
                 }
                 return true;
             case CommandApplicationEffectKind.ApplyTabLayout:
                 ApplyBrowserTabStripDisplaySettings();
                 RefreshBrowserTabHeaders();
                 UpdateMenuStripState();
-                ShowStatusMessage("タブ表示位置を切り替えました。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.tabDisplayPositionSwitched"), "タブ表示位置を切り替えました。");
                 return true;
             case CommandApplicationEffectKind.ApplyBrowserTabGroupMutation:
                 RefreshBrowserTabHeaders();
-                if (!string.IsNullOrWhiteSpace(effect.TextValue)) ShowStatusMessage(effect.TextValue);
+                if (!string.IsNullOrWhiteSpace(effect.TextValue))
+                {
+                    ShowCommandApplicationStatus(effect.TextValue, effect.PresentationTextValue);
+                }
                 return true;
             case CommandApplicationEffectKind.ApplyBrowserTabTreeDrop:
                 if (effect.BrowserTabTreeDrop is not { } treeDrop)
@@ -6202,18 +6591,48 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 if (treeDrop.MembershipChanged)
                 {
-                    ShowStatusMessage(!treeDrop.MembershipConfirmed
+                    string? treeDropSourceMessage = !treeDrop.MembershipConfirmed
                         ? "グループ所属の変更結果を確認できませんでした。タブ順は変更していません。"
                         : treeDrop.ReorderRequested && !treeDrop.ReorderApplied
                             ? "グループ所属を変更しましたが、タブ順の変更を完了できませんでした。"
-                            : effect.TextValue ?? string.Empty);
+                            : effect.TextValue;
+                    string? treeDropPresentationMessage = !treeDrop.MembershipConfirmed
+                        ? UiText.Get("commandapplication.effect.browser_group_drop_membership_unconfirmed")
+                        : treeDrop.ReorderRequested && !treeDrop.ReorderApplied
+                            ? UiText.Get("commandapplication.effect.browser_group_drop_reorder_failed")
+                            : effect.PresentationTextValue;
+                    ShowCommandApplicationStatus(treeDropSourceMessage, treeDropPresentationMessage);
                     return true;
                 }
                 if (treeDrop.ReorderAttempted && !treeDrop.ReorderApplied)
                 {
-                    ShowStatusMessage("タブの並び替えを完了できませんでした。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.tabReorderFailed"), "タブの並び替えを完了できませんでした。");
                 }
                 return treeDrop.ReorderApplied || treeDrop.ReorderAttempted;
+            case CommandApplicationEffectKind.ApplyBrowserTabCrossCategoryMove:
+                if (effect.BrowserTabCrossCategoryMove is not { Applied: true } crossCategoryMove)
+                {
+                    return false;
+                }
+                if (crossCategoryMove.FallbackSwitch is { } fallbackSwitch
+                    && !ApplyBrowserTabSwitchResultForCommandResult(fallbackSwitch))
+                {
+                    RefreshBrowserTabHeaders();
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.tabMovedSourceSwitchFailed"), "タブを移動しましたが、移動元の表示切替を完了できませんでした。");
+                    return true;
+                }
+                RefreshBrowserTabHeaders();
+                if (string.IsNullOrWhiteSpace(crossCategoryMove.FailureReason))
+                {
+                    ShowLocalizedStatusMessage(
+                        UiText.Get("commandapplication.effect.browser_cross_category_move_completed"),
+                        "タブを別カテゴリへ移動しました。");
+                }
+                else
+                {
+                    ShowCommandApplicationStatus(crossCategoryMove.FailureReason, effect.PresentationTextValue);
+                }
+                return true;
             case CommandApplicationEffectKind.ViewerCommandCompleted:
                 return true;
             case CommandApplicationEffectKind.ApplyTextViewerExit:
@@ -6228,7 +6647,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 ApplyMarkdownViewerMode((MarkdownViewerMode)effect.IntValue);
                 return true;
             case CommandApplicationEffectKind.CopyHashResultText:
-                return CopyTextToClipboardWithStatus(effect.TextValue, "CRC/SHA結果をコピーしました。", allowWhitespace: true);
+                return CopyTextToClipboardWithStatus(
+                    effect.TextValue,
+                    UiText.Get("commandapplication.effect.hash_result_copied"),
+                    "CRC/SHA結果をコピーしました。",
+                    allowWhitespace: true);
             case CommandApplicationEffectKind.ApplyTextViewerCopy:
                 if (effect.TextViewerRenderedSelectionCopy)
                 {
@@ -6239,7 +6662,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     try
                     {
                         markdownDocument.ExecCommand("Copy", false, string.Empty);
-                        if (!string.IsNullOrWhiteSpace(effect.MessageValue)) ShowStatusMessage(effect.MessageValue);
+                        if (!string.IsNullOrWhiteSpace(effect.MessageValue))
+                        {
+                            ShowCommandApplicationStatus(effect.MessageValue, effect.PresentationMessageValue);
+                        }
                         return true;
                     }
                     catch (Exception ex)
@@ -6271,38 +6697,48 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     }
                     if (!copied)
                     {
-                        ShowStatusMessage("コピーに失敗しました。");
+                        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.copyFailed"), "コピーに失敗しました。");
                         return false;
                     }
-                    ShowStatusMessage(string.IsNullOrWhiteSpace(effect.MessageValue)
+                    string copyStatusSource = string.IsNullOrWhiteSpace(effect.MessageValue)
                         ? "選択範囲をコピーしました。"
-                        : effect.MessageValue);
+                        : effect.MessageValue;
+                    ShowCommandApplicationStatus(
+                        copyStatusSource,
+                        effect.PresentationMessageValue ?? effect.PresentationTextValue ??
+                        (string.IsNullOrWhiteSpace(effect.MessageValue) ? UiText.Get("mainForm.status.selectionCopied") : null));
                     return true;
                 }
                 catch (Exception ex)
                 {
                     LogService.Error("[TextViewerCopy] Failed to copy selected text.", ex);
-                    ShowStatusMessage("コピーに失敗しました。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.copyFailed"), "コピーに失敗しました。");
                     return false;
                 }
             case CommandApplicationEffectKind.OpenTextViewerInExternalEditor:
                 if (!string.IsNullOrWhiteSpace(effect.MessageValue))
                 {
-                    ShowStatusMessage(effect.MessageValue);
+                    ShowCommandApplicationStatus(effect.MessageValue, effect.PresentationMessageValue);
                     return true;
                 }
                 if (string.IsNullOrWhiteSpace(effect.TextValue))
                 {
-                    ShowStatusMessage("表示中のsource fileを取得できませんでした。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.viewerSourceUnavailable"), "表示中のsource fileを取得できませんでした。");
                     return false;
                 }
                 ConfiguredEditorLaunchResult viewerEditorLaunch = ConfiguredEditorService.Open(
                     effect.TextValue,
                     _settingsCoordinator.Value.ExternalTools?.ExternalEditorPath,
                     _integrationSeam?.ConfiguredEditorLaunchOverride);
-                ShowStatusMessage(viewerEditorLaunch.Succeeded
+                string sourceOpenMessage = viewerEditorLaunch.Succeeded
                     ? viewerEditorLaunch.Message ?? "表示中のsourceを外部Editorでファイル単位に開きました。検索hit位置は送信していません。"
-                    : $"外部Editorでsourceを開けませんでした: {viewerEditorLaunch.Message}");
+                    : $"外部Editorでsourceを開けませんでした: {viewerEditorLaunch.Message}";
+                string displayedOpenMessage = viewerEditorLaunch.Succeeded
+                    ? LocalizeConfiguredEditorMessage(sourceOpenMessage)
+                    : UiText.Format(
+                        "mainForm.status.externalEditorSourceOpenFailed",
+                        LocalizeConfiguredEditorMessage(viewerEditorLaunch.Message ?? string.Empty));
+                ShowLocalizedStatusMessage(displayedOpenMessage, sourceOpenMessage);
                 return viewerEditorLaunch.Succeeded;
             case CommandApplicationEffectKind.ApplyTextViewerSearch:
                 if (effect.TextViewerSearch is not { } viewerSearch)
@@ -6312,15 +6748,19 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 if (viewerSearch.IsLargeFile)
                 {
                     ApplyViewerStatusLine();
-                    ShowStatusMessage(string.IsNullOrWhiteSpace(viewerSearch.Query)
-                        ? "検索キーワードをクリアしました。"
-                        : $"検索中: {viewerSearch.Query}");
+                    ShowLocalizedStatusMessage(
+                        string.IsNullOrWhiteSpace(viewerSearch.Query)
+                            ? UiText.Get("mainForm.status.viewerSearchCleared")
+                            : UiText.Format("mainForm.status.viewerSearchInProgress", viewerSearch.Query),
+                        string.IsNullOrWhiteSpace(viewerSearch.Query)
+                            ? "検索キーワードをクリアしました。"
+                            : $"検索中: {viewerSearch.Query}");
                     return true;
                 }
                 if (string.IsNullOrWhiteSpace(viewerSearch.Query))
                 {
                     ApplyViewerStatusLine();
-                    ShowStatusMessage("検索キーワードをクリアしました。");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.viewerSearchCleared"), "検索キーワードをクリアしました。");
                     return true;
                 }
                 if (viewerSearch.TextSearchResult is not { } textSearch)
@@ -6331,14 +6771,20 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 {
                     if (textSearch.Wrapped)
                     {
-                        ShowStatusMessage(viewerSearch.Backward ? "末尾から再検索しました" : "先頭から再検索しました");
+                        ShowLocalizedStatusMessage(
+                            UiText.Get(viewerSearch.Backward
+                                ? "mainForm.status.viewerSearchRestartedFromEnd"
+                                : "mainForm.status.viewerSearchRestartedFromStart"),
+                            viewerSearch.Backward ? "末尾から再検索しました" : "先頭から再検索しました");
                     }
                     viewerTextBox.Select(textSearch.Index, viewerSearch.Query.Length);
                     viewerTextBox.Focus();
                 }
                 else
                 {
-                    ShowStatusMessage($"一致する文字列が見つかりません: \"{viewerSearch.Query}\"");
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("mainForm.status.viewerSearchNoMatch", viewerSearch.Query),
+                        $"一致する文字列が見つかりません: \"{viewerSearch.Query}\"");
                 }
                 return true;
             case CommandApplicationEffectKind.ApplyTextViewerLargeSearchResult:
@@ -6370,7 +6816,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     return true;
                 }
                 ClearLargeFileSearchHit(largeFileState);
-                ShowStatusMessage($"一致する文字列が見つかりません: \"{effect.TextViewerSearch.Query}\"");
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("mainForm.status.viewerSearchNoMatch", effect.TextViewerSearch.Query),
+                        $"一致する文字列が見つかりません: \"{effect.TextViewerSearch.Query}\"");
                 return true;
             case CommandApplicationEffectKind.ApplyTextViewerNavigation:
                 if (effect.TextViewerNavigation is not { } navigationDecision)
@@ -6379,7 +6827,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 if (navigationDecision.PendingEndAfterIndex)
                 {
-                    ShowStatusMessage("インデックス完了後に末尾へ移動します...");
+                    ShowLocalizedStatusMessage(UiText.Get("mainForm.status.viewerSearchWaitingForIndex"), "インデックス完了後に末尾へ移動します...");
                 }
                 else if (navigationDecision.Handled)
                 {
@@ -6395,6 +6843,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     return false;
                 }
                 ExecuteBrowserOpenRequest(viewerOpenRequest);
+                return true;
+            case CommandApplicationEffectKind.AppendBrowserSelectionToMidPlayerPlaylist:
+                if (effect.Selection is not { Count: > 0 } playlistSelection) return false;
+                AddMidPlayerPlaylistPaths(playlistSelection.FullPaths.ToArray(), effect.BoolValue);
                 return true;
             case CommandApplicationEffectKind.ApplyBrowserMarkToggle:
                 if (effect.BrowserMarkExecution is { } markExecution && markExecution.Transition.Changed)
@@ -6412,6 +6864,11 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     }
                     RefreshMarkUi();
                     PrimeRecentMultiMarkIntent();
+                }
+                else if (effect.BrowserMarkExecution is { } pendingMarkExecution && pendingMarkExecution.PendingOfflineChanged)
+                {
+                    RefreshMarkUi();
+                    SaveWindowSettings();
                 }
                 if (effect.CursorNavigation is { } markCursor)
                 {
@@ -6451,13 +6908,6 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     return false;
                 }
                 return true;
-            case CommandApplicationEffectKind.LaunchExternalMediaPlayback:
-                if (string.IsNullOrWhiteSpace(effect.TextValue))
-                {
-                    return false;
-                }
-                LaunchMediaPlayback(effect.TextValue, effect.BoolValue);
-                return true;
             case CommandApplicationEffectKind.LaunchConfiguredExternalTool:
             {
                 if (effect.ExternalToolLaunch is not { } externalToolLaunch)
@@ -6469,10 +6919,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     externalToolLaunch.ExecutionContext);
                 if (error != null)
                 {
-                    MessageBox.Show(this, error, "外部ツール起動エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, error, UiText.Get("externalTool.launchError.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return false;
                 }
-                ShowStatusMessage($"外部ツールを起動しました: {externalToolLaunch.Definition.DisplayName}");
+                ShowLocalizedStatusMessage(
+                    UiText.Format("externalTool.launched", externalToolLaunch.Definition.DisplayName),
+                    $"外部ツールを起動しました: {externalToolLaunch.Definition.DisplayName}");
                 return true;
             }
             case CommandApplicationEffectKind.ConfirmExecuteTarget:
@@ -6495,7 +6947,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 if (!string.IsNullOrWhiteSpace(effect.MessageValue))
                 {
-                    ShowStatusMessage($"{effect.MessageValue} 関連付けで開きます。");
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("commandapplication.effect.archive_open_with_association", effect.MessageValue),
+                        $"{effect.MessageValue} 関連付けで開きます。");
                 }
                 return OpenPathWithShellAssociation(effect.TextValue);
             case CommandApplicationEffectKind.ApplyArchiveListNavigation:
@@ -6529,7 +6983,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 catch (Exception ex)
                 {
                     LogService.Error("7-Zip File Manager open failed.", ex);
-                    ShowStatusMessage("7-Zip File Manager を起動できませんでした。");
+                    ShowLocalizedStatusMessage(
+                        UiText.Get("mainForm.status.sevenZipFileManagerOpenFailed"),
+                        "7-Zip File Manager を起動できませんでした。");
                     return false;
                 }
             case CommandApplicationEffectKind.FileOperationStarted:
@@ -6557,11 +7013,15 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     if (failedPaths.Count > 0)
                     {
                         string failedNames = string.Join(", ", failedPaths.Select(Path.GetFileName));
-                        ShowStatusMessage($"既定アプリ起動: {launchedCount}件成功、{failedPaths.Count}件失敗 ({failedNames})");
+                        ShowLocalizedStatusMessage(
+                            UiText.Format("mainForm.status.defaultAppLaunchSummary", launchedCount, failedPaths.Count, failedNames),
+                            $"既定アプリ起動: {launchedCount}件成功、{failedPaths.Count}件失敗 ({failedNames})");
                     }
                     else
                     {
-                        ShowStatusMessage($"既定アプリで{launchedCount}件を開きました。");
+                        ShowLocalizedStatusMessage(
+                            UiText.Format("mainForm.status.defaultAppOpenSuccess", launchedCount),
+                            $"既定アプリで{launchedCount}件を開きました。");
                     }
                     return launchedCount > 0;
                 }
@@ -6585,7 +7045,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     catch (Exception ex)
                     {
                         LogService.Error($"ApplyDefaultOpen Explorer起動失敗: {ex.Message}");
-                        ShowStatusMessage("起動に失敗しました");
+                        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.explorerLaunchFailed"), "起動に失敗しました");
                         return false;
                     }
                 }
@@ -6625,9 +7085,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     return false;
                 }
                 RefreshBrowserTabHeaders();
-                ShowStatusMessage(tabLock.Transition.IsLocked
-                    ? "現在のタブを固定しました。"
-                    : "現在のタブ固定を解除しました。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get(tabLock.Transition.IsLocked
+                        ? "mainForm.status.tabLock.locked"
+                        : "mainForm.status.tabLock.unlocked"),
+                    tabLock.Transition.IsLocked
+                        ? "現在のタブを固定しました。"
+                        : "現在のタブ固定を解除しました。");
                 return true;
             case CommandApplicationEffectKind.ApplyTabReadOnly:
                 if (effect.TabReadOnly is not { } tabReadOnly || !tabReadOnly.Applied)
@@ -6639,9 +7103,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     return false;
                 }
                 RefreshBrowserTabHeaders();
-                ShowStatusMessage(tabReadOnly.Transition.IsReadOnly
-                    ? "現在のタブを ReadOnly にしました。"
-                    : "現在のタブの ReadOnly を解除しました。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get(tabReadOnly.Transition.IsReadOnly
+                        ? "mainForm.status.tabReadOnly.enabled"
+                        : "mainForm.status.tabReadOnly.disabled"),
+                    tabReadOnly.Transition.IsReadOnly
+                        ? "現在のタブを ReadOnly にしました。"
+                        : "現在のタブの ReadOnly を解除しました。");
                 return true;
             case CommandApplicationEffectKind.ApplyUnifiedFilter:
                 if (effect.UnifiedFilter is not { } unifiedFilter)
@@ -6683,7 +7151,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 RefreshBrowserTabHeaders();
                 ApplyBrowserTabSwitchResultForCommandResult(restoredSwitch);
-                ShowStatusMessage("Gesture: 閉じたタブを復元");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("browser.tab.restoreClosed.gestureCompleted"),
+                    "Gesture: 閉じたタブを復元");
                 return true;
             case CommandApplicationEffectKind.ApplyQuickAccess:
                 return effect.QuickAccess is { } quickAccess &&
@@ -6699,7 +7169,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     ShowStatusMessage(registration.Message);
                     return true;
                 }
-                MessageBox.Show(registration.Message, "QuickAccess", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(registration.Message, UiText.Get("quickAccess.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return false;
             case CommandApplicationEffectKind.ApplyLogdisk:
                 return ApplyCommandLogdiskResult(effect);
@@ -6713,8 +7183,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     if (rename.DuplicateName)
                     {
                         MessageBox.Show(
-                            "同じ表示名のカテゴリがすでにあります。",
-                            "カテゴリ名変更",
+                            UiText.Get("browser.category.duplicateName"),
+                            UiText.Get("browser.category.rename.title"),
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Information);
                     }
@@ -6722,7 +7192,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 RefreshBrowserTabHeaders();
                 FocusBrowserFileList();
-                ShowStatusMessage($"カテゴリ名を更新しました: {effect.TextValue}");
+                ShowLocalizedStatusMessage(
+                    UiText.Format("browser.category.renamed", effect.TextValue ?? string.Empty),
+                    $"カテゴリ名を更新しました: {effect.TextValue ?? string.Empty}");
                 return true;
             case CommandApplicationEffectKind.ApplyCategoryDelete:
                 if (effect.CategoryDelete is not { } categoryDelete || !categoryDelete.Removed)
@@ -6734,7 +7206,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 {
                     return false;
                 }
-                ShowStatusMessage($"カテゴリを削除しました: {effect.TextValue}");
+                ShowLocalizedStatusMessage(
+                    UiText.Format("mainForm.status.categoryDeleted", effect.TextValue ?? string.Empty),
+                    $"カテゴリを削除しました: {effect.TextValue}");
                 return true;
             case CommandApplicationEffectKind.ApplyTabCloseConfirmation:
                 return effect.TabCloseConfirmation is { } tabCloseConfirmation &&
@@ -6750,13 +7224,20 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     snapshotProjection.Clear();
                     snapshotProjection.AddRange(snapshotEntries);
                 }
-                ShowStatusMessage(effect.TextValue);
+                ShowCommandApplicationStatus(effect.TextValue, effect.PresentationTextValue);
                 return true;
             case CommandApplicationEffectKind.FileOperationCancellationRequested:
-                _fileOperationProgressDialog?.MarkCancelRequested();
+                if (_fileOperationApplicationCoordinator.HasActiveTransferTasks)
+                {
+                    _fileOperationApplicationCoordinator.RefreshTransferQueue(this);
+                }
+                else
+                {
+                    _fileOperationProgressDialog?.MarkCancelRequested();
+                }
                 if (!string.IsNullOrWhiteSpace(effect.TextValue))
                 {
-                    ShowStatusMessage(effect.TextValue);
+                    ShowCommandApplicationStatus(effect.TextValue, effect.PresentationTextValue);
                 }
                 return true;
             case CommandApplicationEffectKind.OpenCommandDialog:
@@ -6791,7 +7272,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 }
                 if (!string.IsNullOrWhiteSpace(effect.TextValue))
                 {
-                    ShowStatusMessage(effect.TextValue);
+                    ShowCommandApplicationStatus(
+                        effect.TextValue,
+                        effect.PresentationTextValue,
+                        effect.BoolValue ? StatusKind.Result : StatusKind.Error);
                 }
                 return effect.BoolValue;
             case CommandApplicationEffectKind.ApplyMarkSlotAction:
@@ -6833,7 +7317,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 RefreshBrowserTabHeaders();
                 if (!string.IsNullOrWhiteSpace(effect.MessageValue))
                 {
-                    ShowStatusMessage(effect.MessageValue);
+                    if (effect.BoolValue)
+                    {
+                        ShowCommandApplicationStatus(effect.MessageValue, effect.PresentationMessageValue, StatusKind.Result);
+                    }
+                    else
+                    {
+                        ShowCommandApplicationStatus(effect.MessageValue, effect.PresentationMessageValue);
+                    }
                 }
                 return true;
             case CommandApplicationEffectKind.ApplyBrowserMarkRangeAdd:
@@ -6903,6 +7394,27 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     ? (SettingsForm.InitialTab)effect.IntValue
                     : SettingsForm.InitialTab.Display);
                 return true;
+            case CommandApplicationEffectKind.OpenTransferQueue:
+                TransferQueueInitialSection? initialSection = Enum.IsDefined(typeof(TransferQueueInitialSection), effect.IntValue)
+                    ? (TransferQueueInitialSection)effect.IntValue
+                    : null;
+                ShowTransferQueueDialog(explicitRestore: true, initialSection: initialSection,
+                    selectedTaskId: effect.TransferQueueTaskId, openHistoryDetails: effect.BoolValue);
+                return true;
+            case CommandApplicationEffectKind.CancelTransferQueueTask:
+                return effect.TransferQueueTaskId is { } cancelTaskId
+                    && _fileOperationApplicationCoordinator.CancelTransferTask(
+                        cancelTaskId,
+                        this,
+                        effect.TransferQueueAttempt,
+                        requiresStopDecision: effect.BoolValue);
+            case CommandApplicationEffectKind.AbortTransferQueueTask:
+                return effect.TransferQueueTaskId is { } abortTaskId
+                    && effect.TransferQueueAttempt is { } abortAttempt
+                    && _fileOperationApplicationCoordinator.AbortTransferTask(abortTaskId, abortAttempt, this);
+            case CommandApplicationEffectKind.RetryTransferQueueTask:
+                return effect.TransferQueueTaskId is { } retryTaskId
+                    && _fileOperationApplicationCoordinator.RetryTransferTask(retryTaskId, this, effect.TransferQueueAttempt);
             case CommandApplicationEffectKind.ApplyBrowserToolbarVisibility:
                 UpdateBrowserToolbarVisibility();
                 return true;
@@ -6923,6 +7435,15 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 _settingsTransferTarget.HandleSettingsSaveResult(settingsSaveResult);
                 return true;
             case CommandApplicationEffectKind.CloseApplication:
+                if (_fileOperationApplicationCoordinator.RegisteredTransferDraftCount > 0
+                    && MessageBox.Show(this,
+                        $"未実行の転送登録 {_fileOperationApplicationCoordinator.RegisteredTransferDraftCount} 件は終了時に失われます。終了しますか？",
+                        "コピー・移動の確認",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning) != DialogResult.Yes)
+                {
+                    return false;
+                }
                 _closingFromExitCommand = true;
                 Close();
                 return true;
@@ -6942,8 +7463,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 if (string.IsNullOrWhiteSpace(effect.TextValue)) return false;
                 MessageBox.Show(
                     this,
-                    effect.TextValue,
-                    "Workspace スナップショット",
+                    effect.PresentationTextValue ?? effect.TextValue,
+                    UiText.Get("dialog.workspace_snapshot.title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
                 return true;
@@ -6951,8 +7472,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 if (string.IsNullOrWhiteSpace(effect.TextValue)) return false;
                 MessageBox.Show(
                     this,
-                    effect.TextValue,
-                    "Workspace スナップショット",
+                    effect.PresentationTextValue ?? effect.TextValue,
+                    UiText.Get("dialog.workspace_snapshot.title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
                 return true;
@@ -7039,8 +7560,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
             MessageBox.Show(
                 this,
-                $"成功: {operation.SuccessCount} 件 / 対象: {operation.TotalCount} 件{Environment.NewLine}{Environment.NewLine}{details}",
-                "MidFD管理ゴミ箱の一部失敗",
+                UiText.Format("managedTrash.partialFailure.message", operation.SuccessCount, operation.TotalCount, details),
+                UiText.Get("managedTrash.partialFailure.title"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
             return true;
@@ -7048,13 +7569,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
         string message = request.Action switch
         {
-            ManagedTrashCommandAction.RestoreSelected => $"{operation.SuccessCount} 件の項目を復元しました。",
-            ManagedTrashCommandAction.DeleteSelectedForever => $"{operation.SuccessCount} 件の項目を完全に削除しました。",
-            ManagedTrashCommandAction.Empty => "ゴミ箱を空にしました。",
-            ManagedTrashCommandAction.CleanMissing => $"{operation.SuccessCount} 件の欠損レコードを掃除しました。",
-            _ => "操作が完了しました。"
+            ManagedTrashCommandAction.RestoreSelected => UiText.Format("managedTrash.restored", operation.SuccessCount),
+            ManagedTrashCommandAction.DeleteSelectedForever => UiText.Format("managedTrash.deleted", operation.SuccessCount),
+            ManagedTrashCommandAction.Empty => UiText.Get("managedTrash.emptied"),
+            ManagedTrashCommandAction.CleanMissing => UiText.Format("managedTrash.missingCleaned", operation.SuccessCount),
+            _ => UiText.Get("common.operationCompleted")
         };
-        MessageBox.Show(this, message, "完了", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(this, message, UiText.Get("common.complete"), MessageBoxButtons.OK, MessageBoxIcon.Information);
         return true;
     }
 
@@ -7076,8 +7597,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             LogService.Error("[SystemInformation] Failed to open dialog.", ex);
             MessageBox.Show(
                 this,
-                $"情報画面を開けませんでした。\n{ex.GetType().Name}: {ex.Message}",
-                "情報",
+                UiText.Format("mainForm.dialog.systemInformationOpenFailed", ex.GetType().Name, ex.Message),
+                UiText.Get("common.information"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
@@ -7086,7 +7607,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser)
         {
-            ShowStatusMessage("Command Palette は Browser モードでのみ使用できます。");
+            ShowStatusMessage(UiText.Get("palette.browserOnly"));
             return;
         }
         bool allowUsage = _featureGate.IsEnabled(FeatureId.CommandPaletteUsage);
@@ -7117,8 +7638,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     {
                         MessageBox.Show(
                             this,
-                            "コマンド利用履歴を保存できませんでした。ストレージを確認してください。",
-                            "Command Palette",
+                            UiText.Get("mainForm.dialog.commandPaletteUsageSaveFailed"),
+                            UiText.Get("mainForm.dialog.commandPaletteTitle"),
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Error);
                     }
@@ -7147,6 +7668,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         => Services.CommandPaletteSearchContext.ResolveKeyBindingText(this, commandId);
     string ICommandPaletteLayerHost.GetCurrentBrowserPath() => _browserApplicationCoordinator.CurrentPath;
     bool ICommandPaletteLayerHost.IsFileOperationBusy => _fileOperationApplicationCoordinator.IsBusy;
+    bool ICommandPaletteLayerHost.CanQueueTransferRequests => _fileOperationApplicationCoordinator.CanAcceptTransferRequests;
+    bool ICommandPaletteLayerHost.HasActiveTransferTasks => _fileOperationApplicationCoordinator.HasActiveTransferTasks;
     QuickAccessStore ICommandPaletteLayerHost.GetQuickAccessStoreClone() => _browserApplicationCoordinator.Workspace.QuickAccessSnapshot.Clone();
     IReadOnlyList<string> ICommandPaletteLayerHost.GetBackHistorySnapshot() => _browserApplicationCoordinator.GetBackHistorySnapshot();
     IReadOnlyList<string> ICommandPaletteLayerHost.GetForwardHistorySnapshot() => _browserApplicationCoordinator.GetForwardHistorySnapshot();
@@ -7159,6 +7682,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     protected override void WndProc(ref Message m)
     {
+        if (TryHandleNativeContextMenuWindowMessage(ref m))
+        {
+            return;
+        }
         if (m.Msg == WM_WINDOWPOSCHANGING)
         {
             WINDOWPOS pos = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS))!;
@@ -7527,7 +8054,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (BrowserInputRouter.IsFocusedBrowserGestureOwned(
                 BrowserInputRouter.IsBrowserInputFocused(browserPanel),
                 keyData,
-                ResolveBrowserKeyCommandMap()))
+                ResolveBrowserRuntimeKeyCommandMap()))
         {
             return false;
         }
@@ -7591,7 +8118,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (BrowserInputRouter.IsFocusedBrowserGestureOwned(
                 BrowserInputRouter.IsBrowserInputFocused(browserPanel),
                 e.KeyData,
-                ResolveBrowserKeyCommandMap()))
+                ResolveBrowserRuntimeKeyCommandMap()))
         {
             return false;
         }
@@ -7725,7 +8252,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         browserPanel.Invalidate();
         string firstRow = _commandHintRows.Count > 0
-            ? $"{_commandHintRows[0].SlotLabel}:{_commandHintRows[0].Title}:{_commandHintRows[0].StatusText}"
+            ? $"{_commandHintRows[0].SlotLabel}:{_commandHintRows[0].Title}:{_commandHintRows[0].StatusSourceText}"
             : "<none>";
         LogAltHint($"ShowCommandHintOverlay After OverlayVisible={IsCommandHintOverlayVisible()} Preserve={preserveSelection} AfterSelected={_commandHintSelectedIndex} AfterScroll={_commandHintScrollIndex} Bounds={GetCommandHintOverlayBounds()} RowCount={_commandHintRows.Count} First={firstRow} BrowserContext={CanShowCommandHintOverlay()}");
     }
@@ -7771,7 +8298,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         ExternalToolAltHintRow selected = _commandHintRows[_commandHintSelectedIndex];
         if (!selected.IsLaunchable)
         {
-            ShowStatusMessage($"起動不可: {selected.StatusText}");
+            ShowLocalizedStatusMessage(
+                UiText.Format("mainForm.status.externalToolUnavailable", selected.StatusText),
+                $"起動不可: {selected.StatusSourceText}");
             return true;
         }
 
@@ -7858,14 +8387,16 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private static (string Line1, string Line2) BuildExternalToolAltContextLines(ExternalToolExecutionContext context)
     {
-        string currentDir = string.IsNullOrWhiteSpace(context.CurrentDirectory) ? "(currentDir 未設定)" : context.CurrentDirectory;
+        string currentDir = string.IsNullOrWhiteSpace(context.CurrentDirectory)
+            ? UiText.Get("mainForm.commandHint.currentDirectoryUnset")
+            : context.CurrentDirectory;
         string selected = string.IsNullOrWhiteSpace(context.SelectedPath)
-            ? "(selectedPath なし)"
+            ? UiText.Get("mainForm.commandHint.selectedPathNone")
             : (string.IsNullOrWhiteSpace(context.SelectedName) ? context.SelectedPath : $"{context.SelectedName} — {context.SelectedPath}");
-        string marked = context.MarkedPaths.Count == 0 ? "Marked: 0" : $"Marked: {context.MarkedPaths.Count}";
+        string marked = UiText.Format("mainForm.commandHint.markedCount", context.MarkedPaths.Count);
         return (
-            $"Target: {currentDir}",
-            $"Selected: {selected} / {marked} / Alt+英数字 = External tool namespace / Alt+F1〜F12 = Function layer"
+            UiText.Format("mainForm.commandHint.target", currentDir),
+            UiText.Format("mainForm.commandHint.selectedSummary", selected, marked)
         );
     }
     private static string BuildExternalToolAltStatus(
@@ -7925,6 +8456,20 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             return "実行ファイル不正";
         }
     }
+    private static string LocalizeExternalToolAltStatus(string sourceStatus) => sourceStatus switch
+    {
+        "無効" => UiText.Get("mainForm.externalTool.altStatus.disabled"),
+        "ID未設定" => UiText.Get("mainForm.externalTool.altStatus.idMissing"),
+        "スロット未設定" => UiText.Get("mainForm.externalTool.altStatus.slotMissing"),
+        "予約スロット" => UiText.Get("mainForm.externalTool.altStatus.reservedSlot"),
+        "重複" => UiText.Get("mainForm.externalTool.altStatus.duplicateSlot"),
+        "実行ファイル未設定" => UiText.Get("mainForm.externalTool.altStatus.executableMissing"),
+        "絶対パスではない" => UiText.Get("mainForm.externalTool.altStatus.notAbsolutePath"),
+        "実行ファイルなし" => UiText.Get("mainForm.externalTool.altStatus.fileNotFound"),
+        "実行ファイル不正" => UiText.Get("mainForm.externalTool.altStatus.invalidExecutable"),
+        "起動可" => UiText.Get("mainForm.externalTool.altStatus.launchable"),
+        _ => sourceStatus
+    };
     private bool TryResolveExternalToolByAltSlot(
         Keys keyData,
         out ExternalToolCommandDefinition? tool,
@@ -8031,14 +8576,16 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 ? (string.IsNullOrWhiteSpace(tool.Id) ? "(ID未設定)" : tool.Id)
                 : tool.DisplayName;
             string executableName = string.IsNullOrWhiteSpace(tool.ExecutablePath)
-                ? "(未設定)"
+                ? UiText.Get("mainForm.commandHint.executableUnset")
                 : Path.GetFileName(tool.ExecutablePath);
-            string status = BuildExternalToolAltStatus(tool, slotCounts, out string slotLabel, out bool isLaunchable);
+            string sourceStatus = BuildExternalToolAltStatus(tool, slotCounts, out string slotLabel, out bool isLaunchable);
+            string status = LocalizeExternalToolAltStatus(sourceStatus);
             rows.Add(new ExternalToolAltHintRow(
                 slotLabel,
                 displayName,
                 executableName,
                 status,
+                sourceStatus,
                 isLaunchable,
                 tool));
         }
@@ -8075,7 +8622,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private bool MarkPath(string path)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
             return false;
         }
@@ -8092,7 +8639,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private bool UnmarkPath(string path)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
             return false;
         }
@@ -8398,8 +8945,15 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             .ToList());
     }
     private MarkSlotActionResult DispatchMarkSlotAction(string commandId, CommandExecutionContext context)
+        => DispatchMarkSlotAction(commandId, context, out _);
+
+    private MarkSlotActionResult DispatchMarkSlotAction(
+        string commandId,
+        CommandExecutionContext context,
+        out string? presentationMessage)
     {
         _ = ExecuteCommandCore(commandId, context, out CommandApplicationResult result);
+        presentationMessage = result.Effect?.PresentationTextValue;
         return result.Effect?.MarkSlotAction
             ?? new MarkSlotActionResult(false, "マークスロット操作を実行できませんでした。");
     }
@@ -8455,7 +9009,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             aggregation.SourceCategoryName);
         string? displayName = SimpleInputDialog.ShowNullable(
             BuildScopedSlotSavePrompt(slotNumber, slot, aggregation),
-            "カテゴリ全マークをスロットへ保存",
+            UiText.Get("mainForm.dialog.markSlotSaveCategoryTitle"),
             defaultName);
         if (displayName == null)
         {
@@ -8507,7 +9061,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             aggregation.SourceCategoryName);
         string? displayName = SimpleInputDialog.ShowNullable(
             BuildScopedSlotSavePrompt(slotNumber, slot, aggregation),
-            "Workspace全マークをスロットへ保存",
+            UiText.Get("mainForm.dialog.markSlotSaveWorkspaceTitle"),
             defaultName);
         if (displayName == null)
         {
@@ -8540,10 +9094,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private MarkSlotActionResult RestoreMarksFromSlot(int slotNumber)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
-            const string busyMessage = "ファイル操作中はマークスロットを適用できません。";
-            ShowStatusMessage(busyMessage);
+            string busyMessage = UiText.Get("mainForm.status.markSlotApplyBlockedBusy");
+            ShowLocalizedStatusMessage(busyMessage, "ファイル操作中はマークスロットを適用できません。");
             return new MarkSlotActionResult(false, busyMessage);
         }
 
@@ -8621,6 +9175,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             ?? BrowserMarkSlotWorkflowApplicationCoordinator.BuildClipboardImportFailure(
                 "マークを変更できませんでした。",
                 repositoryRoot);
+        string? presentationMessage = commandResult.Effect?.PresentationTextValue;
         if (importResult is { IsSuccess: false })
         {
             LogService.Warn($"[MarkSlots] KdslResultImportFailed Reason={importResult.FailureReason} Valid={importResult.Paths.Count} Missing={importResult.MissingFileCount} Directory={importResult.DirectoryPathCount} Duplicate={importResult.DuplicatePathCount} Fatal={importResult.FatalCount} IgnoredEarlier={importResult.IgnoredEarlierResultCount}");
@@ -8631,7 +9186,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             {
                 LogService.Warn("[MarkSlots] KdslResultImportSkipped Reason=NoValidExistingFiles");
             }
-            return replacementResult;
+            return string.IsNullOrWhiteSpace(presentationMessage)
+                ? replacementResult
+                : replacementResult with { Message = presentationMessage };
         }
 
         LogService.Info($"[MarkSlots] KdslResultReplaced CurrentMark Count={replacementResult.Paths.Count} Missing={importResult?.MissingFileCount ?? replacementResult.MissingFileCount} Directory={importResult?.DirectoryPathCount ?? replacementResult.DirectoryPathCount} Duplicate={importResult?.DuplicatePathCount ?? replacementResult.DuplicatePathCount} Fatal={importResult?.FatalCount ?? 0} IgnoredEarlier={importResult?.IgnoredEarlierResultCount ?? replacementResult.IgnoredEarlierResultCount}");
@@ -8640,7 +9197,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private void ShowMarkSlotImportResult(MarkSlotClipboardActionResult result)
     {
-        if (!result.Success || result.Paths.Count == 0) return;
+        if (result.Success && result.Paths.Count == 0) return;
+        if (!result.Success && result.EntryDiagnostics is not { Count: > 0 }) return;
         if (_integrationSeam?.MarkSlotImportResultDialogOverride is { } dialogOverride)
         {
             dialogOverride(result);
@@ -8668,7 +9226,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private void OpenMarkSlotSetOperationDialog(int preferredSlotNumber)
     {
-        if (GuardFeatureDisabled(FeatureId.MarkSlotSetOperations, "標準機能（推奨）では MarkSlot 集合演算は無効です。"))
+        if (GuardFeatureDisabled(FeatureId.MarkSlotSetOperations, UiText.Get("mainForm.status.markSlotSetOperationDisabled"), "標準機能（推奨）では MarkSlot 集合演算は無効です。"))
         {
             return;
         }
@@ -8683,21 +9241,21 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private string ExportMarkSlot(int slotNumber)
     {
-        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, "標準機能（推奨）では MarkSlot エクスポートは無効です。"))
+        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, UiText.Get("mainForm.status.markSlotExportDisabled"), "標準機能（推奨）では MarkSlot エクスポートは無効です。"))
         {
-            return "標準機能（推奨）では MarkSlot エクスポートは無効です。";
+            return UiText.Get("mainForm.status.markSlotExportDisabled");
         }
         MarkSlotEntry slot = _browserMarkSlotWorkflowApplicationCoordinator.GetSlot(slotNumber);
         if (slot.Paths.Count == 0)
         {
-            const string emptyMessage = "空のマークスロットはエクスポートできません。";
-            ShowStatusMessage(emptyMessage);
+            string emptyMessage = UiText.Get("mainForm.status.emptyMarkSlotExport");
+            ShowLocalizedStatusMessage(emptyMessage, "空のマークスロットはエクスポートできません。");
             return emptyMessage;
         }
         using var dialog = new SaveFileDialog
         {
-            Title = $"マークスロット {slotNumber} をエクスポート",
-            Filter = "Mark Slot Export (*.json)|*.json|すべてのファイル (*.*)|*.*",
+            Title = UiText.Format("mainForm.dialog.markSlotExportTitle", slotNumber),
+            Filter = UiText.Get("mainForm.dialog.markSlotExportFilter"),
             DefaultExt = "json",
             AddExtension = true,
             OverwritePrompt = true,
@@ -8712,28 +9270,29 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Scope = CommandScope.Browser,
             Source = "MarkSlotDialog.Export",
             BrowserMarkSlotTransfer = new BrowserMarkSlotTransferCommandContext(dialog.FileName, slotNumber)
-        });
+        }, out string? presentationMessage);
         if (!exportResult.Success)
         {
-            MessageBox.Show(this, exportResult.Message, "マークスロットエクスポート", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            ShowStatusMessage(exportResult.Message);
+            string displayMessage = presentationMessage ?? exportResult.Message;
+            MessageBox.Show(this, displayMessage, UiText.Get("mainForm.dialog.markSlotExportResultTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ShowCommandApplicationStatus(exportResult.Message, presentationMessage, StatusKind.Error);
             return exportResult.Message;
         }
         string message = exportResult.Message;
         LogService.Info($"[MarkSlots] Exported Slot={slotNumber} File={dialog.FileName}");
-        ShowStatusMessage(message);
+        ShowCommandApplicationStatus(message, presentationMessage, StatusKind.Result);
         return message;
     }
     private string ImportMarkSlot(int slotNumber)
     {
-        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, "標準機能（推奨）では MarkSlot インポートは無効です。"))
+        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, UiText.Get("mainForm.status.markSlotImportDisabled"), "標準機能（推奨）では MarkSlot インポートは無効です。"))
         {
-            return "標準機能（推奨）では MarkSlot インポートは無効です。";
+            return UiText.Get("mainForm.status.markSlotImportDisabled");
         }
         using var dialog = new OpenFileDialog
         {
-            Title = $"マークスロット {slotNumber} へインポート",
-            Filter = "Mark Slot Export (*.json)|*.json|すべてのファイル (*.*)|*.*",
+            Title = UiText.Format("mainForm.dialog.markSlotImportTitle", slotNumber),
+            Filter = UiText.Get("mainForm.dialog.markSlotExportFilter"),
             CheckFileExists = true,
             Multiselect = false
         };
@@ -8756,28 +9315,30 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 ? string.Empty
                 : handled ? string.Empty : "マークスロットをインポートできませんでした。";
         }
+        string? presentationMessage = commandResult.Effect?.PresentationTextValue;
         if (!importResult.Success)
         {
-            MessageBox.Show(this, importResult.Message, "マークスロットインポート", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            ShowStatusMessage(importResult.Message);
+            string displayMessage = presentationMessage ?? importResult.Message;
+            MessageBox.Show(this, displayMessage, UiText.Get("mainForm.dialog.markSlotImportResultTitle"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowCommandApplicationStatus(importResult.Message, presentationMessage, StatusKind.Error);
             return importResult.Message;
         }
         string message = importResult.Message;
         MarkSlotEntry importedSlot = _browserMarkSlotWorkflowApplicationCoordinator.GetSlot(slotNumber);
         LogService.Info($"[MarkSlots] Imported Slot={slotNumber} File={dialog.FileName} Count={importedSlot.Paths.Count}");
-        ShowStatusMessage(message);
+        ShowCommandApplicationStatus(message, presentationMessage, StatusKind.Result);
         return message;
     }
     private string ExportAllMarkSlots()
     {
-        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, "標準機能（推奨）では MarkSlot 一括エクスポートは無効です。"))
+        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, UiText.Get("mainForm.status.markSlotsExportAllDisabled"), "標準機能（推奨）では MarkSlot 一括エクスポートは無効です。"))
         {
-            return "標準機能（推奨）では MarkSlot 一括エクスポートは無効です。";
+            return UiText.Get("mainForm.status.markSlotsExportAllDisabled");
         }
         using var dialog = new SaveFileDialog
         {
-            Title = "全マークスロットをエクスポート",
-            Filter = "Mark Slot Backup (*.json)|*.json|すべてのファイル (*.*)|*.*",
+            Title = UiText.Get("mainForm.dialog.markSlotsExportAllTitle"),
+            Filter = UiText.Get("mainForm.dialog.markSlotsExportAllFilter"),
             DefaultExt = "json",
             AddExtension = true,
             OverwritePrompt = true,
@@ -8792,28 +9353,29 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Scope = CommandScope.Browser,
             Source = "MarkSlotDialog.ExportAll",
             BrowserMarkSlotTransfer = new BrowserMarkSlotTransferCommandContext(dialog.FileName)
-        });
+        }, out string? presentationMessage);
         if (!exportResult.Success)
         {
-            MessageBox.Show(this, exportResult.Message, "全マークスロットエクスポート", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            ShowStatusMessage(exportResult.Message);
+            string displayMessage = presentationMessage ?? exportResult.Message;
+            MessageBox.Show(this, displayMessage, UiText.Get("mainForm.dialog.markSlotsExportAllResultTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ShowCommandApplicationStatus(exportResult.Message, presentationMessage, StatusKind.Error);
             return exportResult.Message;
         }
         string message = exportResult.Message;
         LogService.Info($"[MarkSlots] ExportedAllSlots File={dialog.FileName} SlotCount={MarkSlotCount}");
-        ShowStatusMessage(message);
+        ShowCommandApplicationStatus(message, presentationMessage, StatusKind.Result);
         return message;
     }
     private string ImportAllMarkSlots()
     {
-        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, "標準機能（推奨）では MarkSlot 一括インポートは無効です。"))
+        if (GuardFeatureDisabled(FeatureId.MarkSlotBackupTransfer, UiText.Get("mainForm.status.markSlotsImportAllDisabled"), "標準機能（推奨）では MarkSlot 一括インポートは無効です。"))
         {
-            return "標準機能（推奨）では MarkSlot 一括インポートは無効です。";
+            return UiText.Get("mainForm.status.markSlotsImportAllDisabled");
         }
         using var dialog = new OpenFileDialog
         {
-            Title = "全マークスロットをインポート",
-            Filter = "Mark Slot Backup (*.json)|*.json|すべてのファイル (*.*)|*.*",
+            Title = UiText.Get("mainForm.dialog.markSlotsImportAllTitle"),
+            Filter = UiText.Get("mainForm.dialog.markSlotsExportAllFilter"),
             CheckFileExists = true,
             Multiselect = false
         };
@@ -8836,36 +9398,38 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 ? string.Empty
                 : handled ? string.Empty : "全マークスロットをインポートできませんでした。";
         }
+        string? presentationMessage = commandResult.Effect?.PresentationTextValue;
         if (!importResult.Success)
         {
-            MessageBox.Show(this, importResult.Message, "全マークスロットインポート", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            ShowStatusMessage(importResult.Message);
+            string displayMessage = presentationMessage ?? importResult.Message;
+            MessageBox.Show(this, displayMessage, UiText.Get("mainForm.dialog.markSlotsImportAllResultTitle"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowCommandApplicationStatus(importResult.Message, presentationMessage, StatusKind.Error);
             return importResult.Message;
         }
         string message = importResult.Message;
         LogService.Info($"[MarkSlots] ImportedAllSlots File={dialog.FileName} SlotCount={MarkSlotCount}");
-        ShowStatusMessage(message);
+        ShowCommandApplicationStatus(message, presentationMessage, StatusKind.Result);
         return message;
     }
     private string ApplyMarkSlotSetOperationResultToCurrentTab(MarkSlotSetOperationPreviewResult preview)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
-            const string busyMessage = "ファイル操作中はマークを変更できません。";
-            ShowStatusMessage(busyMessage);
+            string busyMessage = UiText.Get("mainForm.status.markChangesBlockedBusy");
+            ShowLocalizedStatusMessage(busyMessage, "ファイル操作中はマークを変更できません。");
             return busyMessage;
         }
 
         if (preview.ResultCount <= 0)
         {
-            const string emptyMessage = "0件の演算結果は現在タブへ適用できません。";
-            ShowStatusMessage(emptyMessage);
+            string emptyMessage = UiText.Get("mainForm.status.markSetResultEmptyApply");
+            ShowLocalizedStatusMessage(emptyMessage, "0件の演算結果は現在タブへ適用できません。");
             return emptyMessage;
         }
         DialogResult result = MessageBox.Show(
             this,
-            $"演算結果 {preview.ResultCount} 件で現在タブのマークを置換します。よろしいですか？",
-            "現在タブへ適用確認",
+            UiText.Format("mainForm.dialog.markSetResultApplyConfirm", preview.ResultCount),
+            UiText.Get("mainForm.dialog.markSetResultApplyTitle"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question);
         if (result != DialogResult.Yes)
@@ -8893,10 +9457,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     }
     private string ToggleCurrentMarksFromDialog(IReadOnlyList<string> paths)
     {
-        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy))
+        if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation))
         {
-            const string busyMessage = "ファイル操作中はマークを変更できません。";
-            ShowStatusMessage(busyMessage);
+            string busyMessage = UiText.Get("mainForm.status.markChangesBlockedBusy");
+            ShowLocalizedStatusMessage(busyMessage, "ファイル操作中はマークを変更できません。");
             return busyMessage;
         }
 
@@ -8952,34 +9516,48 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         RefreshVisibleMarkColors();
         RefreshMarkUi();
         PrimeRecentMultiMarkIntent();
-        string message = BuildMarkToggleStatusMessage(markedCount, unmarkedCount, skippedCount);
+        string message = BuildMarkToggleStatusMessage(markedCount, unmarkedCount, skippedCount, out string sourceMessage);
         LogService.Info($"[MarkSlots] ToggledCurrentMarks On={markedCount} Off={unmarkedCount} Skipped={skippedCount}");
-        ShowStatusMessage(message);
+        ShowLocalizedStatusMessage(message, sourceMessage);
         return message;
     }
-    private static string BuildMarkToggleStatusMessage(int markedCount, int unmarkedCount, int skippedCount)
+    private static string BuildMarkToggleStatusMessage(
+        int markedCount,
+        int unmarkedCount,
+        int skippedCount,
+        out string sourceMessage)
     {
         string message;
+        string source;
         if (markedCount > 0 && unmarkedCount > 0)
         {
-            message = $"現在のマークを更新しました (ON {markedCount}件 / OFF {unmarkedCount}件)";
+            message = UiText.Format("mainForm.status.markToggle.updated", markedCount, unmarkedCount);
+            source = $"現在のマークを更新しました (ON {markedCount}件 / OFF {unmarkedCount}件)";
         }
         else if (markedCount > 0)
         {
             message = markedCount == 1
+                ? UiText.Get("mainForm.status.markToggle.markedOne")
+                : UiText.Format("mainForm.status.markToggle.markedMany", markedCount);
+            source = markedCount == 1
                 ? "現在のマークに 1 件付けました"
                 : $"現在のマークに {markedCount} 件付けました";
         }
         else
         {
             message = unmarkedCount == 1
+                ? UiText.Get("mainForm.status.markToggle.unmarkedOne")
+                : UiText.Format("mainForm.status.markToggle.unmarkedMany", unmarkedCount);
+            source = unmarkedCount == 1
                 ? "現在のマークから 1 件外しました"
                 : $"現在のマークから {unmarkedCount} 件外しました";
         }
         if (skippedCount > 0)
         {
-            message += $" ({skippedCount}件は見つからず)";
+            message = UiText.Format("mainForm.status.markToggle.skipped", message, skippedCount);
+            source += $" ({skippedCount}件は見つからず)";
         }
+        sourceMessage = source;
         return message;
     }
     private void NavigateToMarkedItemFromDialog(string fullPath)
@@ -9118,20 +9696,20 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             .ToList();
         if (resultPaths.Count == 0)
         {
-            const string emptyMessage = "0件の演算結果は保存できません。";
-            ShowStatusMessage(emptyMessage);
+            string emptyMessage = UiText.Get("mainForm.status.markSetResultEmptySave");
+            ShowLocalizedStatusMessage(emptyMessage, "0件の演算結果は保存できません。");
             return emptyMessage;
         }
         MarkSlotEntry targetSlot = _browserMarkSlotWorkflowApplicationCoordinator.GetSlot(request.TargetSlotNumber);
         string defaultName = BuildMarkSlotSetOperationDefaultName(request.SlotANumber, request.SlotBNumber, request.OperationKind);
         string? displayName = SimpleInputDialog.ShowNullable(
-            $"演算結果 {resultPaths.Count}件をスロット{request.TargetSlotNumber}へ保存します。{Environment.NewLine}表示名を入力してください。",
-            "スロット演算結果を保存",
+            UiText.Format("mainForm.dialog.markSetResultSavePrompt", resultPaths.Count, request.TargetSlotNumber),
+            UiText.Get("mainForm.dialog.markSetResultSaveTitle"),
             defaultName,
             new SimpleInputDialog.DisplayOptions(
-                SummaryText: "現在タブのマークは変更されません。保存後に反映したい場合は、保存先スロットを選択して復元してください。",
+                SummaryText: UiText.Get("mainForm.dialog.markSetResultSaveSummary"),
                 WarningText: BrowserMarkSlotWorkflowApplicationCoordinator.HasSavedState(targetSlot)
-                    ? $"スロット {request.TargetSlotNumber} は上書きされます。"
+                    ? UiText.Format("mainForm.dialog.markSlotOverwriteWarning", request.TargetSlotNumber)
                     : null));
         if (displayName == null)
         {
@@ -9139,8 +9717,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         }
         DialogResult confirm = MessageBox.Show(
             this,
-            $"演算結果 {resultPaths.Count}件をスロット{request.TargetSlotNumber}へ保存します。現在タブのマークは変更されません。よろしいですか？",
-            "スロット演算結果の保存確認",
+            UiText.Format("mainForm.dialog.markSetResultSaveConfirm", resultPaths.Count, request.TargetSlotNumber),
+            UiText.Get("mainForm.dialog.markSetResultSaveConfirmTitle"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes)
@@ -9167,19 +9745,17 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         string displayName = GetMarkSlotDisplayName(importedSlot);
         string sourceScopeLabel = GetMarkSlotSourceScopeLabel(importedSlot.SourceScope);
-        return
-            $"このファイルの Mark Slot をスロット{slotNumber}へインポートします。{Environment.NewLine}{Environment.NewLine}" +
-            $"インポート元: {displayName}{Environment.NewLine}" +
-            $"件数: {importedSlot.Paths.Count}件{Environment.NewLine}" +
-            $"保存元: {sourceScopeLabel}{Environment.NewLine}" +
-            "現在のスロット内容は上書きされます。{Environment.NewLine}" +
-            "復元は行いません。よろしいですか？{Environment.NewLine}{Environment.NewLine}" +
-            "インポート後に現在タブへ反映するには、スロットを選択して復元してください。";
+        return UiText.Format(
+            "mainForm.dialog.markSlotImportConfirm",
+            slotNumber,
+            displayName,
+            importedSlot.Paths.Count,
+            sourceScopeLabel);
     }
     private static string GetMarkSlotDisplayName(MarkSlotEntry slot)
     {
         return string.IsNullOrWhiteSpace(slot.DisplayName)
-            ? $"スロット {slot.SlotNumber}"
+            ? UiText.Format("mainForm.markSlot.defaultDisplayName", slot.SlotNumber)
             : slot.DisplayName.Trim();
     }
     private static string BuildMarkSlotSetOperationDefaultName(int slotANumber, int slotBNumber, string operationKind)
@@ -9189,7 +9765,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             operationKind);
     private static string BuildMarkSlotExportFileName(MarkSlotEntry slot)
     {
-        string safeDisplayName = BuildSafeMarkSlotFileNamePart(GetMarkSlotDisplayName(slot));
+        string fileNameDisplayName = string.IsNullOrWhiteSpace(slot.DisplayName)
+            ? $"スロット {slot.SlotNumber}"
+            : slot.DisplayName.Trim();
+        string safeDisplayName = BuildSafeMarkSlotFileNamePart(fileNameDisplayName);
         return $"MidFD-MarkSlot-{slot.SlotNumber}-{safeDisplayName}.json";
     }
     private static string BuildSafeMarkSlotFileNamePart(string value)
@@ -9237,12 +9816,39 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         return sourceScope switch
         {
-            MarkSlotSourceScopes.CurrentTab => "現在タブ",
-            MarkSlotSourceScopes.CurrentCategory => "現在カテゴリ",
-            MarkSlotSourceScopes.Workspace => "全Workspace",
-            MarkSlotSourceScopes.SlotSetOperation => "スロット演算",
-            _ => "不明 / Legacy"
+            MarkSlotSourceScopes.CurrentTab => UiText.Get("mainForm.markSlot.sourceScope.currentTab"),
+            MarkSlotSourceScopes.CurrentCategory => UiText.Get("mainForm.markSlot.sourceScope.currentCategory"),
+            MarkSlotSourceScopes.Workspace => UiText.Get("mainForm.markSlot.sourceScope.workspace"),
+            MarkSlotSourceScopes.SlotSetOperation => UiText.Get("mainForm.markSlot.sourceScope.setOperation"),
+            _ => UiText.Get("mainForm.markSlot.sourceScope.unknownLegacy")
         };
+    }
+
+    private async Task CancelTransferQueueAndCloseAsync()
+    {
+        try
+        {
+            await _fileOperationApplicationCoordinator.CancelTransfersForShutdownAsync(this).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error("Transfer queue shutdown failed.", ex);
+            ShowLocalizedStatusMessage(
+                UiText.Format("mainForm.status.fileOperationFinalizationFailed", ex.Message),
+                $"コピー・移動の終了処理に失敗しました: {ex.Message}");
+        }
+        finally
+        {
+            _waitingForTransferQueueShutdownToClose = false;
+        }
+
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        _closingFromExitCommand = true;
+        Close();
     }
     private static string GetMarkSlotSetOperationLabel(string operationKind)
         => BrowserMarkSlotWorkflowApplicationCoordinator.GetOperationLabel(operationKind);
@@ -9259,24 +9865,30 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private string BuildScopedSlotSavePrompt(int slotNumber, MarkSlotEntry slot, BrowserMarkSlotSaveAggregation aggregation)
     {
         string overwriteText = BrowserMarkSlotWorkflowApplicationCoordinator.HasSavedState(slot)
-            ? $"既存のスロット {slotNumber} を上書きします。{Environment.NewLine}"
+            ? UiText.Format("mainForm.dialog.markSlotOverwriteNotice", slotNumber) + Environment.NewLine
             : string.Empty;
         if (string.Equals(aggregation.SourceScope, MarkSlotSourceScopes.CurrentCategory, StringComparison.Ordinal))
         {
-            string categoryName = string.IsNullOrWhiteSpace(aggregation.SourceCategoryName) ? "既定" : aggregation.SourceCategoryName;
-            return
-                $"{overwriteText}現在カテゴリ「{categoryName}」の全タブのマークをスロット{slotNumber}へ保存します。{Environment.NewLine}" +
-                $"対象: {aggregation.TabCount}タブ / raw mark {aggregation.RawMarkCount}件{Environment.NewLine}" +
-                $"重複除去後: {aggregation.UniquePathCount} path{Environment.NewLine}" +
-                $"復元時は現在タブへ置換復元します。{Environment.NewLine}" +
-                "表示名を入力してください。";
+            string categoryName = string.IsNullOrWhiteSpace(aggregation.SourceCategoryName)
+                ? UiText.Get("mainForm.markSlot.defaultCategory")
+                : aggregation.SourceCategoryName;
+            return UiText.Format(
+                "mainForm.dialog.markSlotSaveCategoryPrompt",
+                overwriteText,
+                categoryName,
+                slotNumber,
+                aggregation.TabCount,
+                aggregation.RawMarkCount,
+                aggregation.UniquePathCount);
         }
-        return
-            $"{overwriteText}Workspace全体の全カテゴリ / 全タブのマークをスロット{slotNumber}へ保存します。{Environment.NewLine}" +
-            $"対象: {aggregation.CategoryCount}カテゴリ / {aggregation.TabCount}タブ / raw mark {aggregation.RawMarkCount}件{Environment.NewLine}" +
-            $"重複除去後: {aggregation.UniquePathCount} path{Environment.NewLine}" +
-            $"復元時は現在タブへ置換復元します。{Environment.NewLine}" +
-            "表示名を入力してください。";
+        return UiText.Format(
+            "mainForm.dialog.markSlotSaveWorkspacePrompt",
+            overwriteText,
+            slotNumber,
+            aggregation.CategoryCount,
+            aggregation.TabCount,
+            aggregation.RawMarkCount,
+            aggregation.UniquePathCount);
     }
     private void BeginPendingEscExitMarkPersistence(IReadOnlyList<string> markedPaths)
     {
@@ -9295,31 +9907,6 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         _browserApplicationCoordinator.SetPendingEscExitPersistedMarks(null);
         _isClosingFromEscExitPath = false;
     }
-    private void LaunchMediaPlayback(string fullPath, bool isAudio)
-    {
-        var launchResult = VideoPlaybackLaunchService.Launch(
-            fullPath,
-            _settingsCoordinator.Value.Preview?.VideoToolDirectory,
-            _settingsCoordinator.Value.Preview?.VideoPlaybackVolumePercent ?? 100,
-            0);
-        if (launchResult.Success)
-        {
-            string mediaType = isAudio ? "音声" : "動画";
-            if (launchResult.UsedFfplay)
-            {
-                ShowStatusMessage($"ffplay.exeで{mediaType}を外部再生しました。音量:{launchResult.AppliedVolumePercent}%");
-            }
-            else
-            {
-                ShowStatusMessage($"ffplay.exeが見つからないため、既定アプリで{mediaType}を開きました。");
-            }
-        }
-        else
-        {
-            MessageBox.Show(this, launchResult.ErrorMessage ?? "外部再生の起動に失敗しました。", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
     private void ScheduleImageViewerPrewarm()
     {
         if (_imageViewerPrewarmScheduled
@@ -9377,6 +9964,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         var preview = _settingsCoordinator.Value.Preview;
         string payload = System.Text.Json.JsonSerializer.Serialize(new
         {
+            resolvedUiLanguage = UiText.EffectiveLanguage,
             reuseOnUserClose = preview.ReuseImageViewer,
             initialFitLimitWidth = preview.InitialFitLimitWidth,
             initialFitLimitHeight = preview.InitialFitLimitHeight,
@@ -9521,14 +10109,18 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (closedCount == 0)
         {
             LogService.Warn($"[ImageViewerEscClose] Close command was not handled. source={source}");
-            ShowStatusMessage("画像ビューアを閉じられませんでした。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.viewerCloseFailed"), "画像ビューアを閉じられませんでした。");
             return true;
         }
 
         LogService.Info($"[ImageViewerEscClose] Closed {closedCount} image viewer(s). source={source}");
-        ShowStatusMessage(closedCount == 1
-            ? "画像ビューアを閉じました。"
-            : $"{closedCount} 個の画像ビューアを閉じました。");
+        ShowLocalizedStatusMessage(
+            closedCount == 1
+                ? UiText.Get("mainForm.status.viewerClosed")
+                : UiText.Format("mainForm.status.viewerClosedCount", closedCount),
+            closedCount == 1
+                ? "画像ビューアを閉じました。"
+                : $"{closedCount} 個の画像ビューアを閉じました。");
         return true;
     }
     private void OpenImageViewer(string path, MidFD.ViewerIpc.ViewerPresentationMode? presentationMode = null)
@@ -9580,7 +10172,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 if (!existing.SetPresentationMode(presentation.Mode, presentation.Generation))
                 {
                     _viewerWorkflowApplicationCoordinator.RejectMediaViewerPresentationMode(existing.InstanceId, presentation.Generation);
-                    ShowStatusMessage("ビューアへ表示モードを適用できませんでした。");
+                    ShowLocalizedStatusMessage(
+                        UiText.Get("mainForm.status.viewerPresentationApplyFailed"),
+                        "ビューアへ表示モードを適用できませんでした。");
                     return false;
                 }
             }
@@ -9609,7 +10203,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
             if (!loadAccepted)
             {
-                ShowStatusMessage("ビューアで画像を開けませんでした。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("mainForm.status.viewerImageOpenFailed"),
+                    "ビューアで画像を開けませんでした。");
                 return false;
             }
             if (needsMediaLoad)
@@ -9653,7 +10249,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             string error = $"画像・動画ビューアを初期化できませんでした。{Environment.NewLine}{startError}";
             LogService.Error(error);
-            MessageBox.Show(this, error, "画像ビューア起動エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, UiText.Format("viewer.launchFailed", startError), UiText.Get("viewer.launchError.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
 
@@ -9663,7 +10259,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             _viewerWorkflowApplicationCoordinator.RejectMediaViewerPresentationMode(viewer.InstanceId, initialPresentation.Generation);
             viewer.Close();
-            ShowStatusMessage("ビューアへ表示モードを適用できませんでした。");
+            ShowStatusMessage(UiText.Get("viewer.presentationMode.applyFailed"));
             return false;
         }
         LogService.Info($"[MidPlayerTiming] stage=viewer-start role=explicit session={viewer.InstanceId} state={viewer.State} visible={viewer.Visible}");
@@ -9711,7 +10307,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (request is not { } presentation) return;
         if (viewer.SetPresentationMode(presentation.Mode, presentation.Generation)) return;
         _viewerWorkflowApplicationCoordinator.RejectMediaViewerPresentationMode(viewer.InstanceId, presentation.Generation);
-        ShowStatusMessage("ビューアへ表示モードを適用できませんでした。");
+        ShowLocalizedStatusMessage(
+            UiText.Get("mainForm.status.viewerPresentationApplyFailed"),
+            "ビューアへ表示モードを適用できませんでした。");
     }
 
     private void HandleImageViewerLoadCompleted(ImageViewerSessionClient viewer, MidFD.ViewerIpc.ViewerIpcMessage message)
@@ -9905,6 +10503,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+
     private void HandleImageViewerVideoPlaybackStateChanged(
         ImageViewerSessionClient viewer,
         MidFD.ViewerIpc.ViewerIpcMessage message)
@@ -9951,7 +10552,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (!acknowledgement.Accepted)
         {
             LogService.Warn($"[MidPlayer.PresentationMode] apply-rejected viewer={viewer.InstanceId} generation={generation}");
-            ShowStatusMessage("ビューアへ再生モードを適用できませんでした。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.viewerPlaybackApplyFailed"),
+                "ビューアへ再生モードを適用できませんでした。");
             if (acknowledgement.SynchronizeBrowserSelection)
             {
                 SyncVisibleImageViewerToBrowserSelection(viewer);
@@ -9992,7 +10595,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             LogService.Warn(
                 $"[MidPlayer.PresentationMode] {outcome} viewer={viewer.InstanceId} command={request.CommandId}" +
                 (string.IsNullOrWhiteSpace(failure) ? string.Empty : $" detail={failure}"));
-            ShowStatusMessage("ビューアの再生モードを変更できませんでした。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.viewerPlaybackChangeFailed"),
+                "ビューアの再生モードを変更できませんでした。");
         }
     }
 
@@ -10100,57 +10705,78 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         _browserApplicationCoordinator.ClearRecentMultiMarkIntent();
     }
     internal static string BuildMultiMarkGuardMessage(string operationName, string currentName, int markedCount)
-        => $"現在はマーク済み項目が {markedCount} 件あります。\n" +
-           $"{operationName}する対象を選んでください。\n\n" +
-           $"現在行: {currentName}\n" +
-           $"マーク済み: {markedCount} 件";
+        => UiText.Format(
+            "mainForm.dialog.multiMarkGuardMessage",
+            markedCount,
+            GetLocalizedMultiMarkOperation(operationName),
+            currentName);
+
+    private static string GetLocalizedMultiMarkOperation(string operationName) => operationName switch
+    {
+        "削除" => UiText.Get("mainForm.multiMark.operation.delete"),
+        "コピー" => UiText.Get("mainForm.multiMark.operation.copy"),
+        "移動" => UiText.Get("mainForm.multiMark.operation.move"),
+        _ => operationName
+    };
+
     private MultiMarkGuardAction ShowMultiMarkGuardActionDialog(string operationName, string currentName, int markedCount)
     {
+        string localizedOperation = GetLocalizedMultiMarkOperation(operationName);
+        string currentOnlyText = UiText.Get("mainForm.dialog.multiMarkCurrentOnly");
+        string markedAllText = UiText.Format("mainForm.dialog.multiMarkAllMarked", markedCount);
+        string cancelText = UiText.Get("common.cancel");
+        int currentOnlyWidth = MeasureMultiMarkButtonWidth(currentOnlyText);
+        int markedAllWidth = MeasureMultiMarkButtonWidth(markedAllText);
+        int cancelWidth = MeasureMultiMarkButtonWidth(cancelText);
+        const int buttonGap = 10;
+        int buttonRowWidth = currentOnlyWidth + markedAllWidth + cancelWidth + (buttonGap * 2);
+        int clientWidth = Math.Max(470, buttonRowWidth + 32);
         using var dialog = new Form
         {
-            Text = $"マーク済み項目の{operationName}確認",
+            Text = UiText.Format("mainForm.dialog.markedItemsOperationTitle", localizedOperation),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = false,
             ShowInTaskbar = false,
-            ClientSize = new Size(470, 186)
+            ClientSize = new Size(clientWidth, 186)
         };
         var messageLabel = new Label
         {
             Left = 16,
             Top = 16,
-            Width = 438,
+            Width = clientWidth - 32,
             AutoSize = false,
             Text = BuildMultiMarkGuardMessage(operationName, currentName, markedCount)
         };
+        int buttonLeft = Math.Max(16, (clientWidth - buttonRowWidth) / 2);
         var currentOnlyButton = new Button
         {
-            Left = 16,
+            Left = buttonLeft,
             Top = 120,
-            Width = 120,
+            Width = currentOnlyWidth,
             Height = 30,
-            Text = "現在行だけ(&C)",
+            Text = currentOnlyText,
             UseMnemonic = true,
             TabIndex = 0
         };
         var markedAllButton = new Button
         {
-            Left = 146,
+            Left = currentOnlyButton.Right + buttonGap,
             Top = 120,
-            Width = 136,
+            Width = markedAllWidth,
             Height = 30,
-            Text = $"マーク済み{markedCount}件(&M)",
+            Text = markedAllText,
             UseMnemonic = true,
             TabIndex = 1
         };
         var cancelButton = new Button
         {
-            Left = 292,
+            Left = markedAllButton.Right + buttonGap,
             Top = 120,
-            Width = 104,
+            Width = cancelWidth,
             Height = 30,
-            Text = "キャンセル(&X)",
+            Text = cancelText,
             UseMnemonic = true,
             DialogResult = DialogResult.Cancel,
             TabIndex = 2
@@ -10186,6 +10812,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             ? result
             : MultiMarkGuardAction.Cancel;
     }
+
+    private static int MeasureMultiMarkButtonWidth(string text)
+        => Math.Max(104, TextRenderer.MeasureText(text, SystemFonts.MessageBoxFont).Width + 28);
     /// <summary>
     /// 現在のカーソル位置から下方（後方）へ走査し、「対象リスト(targetPaths)に含まれていない最初のファイル名」を取得する。
     /// Move や Delete 操作後のリロード時に、元のスクロール位置付近を自然に維持するためのヘルパー。
@@ -10235,7 +10864,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     internal static string FormatViewerEncodingStatus(PreviewKind kind, string encodingLabel)
         => kind == PreviewKind.Text
-            ? $"Enc:{encodingLabel} [L:文字コード]"
+            ? $"Enc:{encodingLabel} [L:{UiText.Get("dialog.viewer_encoding.label")}]"
             : $"Enc:{encodingLabel}";
 
     internal static string FormatViewerWrapStatus(PreviewKind kind, string wrapLabel)
@@ -10262,7 +10891,15 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             ViewerEncodingPreference.Utf8 => "UTF-8",
             ViewerEncodingPreference.ShiftJis => "Shift_JIS",
-            _ => "自動"
+            ViewerEncodingPreference.Utf16Le => "UTF-16 LE",
+            ViewerEncodingPreference.Utf16Be => "UTF-16 BE",
+            ViewerEncodingPreference.Windows1252 => "Windows-1252",
+            ViewerEncodingPreference.Windows1251 => "Windows-1251",
+            ViewerEncodingPreference.Gbk => "GBK",
+            ViewerEncodingPreference.Gb18030 => "GB18030",
+            ViewerEncodingPreference.Big5 => "Big5",
+            ViewerEncodingPreference.Cp949 => "CP949",
+            _ => UiText.Get("dialog.viewer_encoding.auto")
         };
     }
     private string GetViewerLineStatus()
@@ -10328,12 +10965,24 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         _fileOperationItemProgressState = state;
         if (!state.IsActive)
         {
-            CloseFileOperationProgressDialog();
+            ClearFileOperationItemProgressState();
             return;
         }
 
-        var dialog = EnsureFileOperationProgressDialog();
-        dialog.UpdateProgress(state, _fileOperationApplicationCoordinator.CancellationTokenSource?.IsCancellationRequested ?? false);
+        var dialog = EnsureFileOperationProgressFallbackForm(state);
+        bool cancelRequested = _fileOperationApplicationCoordinator.CancellationTokenSource?.IsCancellationRequested ?? false;
+        if (state.PackProgress is { } packProgress)
+        {
+            dialog?.UpdatePackProgress(packProgress, cancelRequested);
+        }
+        else if (state.OperationKind == FileOperationItemProgressKind.Pack)
+        {
+            dialog?.UpdatePackProgress(new PackProgress(PackProgressPhase.Preparing, state.CurrentFileName, null, 0, state.TotalItems), cancelRequested);
+        }
+        else
+        {
+            dialog?.UpdateProgress(state.CurrentItems, state.TotalItems, state.CurrentFileName, cancelRequested, state.IsIndeterminate);
+        }
         NormalizeStatusLabelLayout();
     }
     private void ClearFileOperationItemProgressState()
@@ -10341,25 +10990,91 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         _fileOperationItemProgressState = null;
         CloseFileOperationProgressDialog();
     }
-    private FileOperationProgressDialog EnsureFileOperationProgressDialog()
+    private FileOperationProgressFallbackForm? EnsureFileOperationProgressFallbackForm(FileOperationItemProgressState state)
     {
+        string defaultName = GetFileOperationProgressTitle(state.OperationKind);
+        string operation = state.OperationDisplayName ?? string.Empty;
+        (string? Title, string? Detail) undoRedo = operation.EndsWith("元に戻す", StringComparison.Ordinal)
+            ? ("元に戻しています", operation)
+            : operation.EndsWith("やり直す", StringComparison.Ordinal) || operation.EndsWith("やり直し", StringComparison.Ordinal)
+                ? ("やり直しています", operation) : (null, null);
         if (_fileOperationProgressDialog == null || _fileOperationProgressDialog.IsDisposed)
         {
-            _fileOperationProgressDialog = new FileOperationProgressDialog(
-                () => RequestActiveFileOperationCancel("FileOperationProgressDialog"),
+            _fileOperationProgressDialog = new FileOperationProgressFallbackForm(
+                defaultName,
+                state.TotalItems,
+                () => RequestActiveFileOperationCancel("FileOperationProgressFallbackForm"),
                 canCancel: _fileOperationApplicationCoordinator.CanCancel);
-            PositionFileOperationProgressDialog(_fileOperationProgressDialog);
-            _fileOperationProgressDialog.Show(this);
         }
-        else if (!_fileOperationProgressDialog.Visible)
+        _fileOperationProgressDialog.SetOperationPresentation(defaultName, undoRedo.Title, undoRedo.Detail);
+        if (!_fileOperationProgressDialog.Visible)
         {
             PositionFileOperationProgressDialog(_fileOperationProgressDialog);
             _fileOperationProgressDialog.Show(this);
         }
-
         return _fileOperationProgressDialog;
     }
-    private void PositionFileOperationProgressDialog(FileOperationProgressDialog dialog)
+
+    private static string GetFileOperationProgressTitle(FileOperationItemProgressKind kind) => kind switch
+    {
+        FileOperationItemProgressKind.Copy => "コピー",
+        FileOperationItemProgressKind.Move => "移動",
+        FileOperationItemProgressKind.Delete => "削除",
+        FileOperationItemProgressKind.Restore => "復元",
+        FileOperationItemProgressKind.Pack => "圧縮",
+        _ => "ファイル操作"
+    };
+
+    private void PostTransferQueueSnapshot(IReadOnlyList<TransferQueueTaskView> tasks)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+        if (!InvokeRequired)
+        {
+            ApplyTransferQueueSnapshot(tasks);
+            return;
+        }
+        bool post;
+        lock (_transferQueueUiPostSync)
+        {
+            _pendingTransferQueueUiSnapshot = tasks.ToArray();
+            post = !_transferQueueUiPostPending;
+            _transferQueueUiPostPending = true;
+        }
+        if (!post || !IsHandleCreated)
+        {
+            return;
+        }
+        try
+        {
+            BeginInvoke((Action)(() =>
+            {
+                IReadOnlyList<TransferQueueTaskView>? latest;
+                lock (_transferQueueUiPostSync)
+                {
+                    latest = _pendingTransferQueueUiSnapshot;
+                    _pendingTransferQueueUiSnapshot = null;
+                    _transferQueueUiPostPending = false;
+                }
+                if (latest is not null && !IsDisposed && !Disposing)
+                {
+                    ApplyTransferQueueSnapshot(latest);
+                }
+            }));
+        }
+        catch (InvalidOperationException)
+        {
+            lock (_transferQueueUiPostSync)
+            {
+                _pendingTransferQueueUiSnapshot = null;
+                _transferQueueUiPostPending = false;
+            }
+        }
+    }
+
+    private void PositionFileOperationProgressDialog(Form dialog)
     {
         Rectangle ownerClientBounds = RectangleToScreen(ClientRectangle);
         Rectangle workingArea = Screen.FromRectangle(ownerClientBounds).WorkingArea;
@@ -10469,11 +11184,13 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         ApplyHeaderStatusFontToControls(resolvedFont);
 
-        var headerMetrics = HeaderLayoutHelper.CalculateMetrics(resolvedFont, 4);
+        int separatorHeight = GetTargetHeaderSeparatorHeight();
+        var headerMetrics = HeaderLayoutHelper.CalculateMetrics(resolvedFont, 4, separatorHeight);
         titleHeaderPanel.Height = headerMetrics.TitleHeaderHeight;
         headerPanel.Height = headerMetrics.RowHeight;
         infoRow2Panel.Height = headerMetrics.RowHeight;
         infoRow4Panel.Height = headerMetrics.RowHeight;
+        sepAfterRow4.Height = separatorHeight;
         topPanel.Height = headerMetrics.TopPanelHeight;
 
         UpdateInfoPanel();
@@ -10486,6 +11203,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         topPanel.Invalidate();
         infoRow2Panel.Invalidate();
         infoRow4Panel.Invalidate();
+        sepAfterRow4.Invalidate();
         statusStrip.Invalidate();
 
         LogHeaderResponsiveDiag("Apply", reason, baseFont, resolvedFont);
@@ -10937,7 +11655,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 : _largeFileControl.GetVisibleText();
         if (string.IsNullOrEmpty(text))
         {
-            ShowStatusMessage("コピー対象がありません。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.copyTargetEmpty"), "コピー対象がありません。");
             return true;
         }
         try
@@ -10945,17 +11663,19 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Clipboard.SetText(text);
             if (hasSelection)
             {
-                ShowStatusMessage($"選択した {selectedLineCount:N0} 行をコピーしました。");
+                ShowLocalizedStatusMessage(
+                    UiText.Format("mainForm.status.selectedLinesCopied", selectedLineCount),
+                    $"選択した {selectedLineCount:N0} 行をコピーしました。");
             }
             else
             {
-                ShowStatusMessage("表示中の行をコピーしました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.visibleLineCopied"), "表示中の行をコピーしました。");
             }
         }
         catch (Exception ex)
         {
             LogService.Error($"[LargeTextCopy] Failed to copy visible text: {ex.Message}");
-            ShowStatusMessage("コピーに失敗しました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.copyFailed"), "コピーに失敗しました。");
         }
         return true;
     }
@@ -11010,7 +11730,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
             else
             {
-                ShowStatusMessage("大量コピーをキャンセルしました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.largeCopyCancelled"), "大量コピーをキャンセルしました。");
             }
             return true;
         }
@@ -11030,12 +11750,12 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Clipboard.SetText(selectedText);
             if (Clipboard.ContainsText())
             {
-                ShowStatusMessage("選択範囲をコピーしました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.selectionCopied"), "選択範囲をコピーしました。");
                 return true;
             }
             else
             {
-                ShowStatusMessage("コピーに失敗した可能性があります。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.copyMayHaveFailed"), "コピーに失敗した可能性があります。");
                 return false;
             }
         }
@@ -11046,7 +11766,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         catch (Exception ex)
         {
             LogService.Error($"[LargeTextCopy] Failed to copy character selection: {ex.Message}");
-            ShowStatusMessage("コピーに失敗しました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.copyFailed"), "コピーに失敗しました。");
             return false;
         }
     }
@@ -11069,7 +11789,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         return lineCount > LargeTextClipboardCopyMaxLines
             || estimatedBytes > LargeTextClipboardCopyMaxBytesEstimate;
     }
-    private sealed record LargeTextExportResult(
+    internal sealed record LargeTextExportResult(
         int ExpectedLineCount,
         int WrittenLineCount,
         int StartLine,
@@ -11095,18 +11815,59 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             $"estimatedBytes={estimatedBytes:N0}");
         using var dialog = new SaveFileDialog
         {
-            Title = "選択範囲を保存",
+            Title = UiText.Get("mainForm.dialog.saveSelectionTitle"),
             Filter = "Text file (*.txt)|*.txt|All files (*.*)|*.*",
-            FileName = $"large_text_selection_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
+            FileName = $"large_text_selection_{DateTime.Now:yyyyMMdd_HHmmss}.txt",
+            OverwritePrompt = false
         };
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
-            ShowStatusMessage("選択範囲の保存をキャンセルしました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.selectionSaveCancelled"), "選択範囲の保存をキャンセルしました。");
             return;
+        }
+        // Snapshot encoding and destination expectation explicitly at approval time (never rely on SaveFileDialog prompt alone).
+        var fixedSourceState = _viewerApplicationCoordinator.LargeFileState;
+        var fixedEncoding = fixedSourceState.DetectedEncoding
+            ?? _viewerWorkflowApplicationCoordinator.ResolveCurrentViewerEncoding();
+        string fullOutputPath = Path.GetFullPath(dialog.FileName);
+        ObjectProbeResult initialDestProbe = VerifiedFileSystemOperations.Probe(fullOutputPath);
+        if (initialDestProbe.Presence == ObjectPresence.Unknown)
+        {
+            MessageBox.Show(
+                $"保存先の状態を確認できないため保存を中止しました: {fullOutputPath}",
+                "LargeText 選択範囲保存",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return;
+        }
+        DestinationExpectation approvedDestination;
+        if (initialDestProbe.Presence == ObjectPresence.Present && initialDestProbe.Stamp is { } existingDestStamp)
+        {
+            if (MessageBox.Show(
+                    this,
+                    $"“{Path.GetFileName(fullOutputPath)}” は既に存在します。上書きしますか？",
+                    "LargeText 選択範囲保存",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.selectionSaveCancelled"), "選択範囲の保存をキャンセルしました。");
+                return;
+            }
+            approvedDestination = DestinationExpectation.ExpectExisting(fullOutputPath, existingDestStamp, replaceApproved: true);
+        }
+        else
+        {
+            approvedDestination = DestinationExpectation.ExpectMissing(fullOutputPath);
         }
         try
         {
-            var result = await WriteLargeTextCharacterSelectionToFileAsync(normalized, dialog.FileName, token);
+            var result = await WriteLargeTextCharacterSelectionToFileAsync(
+                fixedSourceState,
+                fixedEncoding,
+                normalized,
+                approvedDestination,
+                token);
             LogService.Info(
                 $"[LargeTextExport] Completed " +
                 $"expectedLines={result.ExpectedLineCount:N0} " +
@@ -11116,7 +11877,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 $"last='{result.LastWrittenLinePreview}'");
             if (result.WrittenLineCount != result.ExpectedLineCount)
             {
-                ShowStatusMessage("選択範囲の保存が途中で終了しました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.selectionSaveInterrupted"), "選択範囲の保存が途中で終了しました。");
                 MessageBox.Show(
                     $"選択範囲の保存行数が一致しません。\n\n" +
                     $"期待: {result.ExpectedLineCount:N0} 行\n" +
@@ -11127,29 +11888,33 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     MessageBoxIcon.Error);
                 return;
             }
-            ShowStatusMessage($"選択範囲を保存しました: {Path.GetFileName(dialog.FileName)}");
+            string savedName = Path.GetFileName(dialog.FileName);
+            ShowLocalizedStatusMessage(UiText.Format("mainForm.status.selectionSaved", savedName), $"選択範囲を保存しました: {savedName}");
         }
         catch (OperationCanceledException)
         {
-            ShowStatusMessage("選択範囲の保存を中断しました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.selectionSaveCancelled"), "選択範囲の保存を中断しました。");
         }
         catch (Exception ex)
         {
             LogService.Error($"[LargeTextCopy] Failed to export character selection: {ex.Message}");
-            ShowStatusMessage("選択範囲の保存に失敗しました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.selectionSaveFailed"), "選択範囲の保存に失敗しました。");
             MessageBox.Show(
-                $"選択範囲の保存に失敗しました。\n{ex.Message}",
+                UiText.Format("mainForm.dialog.selectionSaveFailed", ex.Message),
                 "LargeText 選択範囲保存",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
     }
-    private async Task<LargeTextExportResult> WriteLargeTextCharacterSelectionToFileAsync(
+    internal static async Task<LargeTextExportResult> WriteLargeTextCharacterSelectionToFileAsync(
+        Models.LargeFilePreviewState sourceState,
+        System.Text.Encoding fixedEncoding,
         Controls.LargeFilePreviewControl.CharacterSelectionRange normalized,
-        string outputPath,
-        CancellationToken token)
+        DestinationExpectation destExpectation,
+        CancellationToken token,
+        Action<int>? beforeRangeChunkRead = null)
     {
-        if (_viewerApplicationCoordinator.LargeFileState == null)
+        if (sourceState == null)
         {
             throw new InvalidOperationException("LargeText state is not available.");
         }
@@ -11164,68 +11929,180 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         int writtenLineCount = 0;
         string? firstPreview = null;
         string? lastPreview = null;
-        using var writer = new StreamWriter(
-            outputPath,
-            false,
-            _viewerApplicationCoordinator.LargeFileState.DetectedEncoding
-                ?? _viewerWorkflowApplicationCoordinator.ResolveCurrentViewerEncoding());
-        for (int line = startLine; line <= endLine; line += ChunkLines)
+        string fullOutputPath = Path.GetFullPath(destExpectation.Path);
+
+        // Capture the source length before pre-scan and any range reads.
+        VerifiedObjectStamp sourceStamp = VerifiedFileSystemOperations.CaptureRequired(sourceState.FilePath);
+        if (destExpectation.ExistingObject is { } existingDest
+            && existingDest.Snapshot.VolumeSerialNumber == sourceStamp.Snapshot.VolumeSerialNumber
+            && existingDest.Snapshot.FileIndex == sourceStamp.Snapshot.FileIndex)
         {
-            token.ThrowIfCancellationRequested();
-            int count = Math.Min(ChunkLines, endLine - line + 1);
-            var lines = await LargeFileLineReaderService.ReadLinesAsync(
-                _viewerApplicationCoordinator.LargeFileState,
-                line,
-                count,
-                _viewerWorkflowApplicationCoordinator.ResolveCurrentViewerEncoding(),
-                token);
-            if (lines.Count != count)
-            {
-                // ここで読み込み不足をエラーにする (インデックス未完了等のケースを救う)
-                throw new IOException(
-                    $"LargeText export read count mismatch. requestedStart={line}, requestedCount={count}, actualCount={lines.Count}, offsets={_viewerApplicationCoordinator.LargeFileState.LineOffsets.Count}, totalLines={_viewerApplicationCoordinator.LargeFileState.TotalLines}");
-            }
-            for (int i = 0; i < lines.Count; i++)
-            {
-                int absoluteLine = line + i;
-                string text = lines[i] ?? string.Empty;
-                int from = absoluteLine == startLine
-                    ? Math.Min(normalized.StartColumn, text.Length)
-                    : 0;
-                int to = absoluteLine == endLine
-                    ? Math.Min(normalized.EndColumn, text.Length)
-                    : text.Length;
-                if (to < from)
-                {
-                    (from, to) = (to, from);
-                }
-                string part = to > from
-                    ? text.Substring(from, to - from)
-                    : string.Empty;
-                if (firstPreview == null)
-                {
-                    firstPreview = part.Length > 80 ? part.Substring(0, 80) : part;
-                }
-                lastPreview = part.Length > 80 ? part.Substring(0, 80) : part;
-                if (part.Length > 0)
-                {
-                    await writer.WriteAsync(part.AsMemory(), token);
-                }
-                writtenLineCount++;
-                if (absoluteLine < endLine)
-                {
-                    await writer.WriteLineAsync();
-                }
-            }
+            throw new IOException($"保存元と保存先が同一ファイルのため上書きできません: {fullOutputPath}");
         }
-        await writer.FlushAsync(token);
-        return new LargeTextExportResult(
-            expectedLineCount,
-            writtenLineCount,
-            startLine,
-            endLine,
-            firstPreview,
-            lastPreview);
+
+        // A2: Run pre-scan OFF the UI thread; reject single lines >64 MiB before temp file creation or allocation.
+        const long MaxExportSingleLineBytes = 64L * 1024L * 1024L;
+        const long MaxExportChunkBytes = 32L * 1024L * 1024L;
+        await Task.Run(() =>
+        {
+            for (int lineIdx = startLine; lineIdx <= endLine; lineIdx++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (lineIdx < 0 || lineIdx >= sourceState.LineOffsets.Count)
+                {
+                    throw new IOException($"選択範囲の行インデックスが範囲外です（line={lineIdx}, indexed={sourceState.LineOffsets.Count}）。");
+                }
+                long startOff = sourceState.LineOffsets[lineIdx];
+                long nextOff = (lineIdx + 1 < sourceState.LineOffsets.Count) ? sourceState.LineOffsets[lineIdx + 1] : sourceState.TotalBytes;
+                long byteLen = nextOff - startOff;
+                if (byteLen > MaxExportSingleLineBytes)
+                {
+                    throw new IOException(
+                        $"単一行のサイズが安全上限（64 MB）を超えているため、切り詰めずに保存を中止しました（line={lineIdx + 1}, bytes={byteLen:N0}）。");
+                }
+            }
+        }, token);
+
+        string parentDir = Path.GetDirectoryName(fullOutputPath)
+            ?? throw new IOException($"Invalid output directory for: {fullOutputPath}");
+        Directory.CreateDirectory(parentDir);
+        string tempPath = Path.Combine(parentDir, $".midfd-export-tmp-{Guid.NewGuid():N}");
+        VerifiedObjectStamp? preparedStamp = null;
+        bool commitAttempted = false;
+        try
+        {
+            using (var tempStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.None))
+            {
+                preparedStamp = VerifiedFileSystemOperations.CaptureFromHandle(tempStream.SafeFileHandle, tempPath);
+                using var writer = new StreamWriter(
+                    tempStream,
+                    fixedEncoding,
+                    bufferSize: 81920,
+                    leaveOpen: false);
+                for (int line = startLine; line <= endLine;)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int maxByLines = Math.Min(ChunkLines, endLine - line + 1);
+                    int count = 0;
+                    long chunkBytes = 0;
+                    while (count < maxByLines)
+                    {
+                        int idx = line + count;
+                        long sOff = sourceState.LineOffsets[idx];
+                        long nOff = (idx + 1 < sourceState.LineOffsets.Count) ? sourceState.LineOffsets[idx + 1] : sourceState.TotalBytes;
+                        long bLen = Math.Max(0, nOff - sOff);
+                        if (count > 0 && chunkBytes + bLen > MaxExportChunkBytes)
+                        {
+                            break;
+                        }
+                        chunkBytes += bLen;
+                        count++;
+                    }
+                    EnsureLargeTextSourceNotShorter(sourceState.FilePath, sourceStamp);
+                    beforeRangeChunkRead?.Invoke(line);
+                    var lines = await LargeFileLineReaderService.ReadLinesAsync(
+                        sourceState,
+                        line,
+                        count,
+                        fixedEncoding,
+                        token,
+                        requireFullLineRead: true);
+                    EnsureLargeTextSourceNotShorter(sourceState.FilePath, sourceStamp);
+                    if (lines.Count != count)
+                    {
+                        throw new IOException(
+                            $"LargeText export read count mismatch. requestedStart={line}, requestedCount={count}, actualCount={lines.Count}, offsets={sourceState.LineOffsets.Count}, totalLines={sourceState.TotalLines}");
+                    }
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        int absoluteLine = line + i;
+                        string text = lines[i] ?? string.Empty;
+                        int from = absoluteLine == startLine
+                            ? Math.Min(normalized.StartColumn, text.Length)
+                            : 0;
+                        int to = absoluteLine == endLine
+                            ? Math.Min(normalized.EndColumn, text.Length)
+                            : text.Length;
+                        if (to < from)
+                        {
+                            (from, to) = (to, from);
+                        }
+                        string part = to > from
+                            ? text.Substring(from, to - from)
+                            : string.Empty;
+                        if (firstPreview == null)
+                        {
+                            firstPreview = part.Length > 80 ? part.Substring(0, 80) : part;
+                        }
+                        lastPreview = part.Length > 80 ? part.Substring(0, 80) : part;
+                        if (part.Length > 0)
+                        {
+                            await writer.WriteAsync(part.AsMemory(), token);
+                        }
+                        writtenLineCount++;
+                        if (absoluteLine < endLine)
+                        {
+                            await writer.WriteLineAsync();
+                        }
+                    }
+                    line += count;
+                }
+                await writer.FlushAsync(token);
+            }
+
+            if (writtenLineCount != expectedLineCount)
+            {
+                throw new IOException($"LargeText export written line count mismatch. expected={expectedLineCount}, actual={writtenLineCount}");
+            }
+
+            // Re-verify source was not shortened or replaced before formal commit.
+            EnsureLargeTextSourceNotShorter(sourceState.FilePath, sourceStamp);
+            token.ThrowIfCancellationRequested();
+
+            commitAttempted = true;
+            CommitPreparedResult commit = VerifiedFileSystemOperations.CommitPrepared(tempPath, preparedStamp.Value, destExpectation, token);
+            if (commit.State == MidFD.Runtime.TransferItemExecutionState.NotCompleted
+                && token.IsCancellationRequested
+                && commit.ErrorMessage?.Contains("キャンセル", StringComparison.Ordinal) == true)
+            {
+                commitAttempted = false;
+                throw new OperationCanceledException(commit.ErrorMessage, innerException: null, token);
+            }
+            if (commit.State == MidFD.Runtime.TransferItemExecutionState.Uncertain)
+            {
+                throw new IOException($"保存先の確定状態が不明なため残存一時ファイルを保持しました: {fullOutputPath} — {commit.ErrorMessage}");
+            }
+            if (commit.State != MidFD.Runtime.TransferItemExecutionState.DestinationCommitted)
+            {
+                throw new IOException(commit.ErrorMessage ?? $"保存先の確定に失敗しました ({commit.State}): {fullOutputPath}");
+            }
+            return new LargeTextExportResult(
+                expectedLineCount,
+                writtenLineCount,
+                startLine,
+                endLine,
+                firstPreview,
+                lastPreview);
+        }
+        catch
+        {
+            if (!commitAttempted && preparedStamp is { } ownStamp)
+            {
+                VerifiedFileSystemOperations.TryDeleteOwned(tempPath, ownStamp);
+            }
+            throw;
+        }
+    }
+    private static void EnsureLargeTextSourceNotShorter(string sourcePath, VerifiedObjectStamp sourceStamp)
+    {
+        ObjectProbeResult probe = VerifiedFileSystemOperations.Probe(sourcePath);
+        if (probe.Presence != ObjectPresence.Present
+            || probe.Stamp is not { } currentSource
+            || !VerifiedFileSystemOperations.Matches(currentSource, sourceStamp, ObjectMatchMode.SameObject)
+            || currentSource.Snapshot.Length < sourceStamp.Snapshot.Length)
+        {
+            throw new IOException("元ファイルが保存中に変更されたため保存を中止しました。");
+        }
     }
     private string BuildCharacterSelectionText(
         Controls.LargeFilePreviewControl.CharacterSelectionRange normalized,
@@ -11320,7 +12197,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             MessageBoxDefaultButton.Button2);
         if (result != DialogResult.OK)
         {
-            ShowStatusMessage("実行はキャンセルされました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.operationCancelled"), "実行はキャンセルされました。");
             return;
         }
         OpenPathWithShellAssociation(fullPath);
@@ -11333,7 +12210,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (error != null)
         {
             ShowStatusMessage(error);
-            MessageBox.Show(this, $"関連付けられたアプリで開くことができませんでした。\n理由: {error}", "起動エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, UiText.Format("shellAssociation.openFailed", error), UiText.Get("common.launchError"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
 
@@ -11359,7 +12236,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string archiveName = Path.GetFileName(archivePath);
         using var dialog = new Form
         {
-            Text = "Pack",
+            Text = UiText.Get("mainForm.dialog.packExistingArchiveTitle"),
             Width = 560,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
@@ -11374,7 +12251,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Top = 16,
             Width = 512,
             Height = 88,
-            Text = $"同名の archive がすでに存在します。\n\n{archiveName}\n{archivePath}\n\n追加・上書き・キャンセル から選んでください。"
+            Text = UiText.Format("mainForm.dialog.archiveAlreadyExists", archiveName, archivePath)
         };
         var addButton = new Button
         {
@@ -11382,7 +12259,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Top = 120,
             Width = 92,
             Height = 30,
-            Text = "追加(&A)",
+            Text = UiText.Get("mainForm.dialog.archiveAdd"),
             UseMnemonic = true,
             TabIndex = 0
         };
@@ -11392,7 +12269,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Top = 120,
             Width = 92,
             Height = 30,
-            Text = "上書き(&O)",
+            Text = UiText.Get("mainForm.dialog.archiveOverwrite"),
             UseMnemonic = true,
             TabIndex = 1
         };
@@ -11402,7 +12279,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             Top = 120,
             Width = 104,
             Height = 30,
-            Text = "キャンセル(&C)",
+            Text = UiText.Get("common.cancel"),
             UseMnemonic = true,
             DialogResult = DialogResult.Cancel,
             TabIndex = 2
@@ -11449,15 +12326,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             var encoding = _viewerWorkflowApplicationCoordinator.ResolveCurrentViewerEncoding();
             int requestedFirstLine = state.FirstVisibleLine;
-            int maxLineReadBytes = int.MaxValue;
-            if (state.IsIndexing && state.LineOffsets.Count <= 1)
-            {
-                maxLineReadBytes = LargeTextInitialLineReadBytes;
-            }
-            else if (state.IsLongLineDetected)
-            {
-                maxLineReadBytes = LargeTextLongLineVisibleReadBytes;
-            }
+            int maxLineReadBytes = state.IsIndexing && state.LineOffsets.Count <= 1
+                ? LargeTextInitialLineReadBytes
+                : LargeTextLongLineVisibleReadBytes;
             var lines = await Services.LargeFileLineReaderService.ReadLinesAsync(
                 state,
                 requestedFirstLine,
@@ -11465,24 +12336,21 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 encoding,
                 token,
                 maxLineReadBytes);
-            // 表示用に長大行を切り捨て判定 (データ本体は変えず、描画用の flags を作成)
+            // 表示用に長大行を切り捨て判定 (先頭sampleに依存せず、実論理行長から常時判定)
             var truncatedFlags = new List<bool>();
             if (lines != null)
             {
                 for (int i = 0; i < lines.Count; i++)
                 {
                     bool isTruncated = false;
-                    if (state.IsLongLineDetected)
+                    int lineIdx = requestedFirstLine + i;
+                    if (lineIdx >= 0 && lineIdx < state.LineOffsets.Count)
                     {
-                        int lineIdx = requestedFirstLine + i;
-                        if (lineIdx >= 0 && lineIdx < state.LineOffsets.Count)
+                        long startOffset = state.LineOffsets[lineIdx];
+                        long nextOffset = (lineIdx + 1 < state.LineOffsets.Count) ? state.LineOffsets[lineIdx + 1] : state.TotalBytes;
+                        if (nextOffset - startOffset > maxLineReadBytes)
                         {
-                            long startOffset = state.LineOffsets[lineIdx];
-                            long nextOffset = (lineIdx + 1 < state.LineOffsets.Count) ? state.LineOffsets[lineIdx + 1] : state.TotalBytes;
-                            if (nextOffset - startOffset > maxLineReadBytes)
-                            {
-                                isTruncated = true;
-                            }
+                            isTruncated = true;
                         }
                     }
                     truncatedFlags.Add(isTruncated);
@@ -11520,7 +12388,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         {
             if (IsCurrentLargeFileNavigationRequest(state, navigationRequestId) && _viewerApplicationCoordinator.ActiveRequestId == reqId && !token.IsCancellationRequested)
             {
-                ClearPreview($"Read Error: {ex.Message}", reqId);
+                ClearPreview(UiText.Format("viewer.readError", ex.Message), reqId);
             }
         }
     }
@@ -11595,6 +12463,34 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 return true;
             default:
                 return false;
+        }
+    }
+    private void ShowLocalizedStatusMessage(string localizedMessage, string sourceMessage, int holdMs = 0)
+        => ShowStatusMessage(localizedMessage, holdMs, StatusMessageKindClassifier.Classify(sourceMessage));
+    private void ShowCommandApplicationStatus(
+        string? sourceMessage,
+        string? presentationMessage,
+        StatusKind? statusKind = null)
+    {
+        string? displayMessage = string.IsNullOrWhiteSpace(presentationMessage)
+            ? sourceMessage
+            : presentationMessage;
+        if (string.IsNullOrWhiteSpace(displayMessage))
+        {
+            return;
+        }
+
+        if (statusKind is { } explicitStatusKind)
+        {
+            ShowStatusMessage(displayMessage, 0, explicitStatusKind);
+        }
+        else if (!string.IsNullOrWhiteSpace(presentationMessage) && !string.IsNullOrWhiteSpace(sourceMessage))
+        {
+            ShowLocalizedStatusMessage(presentationMessage, sourceMessage);
+        }
+        else
+        {
+            ShowStatusMessage(displayMessage);
         }
     }
     private void ShowStatusMessage(string message)
@@ -11838,8 +12734,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     /// 表示クリア専用メソッド。
     /// キャンセル制御（CancellationToken）には触れず、プレビューポップアップの表示状態のみを更新する。
     /// </summary>
-    private void ClearPreview(string message = "No Preview", int reqId = -1)
+    private void ClearPreview(string? message = null, int reqId = -1)
     {
+        message ??= UiText.Get("viewer.preview.empty");
 #if DEBUG
         Debug.WriteLine($"[ClearPreview] Message: '{message}', ReqId: {reqId}");
 #endif
@@ -11981,7 +12878,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                             && pendingRequestId == reqId
                             && string.Equals(pending.FullPath, state.FilePath, StringComparison.OrdinalIgnoreCase))
                         {
-                            pending.ResultsView.SetActionStatus("LargeTextプレビューの行移動に失敗しました。");
+                            pending.ResultsView.SetActionStatus(UiText.Get("mainForm.status.searchHitViewerNavigationFailed"));
                             _pendingUnifiedSearchHit = null;
                         }
                     }
@@ -12003,7 +12900,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                             && pendingRequestId == reqId
                             && string.Equals(pending.FullPath, state.FilePath, StringComparison.OrdinalIgnoreCase))
                         {
-                            pending.ResultsView.SetActionStatus("LargeTextの行索引を作成できず、ヒット行へ移動できませんでした。");
+                            pending.ResultsView.SetActionStatus(UiText.Get("mainForm.status.searchHitLineIndexFailed"));
                             _pendingUnifiedSearchHit = null;
                         }
                     }));
@@ -12018,7 +12915,9 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string? fullPath = item.Tag as string;
         if (fullPath == null || Directory.Exists(fullPath))
         {
-            ShowStatusMessage("外部Viewer / 関連付けはファイルのみ対象です。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.externalViewerFilesOnly"),
+                "外部Viewer / 関連付けはファイルのみ対象です。");
             return;
         }
         string? exePath = _settingsCoordinator.Value.ExternalTools?.ExternalViewerPath;
@@ -12032,10 +12931,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
             else
             {
-                string message = string.IsNullOrWhiteSpace(exePath)
+                string sourceMessage = string.IsNullOrWhiteSpace(exePath)
                     ? "外部Viewerが未設定です。設定 > 外部連携で指定するか、関連付けフォールバックを ON にしてください。"
                     : $"外部Viewerが見つかりません。設定 > 外部連携で確認してください: {exePath}";
-                ShowStatusMessage(message);
+                ShowLocalizedStatusMessage(
+                    string.IsNullOrWhiteSpace(exePath)
+                        ? UiText.Get("mainForm.status.externalViewerNotConfigured")
+                        : UiText.Format("mainForm.status.externalViewerNotFound", exePath),
+                    sourceMessage);
             }
             return;
         }
@@ -12051,11 +12954,16 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string? fullPath = item.Tag as string;
         if (fullPath == null || Directory.Exists(fullPath))
         {
-            ShowStatusMessage("外部Editorはファイルのみ対象です。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.externalEditorFilesOnly"),
+                "外部Editorはファイルのみ対象です。");
             return false;
         }
         var result = ConfiguredEditorService.Open(fullPath, _settingsCoordinator.Value.ExternalTools?.ExternalEditorPath);
-        if (result.Message != null) ShowStatusMessage(result.Message);
+        if (result.Message != null)
+        {
+            ShowLocalizedStatusMessage(LocalizeConfiguredEditorMessage(result.Message), result.Message);
+        }
         return result.Succeeded;
     }
 
@@ -12069,20 +12977,26 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         if (GuardClipboardBusy()) return false;
         if (selection is not { Count: 2 })
         {
-            ShowStatusMessage("外部Diffはちょうど 2 件選択時のみ使えます。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.externalDiffRequiresTwoFiles"),
+                "外部Diffはちょうど 2 件選択時のみ使えます。");
             return false;
         }
         string leftPath = selection.FullPaths[0];
         string rightPath = selection.FullPaths[1];
         if (!File.Exists(leftPath) || !File.Exists(rightPath))
         {
-            ShowStatusMessage("外部Diffはファイル 2 件比較専用です。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.externalDiffFileOnly"),
+                "外部Diffはファイル 2 件比較専用です。");
             return false;
         }
         string? exePath = _settingsCoordinator.Value.ExternalTools?.ExternalDiffPath;
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
         {
-            ShowStatusMessage("外部Diffが未設定です。設定 > 外部連携で比較ツールを指定してください。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.externalDiffNotConfigured"),
+                "外部Diffが未設定です。設定 > 外部連携で比較ツールを指定してください。");
             return false;
         }
         string? error = ExternalToolService.OpenWithDiff(exePath, leftPath, rightPath);
@@ -12091,9 +13005,67 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             ShowStatusMessage(error);
             return false;
         }
-        ShowStatusMessage("外部Diffを起動しました。");
+        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.externalDiffLaunched"), "外部Diffを起動しました。");
         return true;
     }
+
+    private static string LocalizeConfiguredEditorMessage(string message)
+    {
+        string? key = message switch
+        {
+            "外部Editorが未設定で、notepad.exe も見つかりませんでした。" => "mainForm.configuredEditor.fallbackUnavailable",
+            "外部Editorが未設定のため notepad.exe で開きました。" => "mainForm.configuredEditor.fallbackOpened",
+            "検索hitの行番号と列番号は1以上である必要があります。" => "mainForm.configuredEditor.searchHitPositionInvalid",
+            "外部Editorが未設定か見つからないため notepad.exe でファイルのみ開きました。Grep引数テンプレートは適用していません。" => "mainForm.configuredEditor.searchHitFallbackOpened",
+            "検索hitのファイルのみを外部Editorで開きました。Grep引数テンプレートが未設定のため、行・列は送信していません。" => "mainForm.configuredEditor.searchHitOpenedWithoutPosition",
+            "設定したGrep引数で外部Editorを起動し、検索hitの位置値を引数として送信しました。実際の位置移動は外部Editor側の処理結果で、MidFDからは確認できません。" => "mainForm.configuredEditor.searchHitOpenedWithPosition",
+            "設定したGrep引数で外部Editorを起動しました。テンプレートに行・列placeholderがないため、位置値は送信していません。" => "mainForm.configuredEditor.searchHitOpenedWithoutPositionArguments",
+            _ => null
+        };
+        if (key is not null)
+        {
+            return UiText.Get(key);
+        }
+
+        (string Prefix, string Key)[] formattedPrefixes =
+        [
+            ("対象pathが不正です: ", "mainForm.configuredEditor.invalidTargetPath"),
+            ("対象が見つかりません: ", "mainForm.configuredEditor.targetNotFound"),
+            ("外部Editor pathが不正です: ", "mainForm.configuredEditor.invalidEditorPath"),
+            ("外部Editorが未設定で、notepad.exe の確認にも失敗しました: ", "mainForm.configuredEditor.fallbackCheckFailed"),
+            ("Grep用外部Editor引数テンプレートが不正です: ", "mainForm.configuredEditor.searchHitTemplateInvalid"),
+            ("外部Editorが未設定のため notepad.exe で開けませんでした: ", "mainForm.configuredEditor.fallbackLaunchFailed"),
+            ("外部Editorが未設定かつ notepad.exe の起動にも失敗しました: ", "mainForm.configuredEditor.fallbackLaunchFailed")
+        ];
+        foreach ((string prefix, string resourceKey) in formattedPrefixes)
+        {
+            if (message.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return UiText.Format(resourceKey, message[prefix.Length..]);
+            }
+        }
+
+        return message;
+    }
+
+    private void ShowTabHistoryMessage(string sourceMessage)
+    {
+        string? key = sourceMessage switch
+        {
+            "Undo対象のカテゴリが存在しません。" => "mainForm.status.tabBatch.undoCategoryMissing",
+            "Undo対象のタブが別カテゴリへ移動しているため、タブを移動元へ戻してからやり直してください。" => "mainForm.status.tabBatch.undoTabMoved",
+            "記録済みタブはすでに閉じられています。" => "mainForm.status.tabBatch.alreadyClosed",
+            "固定タブを含むため、タブ操作を元に戻せません。" => "mainForm.status.tabBatch.undoContainsLockedTab",
+            "Redo対象のカテゴリが存在しません。" => "mainForm.status.tabBatch.redoCategoryMissing",
+            "Redo対象のディレクトリまたはタブ容量を確認できません。" => "mainForm.status.tabBatch.redoDirectoryOrCapacityUnavailable",
+            "Redo対象のタブを一括復元できませんでした。" => "mainForm.status.tabBatch.redoRestoreFailed",
+            "現在のタブは移動先にできません。" => "mainForm.status.tabHistory.currentTabCannotBeTarget",
+            "タブ履歴がありません。" => "mainForm.status.tabHistory.empty",
+            _ => null
+        };
+        ShowLocalizedStatusMessage(key is null ? sourceMessage : UiText.Get(key), sourceMessage);
+    }
+
     private static string? GetBrowserItemWorkingDirectory(string itemPath)
     {
         if (Directory.Exists(itemPath))
@@ -12162,7 +13134,182 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     openRequest.ViewerKind,
                     openRequest.PresentationMode);
                 break;
+            case ViewerOpenRoute.MediaPlayback:
+                OpenMidPlayerPlayback(openRequest.FullPath);
+                break;
         }
+    }
+
+    private void OpenMidPlayerPlayback(string fullPath)
+    {
+        try
+        {
+            MidPlayerPlaybackSession session = GetOrCreateMidPlayerPlaybackSession(out bool created);
+            if (created)
+            {
+                session.OpenPaths([fullPath]);
+                session.Window.Show();
+                session.Window.BringToFront();
+                session.Window.Activate();
+                return;
+            }
+
+            if (session.Window.WindowState == FormWindowState.Minimized)
+                session.Window.WindowState = FormWindowState.Normal;
+            if (!session.Window.Visible) session.Window.Show();
+            session.Window.BringToFront();
+            session.Window.Activate();
+            session.OpenPaths([fullPath]);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException
+                                   or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Format("mainForm.status.midPlayerOpenFailed", ex.Message),
+                $"MidPlayerを開けません: {ex.Message}");
+        }
+    }
+
+    private void AddMidPlayerPlaylistPaths(string[] paths, bool includeSubfolders)
+    {
+        try
+        {
+            MidPlayerPlaybackSession session = GetOrCreateMidPlayerPlaybackSession(out _);
+            if (session.Window.WindowState == FormWindowState.Minimized)
+                session.Window.WindowState = FormWindowState.Normal;
+            session.FocusEditablePlaylist();
+            session.AddPaths(paths, includeSubfolders);
+            if (!session.Window.Visible) session.Window.Show();
+            session.Window.BringToFront();
+            session.Window.Activate();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException
+                                   or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Format("mainForm.status.midPlayerPlaylistAddFailed", ex.Message),
+                $"MidPlayer Playlistへ追加できません: {ex.Message}");
+        }
+    }
+
+    private MidPlayerPlaybackSession GetOrCreateMidPlayerPlaybackSession(out bool created)
+    {
+        MidPlayerPlaybackSession? session = _midPlayerPlaybackSession;
+        if (session is { IsDisposed: false })
+        {
+            created = false;
+            return session;
+        }
+
+        string viewerSettingsJson = System.Text.Json.JsonSerializer.Serialize(
+            CreateImageViewerSettings(),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        session = MidPlayerPlaybackSessionFactory.CreateHosted(viewerSettingsJson, CreateHostedMidPlayerSettingsStore(),
+            initialCategory => ExecuteCommandFromUi(CommandIds.AppOpenSettings, new CommandExecutionContext
+            {
+                Scope = CommandScope.Global,
+                Source = "MidPlayer.Settings",
+                SettingsInitialPage = string.Equals(initialCategory, "MIDI", StringComparison.Ordinal)
+                    ? SettingsInitialPage.MediaPlaybackMidi
+                    : SettingsInitialPage.MediaPlayback
+            }));
+        long sessionGeneration = unchecked(++_midPlayerPlaybackSessionGeneration);
+        _midPlayerPlaybackSession = session;
+        MidPlayerPlaybackSession closedSession = session;
+        session.IntegratedEscapeCloseCompleted += playerWindowHandle =>
+            RestoreMainFormAfterMidPlayerEscape(closedSession, sessionGeneration, playerWindowHandle);
+        session.Window.FormClosed += (_, _) =>
+        {
+            if (ReferenceEquals(_midPlayerPlaybackSession, closedSession))
+                _midPlayerPlaybackSession = null;
+            closedSession.Dispose();
+        };
+        created = true;
+        return session;
+    }
+
+    private void RestoreMainFormAfterMidPlayerEscape(
+        MidPlayerPlaybackSession closedSession,
+        long sessionGeneration,
+        IntPtr playerWindowHandle)
+    {
+        if (!ReferenceEquals(_midPlayerPlaybackSession, closedSession)
+            || sessionGeneration != _midPlayerPlaybackSessionGeneration
+            || !Enabled || IsDisposed || Disposing || !IsHandleCreated || !Visible
+            || _closingFromExitCommand || _isExitConfirmationPending || _isClosingFromEscExitPath)
+            return;
+
+        try
+        {
+            BeginInvoke((Action)(() =>
+            {
+                if (sessionGeneration != _midPlayerPlaybackSessionGeneration
+                    || _midPlayerPlaybackSession is { IsDisposed: false }
+                    || !closedSession.IsDisposed
+                    || !Enabled || IsDisposed || Disposing || !IsHandleCreated || !Visible
+                    || _closingFromExitCommand || _isExitConfirmationPending || _isClosingFromEscExitPath)
+                    return;
+
+                if (WindowState == FormWindowState.Minimized)
+                    WindowState = FormWindowState.Normal;
+                IntPtr mainWindowHandle = Handle;
+                BringToFront();
+                Activate();
+                bool? setForegroundWindowAccepted = null;
+                if (GetMidPlayerEscapeForegroundWindow() != mainWindowHandle)
+                    setForegroundWindowAccepted = SetMidPlayerEscapeForegroundWindow(mainWindowHandle);
+
+                IntPtr foregroundAfterRestore = GetMidPlayerEscapeForegroundWindow();
+                if (foregroundAfterRestore != mainWindowHandle)
+                {
+                    Trace.TraceWarning(
+                        $"[MidPlayerEscapeRestore] Foreground activation was not completed. " +
+                        $"sessionGeneration={sessionGeneration} player=0x{playerWindowHandle.ToInt64():X} " +
+                        $"main=0x{mainWindowHandle.ToInt64():X} foreground=0x{foregroundAfterRestore.ToInt64():X} " +
+                        $"setForegroundWindowAccepted={setForegroundWindowAccepted?.ToString() ?? "not-called"}");
+                }
+            }));
+        }
+        catch (InvalidOperationException)
+        {
+            // MainForm may have started closing after the Hosted Player was closed.
+        }
+    }
+
+    private IntPtr GetMidPlayerEscapeForegroundWindow()
+        => _integrationSeam?.MidPlayerEscapeForegroundWindowOverride?.Invoke() ?? GetForegroundWindow();
+
+    private bool SetMidPlayerEscapeForegroundWindow(IntPtr window)
+        => _integrationSeam?.MidPlayerEscapeSetForegroundWindowOverride?.Invoke(window) ?? SetForegroundWindow(window);
+
+    private MidPlayerPlaybackSettingsStore CreateHostedMidPlayerSettingsStore()
+    {
+        long importRevision = _settingsCoordinator.MidPlayerPlaybackImportRevision;
+        return MidPlayerPlaybackSettingsStore.CreateHosted(
+            _settingsCoordinator.Value.MidPlayerPlayback,
+            settings =>
+            {
+                System.Text.Json.JsonElement payload = MidPlayerPlaybackSettingsStore.ToJsonElement(settings);
+                SettingsSqliteStore.SettingsSaveResult result = _settingsCoordinator.TrySaveMidPlayerPlayback(
+                    payload,
+                    importRevision);
+                if (!result.PrimarySaved)
+                    throw new InvalidDataException(result.UserMessage);
+            });
+    }
+
+    private void CloseMidPlayerPlayback()
+    {
+        MidPlayerPlaybackSession? session = _midPlayerPlaybackSession;
+        unchecked { _midPlayerPlaybackSessionGeneration++; }
+        _midPlayerPlaybackSession = null;
+        if (session == null) return;
+        if (!session.Window.IsDisposed)
+        {
+            try { session.Window.Close(); }
+            catch (InvalidOperationException) { }
+        }
+        session.Dispose();
     }
     private void RequestPreviewRefresh()
     {
@@ -12177,19 +13324,27 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     private void OpenSettingsForm(SettingsForm.InitialTab initialTab = SettingsForm.InitialTab.Display)
     {
         bool importedSettingsFlow = false;
+        bool restartAfterCloseRequested = false;
+        bool reloadSettingsAfterClose = false;
+        Action<bool>? applySavedSettingsAfterClose = null;
         SettingsForm? transferTarget = null;
         try
         {
             LogService.Info($"Opening SettingsForm. initialTab={initialTab}");
             HideTransientOverlaysBeforeModalDialog();
             BrowserWorkspaceRuntimeStateSnapshot runtimeBrowserTabState = CaptureBrowserTabRuntimeStateSnapshot();
-            using var form = new SettingsForm(
+            using (var form = new SettingsForm(
                 _settingsCoordinator.Value,
                 _settingsCoordinator.FeatureProfile,
                 initialTab,
                 _settingsCoordinator,
                 (commandId, context) => ExecuteCommandFromUi(commandId, context),
-                () => _fileOperationApplicationCoordinator.IsBusy);
+                () => _fileOperationApplicationCoordinator.IsBusy,
+                (payload, category) => _midPlayerPlaybackSession is { IsDisposed: false } session
+                    ? session.CreateSettingsEditor(payload, CreateViewerSettingsJson(), category)
+                    : MidPlayerPlaybackSessionFactory.CreateSettingsEditor(payload, CreateViewerSettingsJson(), category),
+                () => _settingsCoordinator.Value.MidPlayerPlayback?.Clone()))
+            {
             _settingsTransferTarget = transferTarget = form;
             bool settingsApplied = false;
 
@@ -12198,10 +13353,17 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 AppSettings previousSettings = _settingsCoordinator.Value.Clone();
                 SettingsReloadApplicationResult applied = _settingsCoordinator.ReloadAfterDialog(previousSettings);
                 settingsApplied = true;
+                bool shiftSearchModeChanged = _browserApplicationCoordinator.SetShiftIncrementalSearchModeEnabled(
+                    applied.Value.Input?.EnableShiftIncrementalSearch == true);
+                if (_midPlayerPlaybackSession is { IsDisposed: false } playbackSession
+                    && !JsonElementPayloadEquals(previousSettings.MidPlayerPlayback, applied.Value.MidPlayerPlayback))
+                {
+                    playbackSession.ApplyHostedSettings(CreateHostedMidPlayerSettingsStore(), CreateViewerSettingsJson());
+                }
                 if (applied.IsLoggingOnlyChange)
                 {
                     LogService.ApplySettings(applied.Value.Logging);
-                    ShowStatusMessage("Logging設定を適用しました。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.loggingSettingsApplied"), "Logging設定を適用しました。");
                     return;
                 }
 
@@ -12212,6 +13374,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                     applied.Value.Preview.SusiePlugins);
                 ApplySusieSettingsToImageViewers(applied.Value.Preview.SusiePlugins, susieSettingsChanged);
                 ApplySettingsAppliedBrowserRuntimeState(runtimeBrowserTabState);
+                if (shiftSearchModeChanged)
+                {
+                    ClearBrowserIncrementalSearch();
+                }
+                else if (!IsShiftIncrementalSearchEnabled)
+                {
+                    ClearBrowserShiftIncrementalSearch();
+                }
                 LogService.ApplySettings(applied.Value.Logging);
                 LogFontRouteDiag("SettingsApplied:BeforeApplyFontSettings");
                 ApplyFontSettings();
@@ -12224,15 +13394,20 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 RebuildMenuStripAfterSettingsApply();
                 UpdateFunctionBar();
                 LogFontRouteDiag("SettingsApplied:AfterAll");
-                ShowStatusMessage(imported
-                    ? "設定をインポートし、現在の設定へ反映しました。"
-                    : "設定を適用しました。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get(imported
+                        ? "mainForm.status.settingsImportedAndApplied"
+                        : "mainForm.status.settingsApplied"),
+                    imported
+                        ? "設定をインポートし、現在の設定へ反映しました。"
+                        : "設定を適用しました。");
             }
 
             form.SettingsApplied += (s, e) =>
             {
                 ApplySavedSettings(imported: false);
             };
+            applySavedSettingsAfterClose = ApplySavedSettings;
             var result = form.ShowDialog(this);
             if (ReferenceEquals(_settingsTransferTarget, form))
             {
@@ -12240,9 +13415,21 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
             importedSettingsFlow = form.ImportedSettingsApplied;
             LogService.Info($"SettingsForm closed. result={result}");
-            if (result == DialogResult.OK && !settingsApplied)
+            reloadSettingsAfterClose = ShouldReloadSettingsAfterDialog(
+                result,
+                settingsApplied,
+                form.ClosedByApplyingRestart);
+            restartAfterCloseRequested = form.RestartRequested;
+            }
+
+            if (reloadSettingsAfterClose)
             {
-                ApplySavedSettings(importedSettingsFlow);
+                applySavedSettingsAfterClose?.Invoke(importedSettingsFlow);
+            }
+
+            if (restartAfterCloseRequested)
+            {
+                RequestSettingsRestartAfterNormalClose();
             }
         }
         catch (Exception ex)
@@ -12253,11 +13440,101 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             }
             LogService.Error("SettingsForm open failed.", ex);
             LogService.Error(ex.ToString());
-            ShowStatusMessage(importedSettingsFlow
+            string sourceMessage = importedSettingsFlow
                 ? $"設定は保存されましたが、現在の画面への反映に失敗しました: {ex.Message}"
-                : $"設定画面を開けませんでした: {ex.Message}");
+                : $"設定画面を開けませんでした: {ex.Message}";
+            ShowLocalizedStatusMessage(
+                UiText.Format(
+                    importedSettingsFlow
+                        ? "mainForm.status.settingsImportApplyFailed"
+                        : "mainForm.status.settingsOpenFailed",
+                    ex.Message),
+                sourceMessage);
         }
     }
+
+    private void SelectUiLanguageFromMenu(string requestedLanguage)
+    {
+        string previousLanguage = string.IsNullOrWhiteSpace(_settingsCoordinator.Value.UiLanguage)
+            ? "auto"
+            : _settingsCoordinator.Value.UiLanguage.Trim();
+        if (string.Equals(previousLanguage, requestedLanguage, StringComparison.OrdinalIgnoreCase)) return;
+        if (!SettingsForm.ConfirmPayloadReplacement(this, _settingsCoordinator)) return;
+
+        SettingsSqliteStore.SettingsSaveResult result = _settingsCoordinator.TrySaveUiLanguage(requestedLanguage);
+        SettingsForm.ShowUiLanguageSaveResult(this, result);
+        if (!result.PrimarySaved) return;
+
+        if (!string.Equals(previousLanguage, _settingsCoordinator.Value.UiLanguage, StringComparison.OrdinalIgnoreCase)
+            && SettingsForm.ConfirmLanguageRestart(this))
+        {
+            RequestSettingsRestartAfterNormalClose();
+        }
+    }
+
+    internal static bool ShouldReloadSettingsAfterDialog(
+        DialogResult result,
+        bool settingsApplied,
+        bool closedByApplyingRestart)
+        => result == DialogResult.OK && (!settingsApplied || !closedByApplyingRestart);
+
+    private void RequestSettingsRestartAfterNormalClose()
+    {
+        if (IsDisposed || Disposing || RestartAfterNormalExitRequested) return;
+        if (_fileOperationApplicationCoordinator.IsBusy
+            || _fileOperationApplicationCoordinator.HasActiveTransferTasks
+            || _syncExternalDropWaitActive
+            || _waitingForTransferQueueShutdownToClose)
+        {
+            ShowLanguageRestartDeferredStatus();
+            return;
+        }
+
+        _settingsRestartClosePending = true;
+        try
+        {
+            _ = ExecuteCommandFromUi(CommandIds.AppExit, CommandScope.Global, "Settings.LanguageRestart");
+        }
+        catch (Exception ex)
+        {
+            LogService.Error("[LanguageRestart] Existing AppExit route failed.", ex);
+            CancelSettingsRestartCloseAttempt(showStatus: true);
+            return;
+        }
+
+        if (RestartAfterNormalExitRequested) return;
+        if (_settingsRestartClosePending)
+        {
+            CancelSettingsRestartCloseAttempt(showStatus: false);
+        }
+        ShowLanguageRestartDeferredStatus();
+    }
+
+    private void CancelSettingsRestartCloseAttempt(bool showStatus)
+    {
+        if (!_settingsRestartClosePending) return;
+        _settingsRestartClosePending = false;
+        _closingFromExitCommand = false;
+        if (showStatus && !IsDisposed && !Disposing)
+        {
+            ShowLanguageRestartDeferredStatus();
+        }
+    }
+
+    private void ShowLanguageRestartDeferredStatus()
+        => ShowLocalizedStatusMessage(
+            UiText.Get("mainForm.status.languageRestartPending"),
+            "設定は保存済みです。変更は次回起動時に反映されます。必要な処理の完了後にMidFDを再起動してください。");
+
+    private static bool JsonElementPayloadEquals(System.Text.Json.JsonElement? left, System.Text.Json.JsonElement? right)
+        => left is null ? right is null
+            : right is not null && left.Value.ValueKind == right.Value.ValueKind
+              && string.Equals(left.Value.GetRawText(), right.Value.GetRawText(), StringComparison.Ordinal);
+
+    private string CreateViewerSettingsJson()
+        => System.Text.Json.JsonSerializer.Serialize(
+            CreateImageViewerSettings(),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
 
     private static bool SusiePluginSettingsEqual(
         MidFD.Configuration.SusiePluginSettings left,
@@ -12333,7 +13610,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         IWin32Window? owner,
         IReadOnlyList<WorkspaceSnapshotEntry>? entries)
     {
-        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, "Workspace Snapshot は設定で無効です。"))
+        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, UiText.Get("mainForm.status.workspaceSnapshotsDisabled"), "Workspace Snapshot は設定で無効です。"))
         {
             return false;
         }
@@ -12368,8 +13645,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private bool SaveWorkspaceSnapshotFromDialog(IWin32Window owner)
     {
-        const string prompt = "保存するスナップショット名を入力してください。";
-        const string title = "Workspace スナップショット保存";
+        string prompt = UiText.Get("mainForm.dialog.workspaceSnapshotNamePrompt");
+        string title = UiText.Get("mainForm.dialog.workspaceSnapshotSaveTitle");
         string defaultName = $"Snapshot {DateTime.Now:yyyy-MM-dd HH-mm}";
         string? snapshotName = _integrationSeam?.WorkspaceSnapshotSaveNameDialogHandler is { } showNameDialog
             ? showNameDialog(
@@ -12382,7 +13659,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 title,
                 defaultName,
                 new SimpleInputDialog.DisplayOptions(
-                    SummaryText: "現在のカテゴリ / タブ / マーク / タブ固定 / フィルタロックを保存します。"));
+                    SummaryText: UiText.Get("mainForm.dialog.workspaceSnapshotSaveSummary")));
         if (snapshotName == null)
         {
             return false;
@@ -12390,7 +13667,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
         string trimmedName = snapshotName.Trim();
         if (trimmedName.Length == 0)
         {
-            const string validationMessage = "スナップショット名を入力してください。";
+            string validationMessage = UiText.Get("mainForm.dialog.workspaceSnapshotNameRequired");
             if (_integrationSeam?.WorkspaceSnapshotSaveNameValidationNoticeHandler is { } showValidationNotice)
             {
                 showValidationNotice(owner, validationMessage, title);
@@ -12410,7 +13687,10 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private bool RenameWorkspaceSnapshotFromDialog(IWin32Window owner, WorkspaceSnapshotEntry entry)
     {
-        string? renamed = SimpleInputDialog.ShowNullable("新しいスナップショット名を入力してください。", "Workspace スナップショット名変更", entry.Name);
+        string? renamed = SimpleInputDialog.ShowNullable(
+            UiText.Get("mainForm.dialog.workspaceSnapshotRenamePrompt"),
+            UiText.Get("mainForm.dialog.workspaceSnapshotRenameTitle"),
+            entry.Name);
         if (renamed == null)
         {
             return false;
@@ -12427,8 +13707,8 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
     {
         DialogResult confirm = MessageBox.Show(
             owner,
-            $"次のスナップショットを削除します。\n\n{entry.Name}",
-            "Workspace スナップショット削除",
+            UiText.Format("mainForm.dialog.workspaceSnapshotDeleteConfirm", entry.Name),
+            UiText.Get("mainForm.dialog.workspaceSnapshotDeleteTitle"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2);
@@ -12446,14 +13726,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private bool ExportWorkspaceSnapshotFromDialog(IWin32Window owner, WorkspaceSnapshotEntry entry)
     {
-        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, "Workspace Snapshot エクスポートは設定で無効です。"))
+        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, UiText.Get("mainForm.status.workspaceSnapshotExportDisabled"), "Workspace Snapshot エクスポートは設定で無効です。"))
         {
             return false;
         }
         using var sfd = new SaveFileDialog
         {
-            Title = "Workspace スナップショットをエクスポート",
-            Filter = "MidFD Workspace Snapshot (*.midfd-workspace-snapshot.json)|*.midfd-workspace-snapshot.json|JSON files (*.json)|*.json",
+            Title = UiText.Get("mainForm.dialog.workspaceSnapshotExportTitle"),
+            Filter = UiText.Get("mainForm.dialog.workspaceSnapshotExportFilter"),
             FileName = $"{entry.Name}.midfd-workspace-snapshot.json"
         };
         if (sfd.ShowDialog(owner) != DialogResult.OK) return false;
@@ -12467,14 +13747,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private bool ImportWorkspaceSnapshotFromDialog(IWin32Window owner)
     {
-        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, "Workspace Snapshot インポートは設定で無効です。"))
+        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, UiText.Get("mainForm.status.workspaceSnapshotImportDisabled"), "Workspace Snapshot インポートは設定で無効です。"))
         {
             return false;
         }
         using var ofd = new OpenFileDialog
         {
-            Title = "Workspace スナップショットをインポート",
-            Filter = "MidFD Workspace Snapshot (*.midfd-workspace-snapshot.json;*.json)|*.midfd-workspace-snapshot.json;*.json"
+            Title = UiText.Get("mainForm.dialog.workspaceSnapshotImportTitle"),
+            Filter = UiText.Get("mainForm.dialog.workspaceSnapshotImportFilter")
         };
         if (ofd.ShowDialog(owner) != DialogResult.OK) return false;
         return ExecuteWorkspaceSnapshotCommand(
@@ -12486,14 +13766,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private bool ExportAllWorkspaceSnapshotsFromDialog(IWin32Window owner)
     {
-        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, "Workspace Snapshot 一括エクスポートは設定で無効です。"))
+        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, UiText.Get("mainForm.status.workspaceSnapshotsExportAllDisabled"), "Workspace Snapshot 一括エクスポートは設定で無効です。"))
         {
             return false;
         }
         using var sfd = new SaveFileDialog
         {
-            Title = "全 Workspace スナップショットを一括エクスポート",
-            Filter = "MidFD Workspace Snapshot Backup (*.midfd-workspace-backupset.json)|*.midfd-workspace-backupset.json|JSON files (*.json)|*.json",
+            Title = UiText.Get("mainForm.dialog.workspaceSnapshotsExportAllTitle"),
+            Filter = UiText.Get("mainForm.dialog.workspaceSnapshotsExportAllFilter"),
             FileName = $"MidFD_Workspace_Snapshots_Backup_{DateTime.Now:yyyyMMdd_HHmm}.midfd-workspace-backupset.json"
         };
         if (sfd.ShowDialog(owner) != DialogResult.OK) return false;
@@ -12506,14 +13786,14 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
 
     private bool ImportAllWorkspaceSnapshotsFromDialog(IWin32Window owner)
     {
-        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, "Workspace Snapshot 一括インポートは設定で無効です。"))
+        if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, UiText.Get("mainForm.status.workspaceSnapshotsImportAllDisabled"), "Workspace Snapshot 一括インポートは設定で無効です。"))
         {
             return false;
         }
         using var ofd = new OpenFileDialog
         {
-            Title = "全 Workspace スナップショットを一括インポート",
-            Filter = "MidFD Workspace Snapshot Backup (*.midfd-workspace-backupset.json;*.json)|*.midfd-workspace-backupset.json;*.json"
+            Title = UiText.Get("mainForm.dialog.workspaceSnapshotsImportAllTitle"),
+            Filter = UiText.Get("mainForm.dialog.workspaceSnapshotsImportAllFilter")
         };
         if (ofd.ShowDialog(owner) != DialogResult.OK) return false;
         return ExecuteWorkspaceSnapshotCommand(
@@ -12570,7 +13850,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             // ファイラー用
             var filerFamily = _settingsCoordinator.Value.Fonts.FileListFontFamily;
             var filerSize = _settingsCoordinator.Value.Fonts.FileListFontSize;
-            var filerFont = new Font(filerFamily, filerSize);
+            var filerFont = MidFD.Helpers.FontResolver.CreateFileListFont(filerFamily, filerSize);
             fileListView.Font = filerFont;
             browserPanel.Font = filerFont;
             if (_browserTabStrip != null)
@@ -12578,7 +13858,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
                 _browserTabStrip.Font = new Font("Consolas", _settingsCoordinator.Value.BrowserTabs?.TabFontSize ?? BrowserTabSettings.DefaultTabFontSize, FontStyle.Regular, GraphicsUnit.Point);
             }
             // 重要行 (FileListFontSize を反映)
-            var filerInfoFont = new Font(filerFamily, filerSize);
+            var filerInfoFont = MidFD.Helpers.FontResolver.CreateFileListFont(filerFamily, filerSize);
             _headerPaintFont = filerInfoFont; // Phase 2g-fix3a: Paint 向けに保持
             Font headerStatusFont = ResolveAdaptiveHeaderStatusFont(filerInfoFont);
             Font? previousResponsiveOwnedFont = _headerStatusResponsiveOwnedFont;
@@ -12604,7 +13884,6 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             sepAfterRow3.Height = 0;
             sepAfterRow3.Visible = false;
             infoRow4Panel.Visible = true;
-            sepAfterRow4.Height = 1;
             sepAfterRow4.Visible = true;
             _functionBarPreferredHeight = functionBarMetrics.RowHeight;
             functionBarPanel.Height = functionBarMetrics.RowHeight;
@@ -12627,7 +13906,7 @@ public partial class MainForm : Form, ICommandPaletteHost, IViewerPreviewUiPort,
             // ビューア用
             var viewerFamily = _settingsCoordinator.Value.Fonts.ViewerFontFamily;
             var viewerSize = _settingsCoordinator.Value.Fonts.ViewerFontSize;
-            var viewerFont = new Font(viewerFamily, viewerSize);
+            var viewerFont = MidFD.Helpers.FontResolver.CreateViewerFont(viewerFamily, viewerSize);
             viewerTextBox.Font = viewerFont;
             viewerMessageLabel.Font = viewerFont;
             if (_largeFileControl != null)

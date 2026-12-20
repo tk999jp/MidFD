@@ -33,8 +33,8 @@ public static class ComboSelectionDialog
             comboBox.SelectedIndex = 0;
         }
 
-        Button confirmation = new Button() { Text = "OK", Left = 196, Width = 80, Top = 72, DialogResult = DialogResult.OK };
-        Button cancel = new Button() { Text = "Cancel", Left = 286, Width = 80, Top = 72, DialogResult = DialogResult.Cancel };
+        Button confirmation = new Button() { Text = MidFD.Services.UiText.Get("dialog.combo_selection.ok"), Left = 196, Width = 80, Top = 72, DialogResult = DialogResult.OK };
+        Button cancel = new Button() { Text = MidFD.Services.UiText.Get("dialog.combo_selection.cancel"), Left = 286, Width = 80, Top = 72, DialogResult = DialogResult.Cancel };
 
         form.Controls.Add(textLabel);
         form.Controls.Add(comboBox);

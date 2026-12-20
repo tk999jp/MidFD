@@ -48,6 +48,7 @@ public sealed class FileOperationProgressFallbackForm : Form
             Height = 24,
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             Text = $"{operationName}中...",
+            AutoEllipsis = true,
             TextAlign = ContentAlignment.MiddleLeft
         };
 
@@ -116,16 +117,61 @@ public sealed class FileOperationProgressFallbackForm : Form
         Controls.AddRange([_titleLabel, _detailLabel, _progressBar, _currentLabel, _cancelButton]);
     }
 
-    public void UpdateProgress(int processedCount, int totalCount, string currentFileName, bool cancelRequested)
+    internal void SetOperationPresentation(string operationName, string? title, string? detail)
+    {
+        string caption = title ?? $"{operationName}中";
+        string description = detail ?? $"{operationName}中...";
+        if (Text != caption) Text = caption;
+        if (_titleLabel.Text != description) _titleLabel.Text = description;
+    }
+
+    public void UpdateProgress(int processedCount, int totalCount, string currentFileName, bool cancelRequested, bool indeterminate = false)
     {
         int safeTotal = Math.Max(1, totalCount);
         int safeProcessed = Math.Clamp(processedCount, 0, safeTotal);
 
         _progressBar.Maximum = safeTotal;
         _progressBar.Value = safeProcessed;
-        _detailLabel.Text = $"{safeProcessed}/{Math.Max(0, totalCount)} 件";
+        _progressBar.Style = indeterminate ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
+        _detailLabel.Text = indeterminate ? "処理件数を確認中" : $"{safeProcessed}/{Math.Max(0, totalCount)} 件";
         _currentLabel.Text = cancelRequested ? "キャンセル要求中..." : TrimForDisplay(currentFileName);
 
+        if (cancelRequested)
+        {
+            MarkCancelRequested();
+        }
+    }
+
+    public void UpdatePackProgress(MidFD.Models.PackProgress progress, bool cancelRequested)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+        bool hasPercent = progress.Phase == MidFD.Models.PackProgressPhase.Processing
+            && progress.Percent is double value && double.IsFinite(value) && value is >= 0 and <= 100;
+        _progressBar.Style = hasPercent ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee;
+        if (_progressBar.Value > 100)
+        {
+            _progressBar.Value = 100;
+        }
+        if (_progressBar.Maximum != 100)
+        {
+            _progressBar.Maximum = 100;
+        }
+        if (hasPercent)
+        {
+            _progressBar.Value = Math.Clamp((int)progress.Percent!.Value, 0, 100);
+        }
+
+        string phase = progress.Phase switch
+        {
+            MidFD.Models.PackProgressPhase.Preparing => "準備中",
+            MidFD.Models.PackProgressPhase.Finalizing => "確定中",
+            _ when hasPercent => $"{progress.Percent:0}%",
+            _ => "処理中"
+        };
+        _detailLabel.Text = $"処理済 {Math.Max(0, progress.CompletedArchives)}/{Math.Max(0, progress.TotalArchives)} 件　{phase}";
+        _currentLabel.Text = cancelRequested || _cancelRequested
+            ? "キャンセル要求中..."
+            : TrimForDisplay(progress.ArchiveName);
         if (cancelRequested)
         {
             MarkCancelRequested();

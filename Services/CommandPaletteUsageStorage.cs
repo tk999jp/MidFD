@@ -2,6 +2,7 @@
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using MidFD.Configuration.Storage;
 using MidFD.Models;
 
 namespace MidFD.Services;
@@ -10,6 +11,8 @@ public static class CommandPaletteUsageStorage
 {
     private const int MaxRecentCommands = 50;
     private static readonly string FilePath;
+    private static readonly string DatabasePath;
+    internal const string UserDataId = "command_palette_usage";
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -20,9 +23,24 @@ public static class CommandPaletteUsageStorage
     {
         string exeDir = AppContext.BaseDirectory;
         FilePath = Path.Combine(exeDir, "command_palette_usage.json");
+        DatabasePath = UserDataSqliteStore.GetSharedDatabasePath(AppContext.BaseDirectory);
     }
 
-    public static CommandPaletteUsageState Load() => Load(FilePath);
+    public static CommandPaletteUsageState Load()
+    {
+        UserDataSqliteStore.LegacyImportResult import = ImportLegacyToDatabase(DatabasePath, FilePath);
+        if (!UserDataSqliteStore.TryLoad(DatabasePath, UserDataId, DeserializeStored,
+                out bool found, out CommandPaletteUsageState? state, out _, out string? error))
+        {
+            LogService.Error($"Failed to load command palette usage from '{DatabasePath}'. {error}");
+            if (UserDataSqliteStore.TryHasEntry(DatabasePath, UserDataId, out bool rowExists, out _) && rowExists)
+                return new CommandPaletteUsageState { LoadFailed = true };
+            return LoadLegacyAsReadOnlyFallback();
+        }
+        if (found) return state!;
+        if (import.State == UserDataSqliteStore.LegacyImportState.Failed) return LoadLegacyAsReadOnlyFallback();
+        return new CommandPaletteUsageState();
+    }
 
     internal static CommandPaletteUsageState Load(string filePath)
     {
@@ -42,7 +60,43 @@ public static class CommandPaletteUsageStorage
         }
     }
 
-    public static bool Save(CommandPaletteUsageState state) => Save(state, FilePath);
+    public static bool Save(CommandPaletteUsageState state)
+    {
+        if (state.LoadFailed)
+        {
+            LogService.Warn("Refusing to overwrite command palette usage after a load or import failure.");
+            return false;
+        }
+        return UserDataSqliteStore.TrySave(DatabasePath, UserDataId, Sanitize(state), JsonOptions, out _);
+    }
+
+    internal static UserDataSqliteStore.LegacyImportResult ImportLegacyToDatabase(string databasePath, string legacyPath)
+        => UserDataSqliteStore.ImportLegacy(databasePath, UserDataId, legacyPath, JsonOptions,
+            DeserializeLegacy, DeserializeStored);
+
+    private static CommandPaletteUsageState? DeserializeLegacy(byte[] bytes)
+    {
+        string json = JsonResourceSafety.DecodeAndValidateJsonBytes(bytes);
+        return DeserializeStored(json);
+    }
+
+    private static CommandPaletteUsageState? DeserializeStored(string json)
+    {
+        CommandPaletteUsageState state = JsonSerializer.Deserialize<CommandPaletteUsageState>(json, JsonOptions)
+            ?? throw new JsonException("Command palette usage payload is empty.");
+        CommandPaletteUsageState sanitized = Sanitize(state);
+        if (sanitized.LoadFailed) throw new InvalidDataException("Unsupported command palette usage schema.");
+        return sanitized;
+    }
+
+    private static CommandPaletteUsageState LoadLegacyAsReadOnlyFallback()
+    {
+        CommandPaletteUsageState fallback = Load(FilePath);
+        fallback.LoadFailed = true;
+        return fallback;
+    }
+
+    internal static string GetLegacyFilePath() => FilePath;
 
     internal static bool Save(CommandPaletteUsageState state, string filePath)
     {

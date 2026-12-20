@@ -2,7 +2,7 @@ using System.Collections.ObjectModel;
 
 namespace MidFD.Services;
 
-/// <summary>Video file containers known to the packaged LibVLC demuxers.</summary>
+/// <summary>Video file extensions recognized by the Viewer open flow.</summary>
 public static class VideoMediaCatalog
 {
     private static readonly string[] Extensions =

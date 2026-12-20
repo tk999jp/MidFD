@@ -6,6 +6,7 @@ namespace MidFD.Configuration;
 public class AppSettings
 {
     public string Profile { get; set; } = string.Empty;
+    public string UiLanguage { get; set; } = "auto";
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public bool? WorkspaceSnapshotEnabledOverride { get; set; }
     public InputSettings Input { get; set; } = new InputSettings();
@@ -21,12 +22,15 @@ public class AppSettings
     public FontSettings Fonts { get; set; } = new FontSettings();
     public WindowSettings Window { get; set; } = new WindowSettings();
     public SessionSettings Session { get; set; } = new SessionSettings();
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public System.Text.Json.JsonElement? MidPlayerPlayback { get; set; }
 
     public AppSettings Clone()
     {
         return new AppSettings
         {
             Profile = Profile ?? string.Empty,
+            UiLanguage = string.IsNullOrWhiteSpace(UiLanguage) ? "auto" : UiLanguage.Trim(),
             WorkspaceSnapshotEnabledOverride = WorkspaceSnapshotEnabledOverride,
             Input = (Input ?? new InputSettings()).Clone(),
             SevenZip = (SevenZip ?? new SevenZipSettings()).Clone(),
@@ -40,12 +44,14 @@ public class AppSettings
             BrowserTabs = (BrowserTabs ?? new BrowserTabSettings()).Clone(),
             Fonts = (Fonts ?? new FontSettings()).Clone(),
             Window = (Window ?? new WindowSettings()).Clone(),
-            Session = (Session ?? new SessionSettings()).Clone()
+            Session = (Session ?? new SessionSettings()).Clone(),
+            MidPlayerPlayback = MidPlayerPlayback?.Clone()
         };
     }
 
     public void NormalizeChildren()
     {
+        UiLanguage = string.IsNullOrWhiteSpace(UiLanguage) ? "auto" : UiLanguage.Trim();
         Input ??= new InputSettings();
         Input.MouseGestureCommandMap ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         Input.BrowserKeyCommandOverrides ??= new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -117,6 +123,7 @@ public class AppSettings
 
 public class AppearanceSettings
 {
+    public const string SystemDefaultDateFormat = "SystemDefault";
     public const string AutoColorSelectionMode = "AutoFromInputProfile";
     public const string ExplicitColorSelectionMode = "ExplicitPreset";
 
@@ -136,7 +143,7 @@ public class AppearanceSettings
     public string DateFormat { get; set; } = "yyyy-MM-dd HH:mm";
     public string SizeFormat { get; set; } = "HumanReadable";
     public bool ShowFunctionBar { get; set; } = true;
-    public bool ShowBrowserToolbar { get; set; } = false;
+    public bool ShowBrowserToolbar { get; set; } = true;
     public bool ShowPathAsBreadcrumb { get; set; } = false;
 
     public bool UseCustomFileListColors { get; set; } = false;
@@ -335,10 +342,13 @@ public class LoggingSettings
 
 public class WindowSettings
 {
+    public const int DefaultWidth = 1280;
+    public const int DefaultHeight = 800;
+
     public int X { get; set; } = -1;
     public int Y { get; set; } = -1;
-    public int Width { get; set; } = 800;
-    public int Height { get; set; } = 600;
+    public int Width { get; set; } = DefaultWidth;
+    public int Height { get; set; } = DefaultHeight;
     public FormWindowState State { get; set; } = FormWindowState.Normal;
 
     public void SetState(int value)
@@ -566,9 +576,9 @@ public class BrowserTabSessionState
 
 public class FontSettings
 {
-    public string FileListFontFamily { get; set; } = MidFD.Helpers.FontResolver.ResolveMonospaceFontFamily();
+    public string FileListFontFamily { get; set; } = MidFD.Helpers.FontResolver.SystemDefaultFontFamily;
     public float FileListFontSize { get; set; } = 11.0f;
-    public string ViewerFontFamily { get; set; } = MidFD.Helpers.FontResolver.ResolveMonospaceFontFamily();
+    public string ViewerFontFamily { get; set; } = MidFD.Helpers.FontResolver.SystemDefaultFontFamily;
     public float ViewerFontSize { get; set; } = 10.0f;
 
     public FontSettings Clone() => (FontSettings)MemberwiseClone();
@@ -604,6 +614,7 @@ public class PreviewSettings
     }
     public bool VideoStillInitialSecondsMigratedToZero { get; set; } = false;
     public bool VideoStillPreviewEnabled { get; set; } = true;
+    // Retained for reading legacy settings payloads only; these values have no runtime consumer.
     public string? VideoToolDirectory { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -703,6 +714,7 @@ public class FileOperationsSettings
     public bool ClipboardPasteTextAsFileEnabled { get; set; } = false;
     public bool EnableDragArchiveHandoff { get; set; } = false;
     public bool IncludeDragZipManifest { get; set; } = false;
+    public bool CascadeMidFdContextMenu { get; set; } = true;
     public List<string> NewFileExtensions { get; set; } = CreateDefaultNewFileExtensions();
 
     public static List<string> CreateDefaultNewFileExtensions()

@@ -1,5 +1,9 @@
 extern alias MidPlayerLite;
+extern alias MidPlayerPlayback;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using MidFD.Configuration;
 using MidFD.Services;
 using MidFD.Dialogs;
@@ -9,29 +13,134 @@ using MidFD.Runtime;
 using MidPlayerRuntimeFeatures = MidPlayerLite::MidFD.MidPlayerRuntimeFeatures;
 using SusiePluginInspectionApi = MidPlayerLite::MidFD.SusiePluginInspectionApi;
 using SusiePluginInspectionResult = MidPlayerLite::MidFD.SusiePluginInspectionResult;
+using MidPlayerPlaybackSettingsEditor = MidPlayerPlayback::MidFD.Standalone.StandalonePlaybackSettingsEditor;
 
 namespace MidFD;
 
 /// <summary>
 /// 設定フォーム。既存設定を壊さず、OK 押下時のみ AppSettings を保存する。
 /// </summary>
-public class SettingsForm : Form
+public class SettingsForm : Form, IMessageFilter
 {
-    private const string FontPreviewSampleText =
-        "貴社の記者が汽車で帰社した。\r\n" +
-        "Aaあぁアァ亜宇 0123456789 ()[]{}<>\r\n" +
-        "Yesterday all my troubles seemed so far away.";
+    private const int WmMouseWheel = 0x020A;
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeComboBoxInfo
+    {
+        public uint Size;
+        public NativeRect ItemRect;
+        public NativeRect ButtonRect;
+        public uint ButtonState;
+        public IntPtr ComboWindow;
+        public IntPtr ItemWindow;
+        public IntPtr ListWindow;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetComboBoxInfo(IntPtr comboWindow, ref NativeComboBoxInfo info);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(IntPtr parentWindow, IntPtr childWindow);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr windowHandle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr windowHandle, out NativeRect rect);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr windowHandle, int message, IntPtr wParam, IntPtr lParam);
+
+    private sealed class SettingsPageContext(string categoryId, string pageId, string title)
+    {
+        public string CategoryId { get; } = categoryId;
+        public string PageId { get; } = pageId;
+        public string Title { get; } = title;
+        public Panel Root { get; } = new() { Dock = DockStyle.Fill, Visible = false };
+        public Panel Content { get; } = new() { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(8) };
+        public int InitialContentExtent { get; set; }
+    }
+
+    private sealed class SettingsScrollHostPanel : Panel
+    {
+        public SettingsScrollHostPanel()
+        {
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = false;
+        }
+    }
+
+    private sealed record SettingsNavigationCategory(string Id, string TextKey, string Fallback);
+
+    private sealed class SettingsCategoryContext(string id)
+    {
+        public string Id { get; } = id;
+        public Panel Root { get; } = new() { Dock = DockStyle.Fill };
+        public SettingsScrollHostPanel ScrollHost { get; } = new() { Dock = DockStyle.Fill, AutoScroll = true };
+        public Panel Stack { get; } = new() { Location = Point.Empty };
+        public List<SettingsPageContext> Sections { get; } = new();
+        public bool IsLayingOut { get; set; }
+        public bool WheelControlsTracked { get; set; }
+        public int DesiredScrollOffset { get; set; }
+    }
+
+    private sealed class LayoutBatch : IDisposable
+    {
+        private readonly Control _control;
+        private bool _resumed;
+        public LayoutBatch(Control control) { _control = control; _control.SuspendLayout(); }
+        public void Dispose()
+        {
+            if (_resumed) return;
+            _resumed = true;
+            _control.ResumeLayout(true);
+        }
+    }
+    private const int FontPreviewSampleMinimumHeightLogical = 44;
+    private const int FontPreviewSampleMaximumHeightLogical = 240;
+    private const int FontPreviewSampleBottomPaddingLogical = 20;
+    private const int FontPreviewSampleInnerPaddingLogical = 6;
+    private const int FontPreviewSampleRightMarginLogical = 12;
+    private const int FontPreviewSampleControlGapLogical = 12;
 
     private readonly AppSettings _settings;
     private readonly ISettingsApplicationPort _settingsApplication;
     private readonly Func<string, CommandExecutionContext, bool>? _executeCommand;
     private readonly Func<bool> _isFileOperationBusy;
+    private readonly Func<System.Text.Json.JsonElement?, string?, MidPlayerPlaybackSettingsEditor>? _mediaPlaybackEditorFactory;
+    private readonly Func<System.Text.Json.JsonElement?>? _latestMidPlayerPayload;
+    private readonly Func<bool>? _confirmLanguageRestart;
+    private MidPlayerPlaybackSettingsEditor? _mediaPlaybackEditor;
+    private bool _externalStatusEnabled;
     private readonly System.Windows.Forms.Timer _busyAvailabilityTimer = new() { Interval = 200 };
     private Button? _settingsSaveButton;
     private Button? _settingsApplyButton;
     private Button? _settingsExportButton;
     private Button? _settingsImportButton;
     private Configuration.SettingsSqliteStore.SettingsSaveResult? _lastSettingsSaveResult;
+    private string _lastPersistedUiLanguage = "auto";
 
     private readonly TextBox _sevenZipPathBox;
     private readonly ComboBox _packDialogModeCombo;
@@ -53,6 +162,8 @@ public class SettingsForm : Form
     private NumericUpDown _browserTabMultiDirectoryOpenThresholdBox = null!;
     private readonly ComboBox _viewerFontCombo;
     private readonly NumericUpDown _viewerFontSizeBox;
+    private TextBox _fileListFontSample = null!;
+    private TextBox _viewerFontSample = null!;
     private readonly ComboBox _colorThemeCombo;
     private readonly CheckBox _showExtensionsCheckBox;
     private readonly CheckBox _showBrowserTabCategoryRowCheckBox;
@@ -67,6 +178,7 @@ public class SettingsForm : Form
     private readonly ComboBox _fileDisplayModeCombo;
     private readonly ComboBox _dateFormatCombo;
     private readonly ComboBox _sizeFormatCombo;
+    private ComboBox _uiLanguageCombo = null!;
     private readonly CheckBox _viewerWordWrapCheckBox;
     private ComboBox _markdownViewerModeCombo = null!;
     private readonly CheckBox _reuseImageViewerCheckBox;
@@ -75,11 +187,8 @@ public class SettingsForm : Form
     private readonly CheckBox _defaultMediaViewerPlaybackLockedCheckBox;
     private readonly ComboBox _videoSeekStepSecondsCombo;
     private readonly ComboBox _videoPlaybackVolumeCombo;
-    private ComboBox _videoPlaybackBackendCombo = null!;
     private readonly CheckBox _useCustomColorsCheckBox;
     private readonly CheckBox _enableColorAssistCheckBox;
-    private readonly TextBox _videoStillPreviewFfmpegPathBox;
-    private readonly Label _videoStillPreviewFfmpegStatusLabel;
     private readonly DataGridView _susiePluginsGrid;
     private readonly DataGridView _decoderSelectionGrid;
     private readonly TextBox _disabledStandardExtensionsBox;
@@ -96,6 +205,7 @@ public class SettingsForm : Form
     private readonly CheckBox _clipboardPasteTextAsFileCheckBox;
     private CheckBox _enableDragArchiveHandoffCheckBox = null!;
     private CheckBox _includeDragZipManifestCheckBox = null!;
+    private CheckBox _cascadeMidFdContextMenuCheckBox = null!;
     private readonly CheckBox _restoreStartupStateCheckBox;
     private readonly CheckBox _restoreTabsOnStartupCheckBox;
     private readonly CheckBox _restoreLastPathCheckBox;
@@ -109,6 +219,35 @@ public class SettingsForm : Form
     private readonly CheckBox _enableDetailedLogCheckBox;
     private readonly ToolTip _statusToolTip = new();
     private readonly CommandRegistry _commandRegistry = new();
+    private readonly Dictionary<string, string> _installedFontNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Control> _externalLocalizationRoots = new();
+    private readonly TreeView _settingsNavigationTree = new()
+    {
+        Dock = DockStyle.Fill,
+        HideSelection = false,
+        FullRowSelect = true,
+        ShowLines = true,
+        ShowPlusMinus = true,
+        ShowRootLines = false,
+        BorderStyle = BorderStyle.None,
+        TabStop = true
+    };
+    private readonly Panel _settingsPageHost = new() { Dock = DockStyle.Fill };
+    private readonly Dictionary<string, SettingsPageContext> _settingsPages = new(StringComparer.Ordinal);
+    private readonly List<SettingsPageContext> _settingsPageOrder = new();
+    private readonly Dictionary<string, SettingsCategoryContext> _settingsCategoryPages = new(StringComparer.Ordinal);
+    private readonly Dictionary<Control, Rectangle> _settingsInitialBounds = new();
+    private SettingsCategoryContext? _selectedSettingsCategory;
+    private readonly HashSet<Control> _settingsWheelTrackedControls = new();
+    private ComboBox? _expandedSettingsComboBox;
+    private int _settingsWheelDeltaRemainder;
+    private bool _settingsNavigationReady;
+    private Panel? _hostedVideoSettingsSupplement;
+    private bool _mediaPlaybackSectionsInitialized;
+    private bool _suppressFontPreviewEvents;
+    private FileListColorResolver.ResolvedColors? _drawPreviewColors;
+    private FunctionPreviewPalette _functionPreviewPalette = new(Color.Black, Color.Gray, Color.White, Color.Black);
+    private Color[]? _fieldSwatchColors;
     private Dictionary<string, string> _mouseGestureCommandMapDraft;
     private Dictionary<string, List<string>> _browserKeyCommandOverridesDraft;
     private Dictionary<string, string?> _functionBarCommandOverridesStandardDraft;
@@ -128,6 +267,7 @@ public class SettingsForm : Form
     private Dictionary<string, FunctionBarLabelOverride> _functionBarLabelOverridesAltStandardDraft = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, FunctionBarLabelOverride> _functionBarLabelOverridesAltFdCompatibleDraft = new(StringComparer.OrdinalIgnoreCase);
     private CheckBox? _showFunctionBarTooltipsCheckBox;
+    private ComboBox? _incrementalSearchModeCombo;
 
     // 配色タブ用の新規追加フィールド
     private readonly Button _deleteColorPresetButton;
@@ -157,11 +297,16 @@ public class SettingsForm : Form
         Operation = 2,
         InputAssignment = 3,
         External = 4,
-        StartupAndLog = 5
+        StartupAndLog = 5,
+        MediaPlayback = 6,
+        MediaPlaybackMidi = 7,
+        Language = 8
     }
 
     public event EventHandler? SettingsApplied;
     public bool ImportedSettingsApplied { get; private set; }
+    internal bool RestartRequested { get; private set; }
+    internal bool ClosedByApplyingRestart { get; private set; }
 
     public SettingsForm(
         AppSettings settings,
@@ -177,13 +322,22 @@ public class SettingsForm : Form
         InitialTab initialTab,
         ISettingsApplicationPort? settingsApplication = null,
         Func<string, CommandExecutionContext, bool>? executeCommand = null,
-        Func<bool>? isFileOperationBusy = null)
+        Func<bool>? isFileOperationBusy = null,
+        Func<System.Text.Json.JsonElement?, string?, MidPlayerPlaybackSettingsEditor>? mediaPlaybackEditorFactory = null,
+        Func<System.Text.Json.JsonElement?>? latestMidPlayerPayload = null,
+        Func<bool>? confirmLanguageRestart = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        using var formLayout = new LayoutBatch(this);
+        DoubleBuffered = true;
         _settingsApplication = settingsApplication ?? new SettingsApplicationCoordinator();
         _executeCommand = executeCommand;
         _isFileOperationBusy = isFileOperationBusy ?? (() => false);
+        _mediaPlaybackEditorFactory = mediaPlaybackEditorFactory;
+        _latestMidPlayerPayload = latestMidPlayerPayload;
+        _confirmLanguageRestart = confirmLanguageRestart;
         _settings = _settingsApplication.CreateSettingsDraft(settings, effectiveProfile);
+        _lastPersistedUiLanguage = NormalizeUiLanguageForComparison(settings.UiLanguage);
 
         _mouseGestureCommandMapDraft = new Dictionary<string, string>(_settings.Input.MouseGestureCommandMap, StringComparer.OrdinalIgnoreCase);
         _browserKeyCommandOverridesDraft = new Dictionary<string, List<string>>(_settings.Input.BrowserKeyCommandOverrides, StringComparer.OrdinalIgnoreCase);
@@ -204,49 +358,29 @@ public class SettingsForm : Form
         _useCustomColorsCheckBox = new CheckBox { Checked = _settings.Appearance.UseCustomFileListColors };
 
         Text = "設定";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
         Padding = new Padding(12);
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(1088, 820);
+        Rectangle workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+        int initialWidth = Math.Min(880, Math.Max(560, workArea.Width - 80));
+        int initialHeight = Math.Min(620, Math.Max(460, workArea.Height - 100));
+        ClientSize = new Size(initialWidth, initialHeight);
+        MinimumSize = new Size(Math.Min(720, initialWidth), Math.Min(500, initialHeight));
 
-        var tabs = new TabControl
+        var navigationSplit = new SplitContainer
         {
-            Dock = DockStyle.Fill
+            Dock = DockStyle.Fill,
+            FixedPanel = FixedPanel.Panel1,
+            IsSplitterFixed = false
         };
-
-        var tabDisplay = CreateTab("表示");
-        var tabColor = CreateTab("配色");
-        var tabOperation = CreateTab("操作");
-        var tabInputAssignment = CreateTab("入力割り当て");
-        var tabExternal = CreateTab("外部連携");
-        var tabStartupAndLog = CreateTab("起動・ログ");
-        var tabImageDecoders = CreateTab("画像デコーダー");
-
-        tabs.TabPages.AddRange(new[]
-        {
-            tabDisplay,
-            tabColor,
-            tabOperation,
-            tabInputAssignment,
-            tabExternal,
-            tabImageDecoders,
-            tabStartupAndLog
-        });
-
-        TabPage initialPage = initialTab switch
-        {
-            InitialTab.Display => tabDisplay,
-            InitialTab.Color => tabColor,
-            InitialTab.Operation => tabOperation,
-            InitialTab.InputAssignment => tabInputAssignment,
-            InitialTab.External => tabExternal,
-            InitialTab.StartupAndLog => tabStartupAndLog,
-            _ => tabDisplay
-        };
+        navigationSplit.Panel1.Padding = new Padding(2, 4, 4, 4);
+        navigationSplit.Panel2.Padding = new Padding(4);
+        navigationSplit.Panel1.Controls.Add(_settingsNavigationTree);
+        navigationSplit.Panel2.Controls.Add(_settingsPageHost);
 
         var bottomPanel = new Panel
         {
@@ -254,24 +388,40 @@ public class SettingsForm : Form
             Height = 52
         };
 
-        Controls.Add(tabs);
+        Controls.Add(navigationSplit);
         Controls.Add(bottomPanel);
-        tabs.SelectedTab = initialPage;
-        Shown += (_, _) =>
-        {
-            tabs.SelectedTab = initialPage;
-        };
 
         string[] fonts = GetInstalledFontNames();
-        string[] dateFormats = { "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy-MM-dd(ddd) HH:mm" };
+        foreach (string font in fonts) _installedFontNames[font] = font;
+        string[] fontOptions = [MidFD.Helpers.FontResolver.SystemDefaultFontFamily, .. fonts];
+        string[] dateFormats = { "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy-MM-dd(ddd) HH:mm", AppearanceSettings.SystemDefaultDateFormat };
         string[] sizeFormats = { "HumanReadable", "Bytes", "KB/MB" };
 
-        tabDisplay.AutoScroll = false;
-        tabColor.AutoScroll = false;
+        SettingsPageContext fileListPage = CreateSettingsPage("display", "display.file-list", "settings.navigation.page.fileList");
+        SettingsPageContext tabsNavigationPage = CreateSettingsPage("display", "display.tabs-navigation", "settings.navigation.page.tabsNavigation");
+        SettingsPageContext colorPage = CreateSettingsPage("display", "display.colors", "settings.navigation.page.colors");
+        SettingsPageContext viewerPage = CreateSettingsPage("viewer", "viewer.display-behavior", "settings.navigation.page.viewerDisplay");
+        SettingsPageContext decoderPage = CreateSettingsPage("viewer", "viewer.image-decoders", "settings.navigation.page.imageDecoders");
+        SettingsPageContext fileOperationsPage = CreateSettingsPage("operations", "operations.file-operations", "settings.navigation.page.fileOperations");
+        SettingsPageContext deleteTrashPage = CreateSettingsPage("operations", "operations.delete-trash", "settings.navigation.page.deleteTrash");
+        SettingsPageContext searchInputPage = CreateSettingsPage("operations", "operations.search-input", "settings.navigation.page.searchInput");
+        CreateSettingsPage("operations", "operations.input-assignments", "settings.navigation.page.inputAssignments");
+        SettingsPageContext dragZipPage = CreateSettingsPage("operations", "operations.drag-zip", "settings.navigation.page.dragZip");
+        CreateSettingsPage("media", "media.player", "settings.navigation.page.player");
+        SettingsPageContext videoPage = CreateSettingsPage("media", "media.video", "settings.navigation.page.video");
+        CreateSettingsPage("media", "media.keyboard-mouse", "settings.navigation.page.keyboardMouse");
+        CreateSettingsPage("media", "media.audio", "settings.navigation.page.audio");
+        CreateSettingsPage("media", "media.midi", "settings.navigation.page.midi");
+        CreateSettingsPage("media", "media.playlist", "settings.navigation.page.playlist");
+        SettingsPageContext externalToolsPage = CreateSettingsPage("external", "external.apps-tools", "settings.navigation.page.externalTools");
+        SettingsPageContext externalEditorPage = CreateSettingsPage("external", "external.editor", "settings.navigation.page.externalEditor");
+        SettingsPageContext generalPage = CreateSettingsPage("general", "general.basic", "settings.navigation.page.general");
+        SettingsPageContext startupPage = CreateSettingsPage("general", "general.startup", "settings.navigation.page.startupRestore");
+        SettingsPageContext loggingPage = CreateSettingsPage("general", "general.logging", "settings.navigation.page.logging");
 
         (_filerFontCombo, _filerFontSizeBox, _browserTabFontSizeBox, _browserTabWidthBox, _showBrowserTabCategoryRowCheckBox, _showExtensionsCheckBox, _showDirectoryMarkerCheckBox, _showHiddenFilesCheckBox, _showItemIconsCheckBox, _useUnderlineCursorCheckBox, _showFunctionBarCheckBox, _showBrowserToolbarCheckBox, _showPathAsBreadcrumbCheckBox, _fileDisplayModeCombo, _dateFormatCombo, _sizeFormatCombo,
          _viewerFontCombo, _viewerFontSizeBox, _viewerWordWrapCheckBox, _markdownViewerModeCombo, _reuseImageViewerCheckBox, _closeImageViewerOnNonImageCheckBox, _rememberImageViewerBoundsCheckBox, _defaultMediaViewerPlaybackLockedCheckBox)
-            = BuildDisplayAndPreviewTab(tabDisplay, fonts, dateFormats, sizeFormats);
+            = BuildDisplayAndPreviewTab(fileListPage.Content, tabsNavigationPage.Content, viewerPage.Content, generalPage.Content, fontOptions, dateFormats, sizeFormats);
         _workspaceSnapshotEnabledCheckBox.CheckedChanged += (_, _) =>
         {
             if (!_suppressWorkspaceSnapshotSettingEvents)
@@ -280,7 +430,7 @@ public class SettingsForm : Form
             }
         };
 
-        ColorTabResult colorTabResult = BuildColorTab(tabColor);
+        ColorTabResult colorTabResult = BuildColorTab(colorPage.Content);
         _enableColorAssistCheckBox = colorTabResult.EnableColorAssistCheckBox;
         _colorThemeCombo = colorTabResult.ColorThemeCombo;
         _deleteColorPresetButton = colorTabResult.DeleteColorPresetButton;
@@ -297,17 +447,19 @@ public class SettingsForm : Form
 
         (_confirmDeleteCheckBox, _confirmPermanentDeleteCheckBox, _useMidFdManagedTrashCheckBox, _managedTrashAutoHandoffCheckBox, _managedTrashUndoRetentionDaysBox, _managedTrashRetentionPresetBox, _reloadAfterFileOperationCheckBox, _selectCreatedItemCheckBox, _clipboardPasteTextAsFileCheckBox,
          _enableMouseGesturesCheckBox, _videoSeekStepSecondsCombo, _videoPlaybackVolumeCombo)
-            = BuildOperationAndInputTab(tabOperation);
+            = BuildOperationAndInputTab(deleteTrashPage.Content, fileOperationsPage.Content, searchInputPage.Content, videoPage.Content, dragZipPage.Content);
 
-        _embeddedInputAssignmentView = BuildInputAssignmentTab(tabInputAssignment);
-
-        tabStartupAndLog.AutoScroll = false;
+        _embeddedInputAssignmentView = BuildInputAssignmentTab();
+        if (_incrementalSearchModeCombo is not null)
+        {
+            _incrementalSearchModeCombo.SelectedValueChanged += (_, _) => SyncShiftSearchModeFromControls();
+        }
 
         (_restoreStartupStateCheckBox, _restoreTabsOnStartupCheckBox, _restoreLastPathCheckBox, _restoreDisplayStateCheckBox, _restoreWindowBoundsCheckBox, _restoreColumnCountCheckBox, _restoreSortCheckBox)
-            = BuildLaunchAndRestoreTab(tabStartupAndLog);
+            = BuildLaunchAndRestoreTab(startupPage.Content);
 
-        (_sevenZipPathBox, _packDialogModeCombo, _diffPathBox, _editorPathBox, _editorSearchHitArgumentTemplateBox, _applyEditorArgumentPresetButton, _editorArgumentPresetStatusLabel, _videoStillPreviewFfmpegPathBox, _sevenZipStatusLabel, _diffStatusLabel, _editorStatusLabel, _videoStillPreviewFfmpegStatusLabel)
-            = BuildExternalTab(tabExternal);
+        (_sevenZipPathBox, _packDialogModeCombo, _diffPathBox, _editorPathBox, _editorSearchHitArgumentTemplateBox, _applyEditorArgumentPresetButton, _editorArgumentPresetStatusLabel, _sevenZipStatusLabel, _diffStatusLabel, _editorStatusLabel)
+            = BuildExternalTab(externalToolsPage.Content, externalEditorPage.Content);
         _lastPresetEditorPath = NullIfEmpty(_editorPathBox.Text);
         _editorSearchHitArgumentTemplateBox.TextChanged += (_, _) =>
         {
@@ -319,15 +471,14 @@ public class SettingsForm : Form
         _editorPathBox.Leave += (_, _) => CommitExternalEditorPathSelection(force: false);
         RefreshExternalEditorPresetStatus();
 
-        (_susiePluginsGrid, _decoderSelectionGrid, _disabledStandardExtensionsBox) = BuildImageDecoderTab(tabImageDecoders);
+        (_susiePluginsGrid, _decoderSelectionGrid, _disabledStandardExtensionsBox) = BuildImageDecoderTab(decoderPage.Content);
 
-        (_enableLogCheckBox, _enableDetailedLogCheckBox) = BuildLogTab(tabStartupAndLog);
+        (_enableLogCheckBox, _enableDetailedLogCheckBox) = BuildLogTab(loggingPage.Content);
 
         InitializeColorTabState();
         _suppressColorUiEvents = false;
 
-        _videoStillPreviewFfmpegPathBox.TextChanged += (_, _) => RefreshExternalStatus();
-        RefreshExternalStatus();
+        BuildSettingsCategoryPages();
 
         var btnOk = new Button
         {
@@ -385,12 +536,26 @@ public class SettingsForm : Form
         bottomPanel.Controls.Add(btnExport);
         bottomPanel.Controls.Add(btnImport);
 
+        LocalizeOwnSettingsControls(this);
+        foreach (SettingsPageContext page in _settingsPageOrder)
+        {
+            LocalizeOwnSettingsControls(page.Root);
+        }
+
+        BuildSettingsNavigation(MapInitialTabToPage(initialTab));
+
         AcceptButton = btnOk;
         CancelButton = btnCancel;
 
         _busyAvailabilityTimer.Tick += (_, _) => UpdateBusyCommandAvailability();
         Shown += (_, _) =>
         {
+            Application.AddMessageFilter(this);
+            PerformLayout();
+            navigationSplit.PerformLayout();
+            ConfigureSettingsNavigationSplit(navigationSplit, Math.Clamp(initialWidth / 5, 180, 230));
+            if (_selectedSettingsCategory is not null)
+                ConfigureSettingsCategoryLayout(_selectedSettingsCategory);
             UpdateBusyCommandAvailability();
             _busyAvailabilityTimer.Start();
         };
@@ -408,16 +573,820 @@ public class SettingsForm : Form
         };
         FormClosed += (_, _) =>
         {
+            Application.RemoveMessageFilter(this);
             _busyAvailabilityTimer.Stop();
             _busyAvailabilityTimer.Dispose();
+            _mediaPlaybackEditor?.Dispose();
         };
+        Disposed += (_, _) => _mediaPlaybackEditor?.Dispose();
+        Disposed += (_, _) => { if (!_embeddedInputAssignmentView.IsDisposed) _embeddedInputAssignmentView.Dispose(); };
+    }
+
+    private static string GetSettingsLiteralKey(string sourceText)
+    {
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(sourceText));
+        return $"settings.text.{Convert.ToHexString(digest)[..16].ToLowerInvariant()}";
+    }
+
+    private static string LocalizeSettingsText(string sourceText)
+    {
+        string key = GetSettingsLiteralKey(sourceText);
+        string translated = UiText.Get(key);
+        return string.Equals(translated, key, StringComparison.Ordinal) ? sourceText : translated;
+    }
+
+    private static string FormatSettingsText(string key, params object?[] arguments)
+        => UiText.Format($"settings.{key}", arguments);
+
+    private static string LocalizeSettingsTransferMessage(SettingsSqliteStore.SettingsTransferResult result)
+    {
+        if (result.PayloadStatus is SettingsSqliteStore.SettingsPayloadVersionStatus.UnsupportedOlder
+            or SettingsSqliteStore.SettingsPayloadVersionStatus.UnsupportedFuture)
+        {
+            return FormatSettingsText(
+                "transfer.unsupportedPayload",
+                result.PayloadVersion ?? 0,
+                result.SupportedPayloadVersion);
+        }
+
+        return LocalizeSettingsText(result.UserMessage);
+    }
+
+    private static string LocalizeEditorArgumentTemplateError(string? error)
+    {
+        if (string.IsNullOrEmpty(error))
+        {
+            return string.Empty;
+        }
+
+        const string unknownPlaceholderPrefix = "未定義のplaceholderです: ";
+        if (error.StartsWith(unknownPlaceholderPrefix, StringComparison.Ordinal))
+        {
+            return FormatSettingsText(
+                "validation.editorTemplate.unknownPlaceholder",
+                error[unknownPlaceholderPrefix.Length..]);
+        }
+
+        string? key = error switch
+        {
+            "引数テンプレートが空です。" => "validation.editorTemplate.empty",
+            "引数テンプレートにNULまたは改行を含めることはできません。" => "validation.editorTemplate.lineBreak",
+            "引数テンプレートの引用符が閉じていません。" => "validation.editorTemplate.unclosedQuote",
+            "引数テンプレートには {file} が必要です。" => "validation.editorTemplate.fileRequired",
+            "引数テンプレートに対応しない '}' があります。" => "validation.editorTemplate.unexpectedClosingBrace",
+            "引数テンプレートのplaceholderが閉じていません。" => "validation.editorTemplate.unclosedPlaceholder",
+            _ => null
+        };
+
+        return key is null ? error : UiText.Get($"settings.{key}");
+    }
+
+    private void LocalizeOwnSettingsControls(Control root)
+        => LocalizeSettingsControls(root, _externalLocalizationRoots);
+
+    private SettingsPageContext CreateSettingsPage(string categoryId, string pageId, string titleKey)
+    {
+        string pageTitle = UiText.Get(titleKey);
+        if (string.Equals(pageTitle, titleKey, StringComparison.Ordinal))
+            pageTitle = pageId;
+        var page = new SettingsPageContext(categoryId, pageId, pageTitle);
+        page.Root.Name = $"SettingsPage_{pageId.Replace('.', '_').Replace('-', '_')}";
+        page.Root.Size = new Size(880, 680);
+        page.Content.Name = $"SettingsContent_{pageId.Replace('.', '_').Replace('-', '_')}";
+        page.Content.Size = new Size(860, 632);
+
+        var header = new Panel { Dock = DockStyle.Top, Height = 38, Padding = new Padding(8, 4, 8, 6) };
+        var title = new Label
+        {
+            Text = page.Title,
+            Dock = DockStyle.Fill,
+            Font = new Font(Font, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true
+        };
+        title.Disposed += (_, _) => title.Font.Dispose();
+        header.Controls.Add(title);
+        header.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = SystemColors.ControlDark });
+        page.Root.Controls.Add(page.Content);
+        page.Root.Controls.Add(header);
+
+        _settingsPages.Add(pageId, page);
+        _settingsPageOrder.Add(page);
+        return page;
+    }
+
+    public bool PreFilterMessage(ref Message m)
+    {
+        if (m.Msg != WmMouseWheel)
+            return false;
+
+        long lParam = m.LParam.ToInt64();
+        NativePoint wheelPoint = new()
+        {
+            X = unchecked((short)(lParam & 0xFFFF)),
+            Y = unchecked((short)((lParam >> 16) & 0xFFFF))
+        };
+
+        if (!Visible || _selectedSettingsCategory is not { } category)
+        {
+            return false;
+        }
+
+        if (TryForwardMouseWheelToExpandedComboBox(ref m, wheelPoint))
+        {
+            return true;
+        }
+
+        if (!category.ScrollHost.IsHandleCreated || !category.ScrollHost.Visible)
+        {
+            return false;
+        }
+
+        Rectangle visibleViewport = category.ScrollHost.RectangleToScreen(category.ScrollHost.ClientRectangle);
+        if (!visibleViewport.Contains(wheelPoint.X, wheelPoint.Y))
+        {
+            return false;
+        }
+
+        if (!IsHandleCreated)
+        {
+            return false;
+        }
+        IntPtr settingsWindow = Handle;
+        if (m.HWnd != settingsWindow && !IsChild(settingsWindow, m.HWnd))
+        {
+            return false;
+        }
+
+        IntPtr hoveredWindow = WindowFromPoint(wheelPoint);
+        bool belongsToSelectedCategory = false;
+        DataGridView? hoveredDataGridView = null;
+        Control? hoveredControl = null;
+        if (hoveredWindow != IntPtr.Zero)
+        {
+            if (hoveredWindow != settingsWindow && !IsChild(settingsWindow, hoveredWindow))
+            {
+                return false;
+            }
+
+            hoveredControl = Control.FromChildHandle(hoveredWindow);
+            for (Control? current = hoveredControl; current is not null; current = current.Parent)
+            {
+                if (hoveredDataGridView is null && current is DataGridView grid)
+                    hoveredDataGridView = grid;
+
+                if (ReferenceEquals(current, category.Root))
+                {
+                    belongsToSelectedCategory = true;
+                    break;
+                }
+            }
+        }
+        if (belongsToSelectedCategory
+            && hoveredDataGridView is { ContainsFocus: true, IsHandleCreated: true } focusedGrid)
+        {
+            _settingsWheelDeltaRemainder = 0;
+            SendMessage(focusedGrid.Handle, m.Msg, m.WParam, m.LParam);
+            return true;
+        }
+
+        int wheelDelta = unchecked((short)((m.WParam.ToInt64() >> 16) & 0xFFFF));
+        if (wheelDelta == 0)
+        {
+            return true;
+        }
+
+        _settingsWheelDeltaRemainder += wheelDelta;
+        int deltaPerNotch = Math.Max(1, SystemInformation.MouseWheelScrollDelta);
+        int notches = _settingsWheelDeltaRemainder / deltaPerNotch;
+        _settingsWheelDeltaRemainder -= notches * deltaPerNotch;
+        if (notches == 0)
+        {
+            return true;
+        }
+
+        int lines = SystemInformation.MouseWheelScrollLines;
+        int scrollAmount = lines == -1
+            ? Math.Max(1, category.ScrollHost.ClientSize.Height)
+            : Math.Max(0, lines) * Math.Max(20, category.Stack.Font.Height);
+        int currentOffset = Math.Max(0, -category.ScrollHost.AutoScrollPosition.Y);
+        int maximumOffset = GetMaximumScrollOffset(category.ScrollHost, category.Stack.Height);
+        int nextOffset = Math.Clamp(currentOffset - notches * scrollAmount, 0, maximumOffset);
+        if (maximumOffset > 0)
+            category.DesiredScrollOffset = nextOffset;
+        category.ScrollHost.AutoScrollPosition = new Point(0, nextOffset);
+        return true;
+    }
+
+    private bool TryForwardMouseWheelToExpandedComboBox(ref Message message, NativePoint wheelPoint)
+    {
+        ComboBox? combo = _expandedSettingsComboBox;
+        if (combo is null || combo.IsDisposed || !combo.DroppedDown || !combo.IsHandleCreated)
+        {
+            if (combo is null || combo.IsDisposed || !combo.DroppedDown)
+                _expandedSettingsComboBox = null;
+            return false;
+        }
+
+        var info = new NativeComboBoxInfo
+        {
+            Size = (uint)Marshal.SizeOf<NativeComboBoxInfo>()
+        };
+        if (!GetComboBoxInfo(combo.Handle, ref info)
+            || info.ListWindow == IntPtr.Zero
+            || !IsWindowVisible(info.ListWindow))
+            return false;
+
+        bool pointerOverList = GetWindowRect(info.ListWindow, out NativeRect listRect)
+            && wheelPoint.X >= listRect.Left && wheelPoint.X < listRect.Right
+            && wheelPoint.Y >= listRect.Top && wheelPoint.Y < listRect.Bottom;
+        IntPtr hoveredWindow = WindowFromPoint(wheelPoint);
+        bool pointerTargetsList = IsNativeChildOrSelf(hoveredWindow, info.ListWindow);
+        if (!pointerOverList || !pointerTargetsList)
+            return false;
+        SendMessage(info.ListWindow, message.Msg, message.WParam, message.LParam);
+        return true;
+    }
+
+    private void TrackSettingsWheelControls(Control root)
+    {
+        if (!_settingsWheelTrackedControls.Add(root))
+            return;
+
+        root.ControlAdded += SettingsWheelControlAdded;
+        root.MouseDown += SettingsPageControl_MouseDown;
+        if (root is ComboBox combo)
+        {
+            combo.DropDown += (_, _) => _expandedSettingsComboBox = combo;
+            combo.DropDownClosed += (_, _) =>
+            {
+                if (ReferenceEquals(_expandedSettingsComboBox, combo))
+                    _expandedSettingsComboBox = null;
+            };
+            combo.Disposed += (_, _) =>
+            {
+                if (ReferenceEquals(_expandedSettingsComboBox, combo))
+                    _expandedSettingsComboBox = null;
+            };
+        }
+
+        foreach (Control child in root.Controls)
+            TrackSettingsWheelControls(child);
+    }
+
+    private static void SettingsPageControl_MouseDown(object? sender, MouseEventArgs e)
+    {
+        if (sender is not Control clickedControl)
+            return;
+
+        SettingsScrollHostPanel? scrollHost = null;
+        for (Control? current = clickedControl; current is not null; current = current.Parent)
+        {
+            if (current is SettingsScrollHostPanel candidate)
+            {
+                scrollHost = candidate;
+                break;
+            }
+
+            if (current is DataGridView or ComboBox)
+                return;
+        }
+
+        if (scrollHost is null)
+            return;
+
+        // Focusable controls (including the grid) keep their normal click behavior.
+        // Clicking a non-selectable label/panel moves focus to the page so a prior
+        // grid selection no longer remains the keyboard/wheel focus target.
+        if (ReferenceEquals(clickedControl, scrollHost) || !clickedControl.CanSelect)
+            scrollHost.Focus();
+    }
+
+    private void SettingsWheelControlAdded(object? sender, ControlEventArgs e)
+    {
+        if (e.Control is Control addedControl)
+            TrackSettingsWheelControls(addedControl);
+    }
+
+    private static bool IsNativeChildOrSelf(IntPtr window, IntPtr parentWindow)
+    {
+        return parentWindow != IntPtr.Zero
+            && (window == parentWindow || IsChild(parentWindow, window));
+    }
+
+    private static int GetMaximumScrollOffset(ScrollableControl scrollable, int contentHeight)
+    {
+        int virtualHeight = Math.Max(contentHeight, scrollable.DisplayRectangle.Height);
+        return Math.Max(0, virtualHeight - scrollable.ClientSize.Height);
+    }
+
+    private static void ConfigureSettingsNavigationSplit(SplitContainer split, int preferredDistance)
+    {
+        int availableWidth = split.ClientSize.Width - split.SplitterWidth;
+        if (availableWidth < 40) return;
+
+        int panel1Minimum = Math.Min(160, Math.Max(25, availableWidth / 3));
+        int panel2Minimum = Math.Min(520, availableWidth - panel1Minimum);
+        int maximumDistance = Math.Max(panel1Minimum, availableWidth - panel2Minimum);
+        split.SplitterDistance = Math.Clamp(preferredDistance, panel1Minimum, maximumDistance);
+        split.Panel1MinSize = panel1Minimum;
+        split.Panel2MinSize = panel2Minimum;
+    }
+
+    private static readonly SettingsNavigationCategory[] SettingsNavigationCategories =
+    [
+        new("display", "settings.navigation.category.display", "表示"),
+        new("operations", "settings.navigation.category.operations", "操作"),
+        new("viewer", "settings.navigation.category.viewer", "ビューア"),
+        new("media", "settings.navigation.category.media", "メディア再生"),
+        new("external", "settings.navigation.category.external", "外部連携"),
+        new("general", "settings.navigation.category.general", "全般")
+    ];
+
+    private void BuildSettingsCategoryPages()
+    {
+        if (_hostedVideoSettingsSupplement?.Parent is Control parent)
+        {
+            parent.Controls.Remove(_hostedVideoSettingsSupplement);
+        }
+
+        foreach (SettingsNavigationCategory category in SettingsNavigationCategories)
+        {
+            var categoryPage = new SettingsCategoryContext(category.Id);
+            categoryPage.Root.Controls.Add(categoryPage.ScrollHost);
+            categoryPage.ScrollHost.Controls.Add(categoryPage.Stack);
+            categoryPage.ScrollHost.SizeChanged += (_, _) =>
+            {
+                if (ReferenceEquals(_selectedSettingsCategory, categoryPage))
+                    ConfigureSettingsCategoryLayout(categoryPage);
+            };
+            categoryPage.ScrollHost.Scroll += (_, _) =>
+            {
+                if (!categoryPage.IsLayingOut)
+                {
+                    int maximumOffset = GetMaximumScrollOffset(categoryPage.ScrollHost, categoryPage.Stack.Height);
+                    if (maximumOffset > 0)
+                        categoryPage.DesiredScrollOffset = Math.Max(0, -categoryPage.ScrollHost.AutoScrollPosition.Y);
+                }
+            };
+
+            foreach (SettingsPageContext section in _settingsPageOrder.Where(page => page.CategoryId == category.Id))
+            {
+                section.Content.PerformLayout();
+                CaptureSettingsInitialBounds(section.Content);
+                section.InitialContentExtent = GetSettingsContentExtent(section.Content);
+                section.Content.AutoScroll = false;
+                section.Content.AutoScrollMinSize = Size.Empty;
+                section.Root.Dock = DockStyle.None;
+                section.Root.Visible = true;
+                section.Root.Margin = new Padding(0, 0, 0, 10);
+                categoryPage.Sections.Add(section);
+                categoryPage.Stack.Controls.Add(section.Root);
+            }
+
+            _settingsCategoryPages.Add(category.Id, categoryPage);
+        }
+    }
+
+    private void ConfigureSettingsCategoryLayout(
+        SettingsCategoryContext category,
+        bool retryForScrollbar = true,
+        int? widthOverride = null)
+    {
+        if (category.IsLayingOut || category.Sections.Count == 0) return;
+        int width = Math.Min(widthOverride ?? category.ScrollHost.ClientSize.Width, category.ScrollHost.ClientSize.Width);
+        if (width <= 0) return;
+
+        int previousScrollOffset = category.DesiredScrollOffset;
+
+        category.IsLayingOut = true;
+        category.ScrollHost.SuspendLayout();
+        category.Stack.SuspendLayout();
+        try
+        {
+            int y = 0;
+            category.ScrollHost.AutoScrollPosition = Point.Empty;
+            category.Stack.Location = Point.Empty;
+            category.Stack.Width = width;
+
+            foreach (SettingsPageContext section in category.Sections)
+            {
+                section.Root.SuspendLayout();
+                try
+                {
+                    section.Root.Width = width;
+                    section.Content.AutoScroll = false;
+                    section.Content.AutoScrollMinSize = Size.Empty;
+                    section.Content.PerformLayout();
+                    FitSettingsContentWidth(section.Content);
+
+                    int contentHeight = Math.Max(
+                        section.InitialContentExtent,
+                        GetSettingsContentExtent(section.Content));
+                    int headerHeight = section.Root.Controls
+                        .Cast<Control>()
+                        .Where(control => control.Dock == DockStyle.Top)
+                        .Select(control => control.Height)
+                        .DefaultIfEmpty(38)
+                        .Max();
+                    section.Root.Location = new Point(0, y);
+                    section.Root.Height = Math.Max(headerHeight + 34, headerHeight + contentHeight);
+                    section.Content.PerformLayout();
+                }
+                finally
+                {
+                    section.Root.ResumeLayout(true);
+                }
+                y += section.Root.Height + section.Root.Margin.Bottom;
+            }
+
+            category.Stack.Height = Math.Max(1, y);
+            category.ScrollHost.AutoScrollMinSize = new Size(0, category.Stack.Height);
+        }
+        finally
+        {
+            category.Stack.ResumeLayout(true);
+            category.ScrollHost.ResumeLayout(true);
+            category.IsLayingOut = false;
+        }
+
+        int maximumScrollOffset = GetMaximumScrollOffset(category.ScrollHost, category.Stack.Height);
+        category.ScrollHost.AutoScrollPosition = new Point(0, Math.Clamp(previousScrollOffset, 0, maximumScrollOffset));
+
+        // AutoScroll may reserve the vertical scrollbar only after layout resumes.
+        // Reflow once at the resulting client width so sections do not retain a
+        // width that forces an unnecessary horizontal scrollbar.
+        int settledWidth = category.ScrollHost.ClientSize.Width;
+        if (retryForScrollbar && settledWidth > 0 && category.ScrollHost.HorizontalScroll.Visible)
+        {
+            int scrollSafeWidth = Math.Max(1, settledWidth - SystemInformation.VerticalScrollBarWidth);
+            if (scrollSafeWidth < width)
+                ConfigureSettingsCategoryLayout(category, retryForScrollbar: false, widthOverride: scrollSafeWidth);
+        }
+    }
+
+    private void RefreshSettingsCategoryLayoutForContent(Control content)
+    {
+        if (!_settingsNavigationReady)
+            return;
+
+        SettingsPageContext? page = _settingsPageOrder.FirstOrDefault(candidate => ReferenceEquals(candidate.Content, content));
+        if (page is null
+            || !_settingsCategoryPages.TryGetValue(page.CategoryId, out SettingsCategoryContext? category)
+            || !ReferenceEquals(_selectedSettingsCategory, category))
+        {
+            return;
+        }
+
+        ConfigureSettingsCategoryLayout(category);
+    }
+
+    private void CaptureSettingsInitialBounds(Control root)
+    {
+        if (!_settingsInitialBounds.ContainsKey(root)) _settingsInitialBounds[root] = root.Bounds;
+        foreach (Control child in root.Controls)
+            CaptureSettingsInitialBounds(child);
+    }
+
+    private static int GetSettingsContentExtent(Control root)
+    {
+        root.PerformLayout();
+        int extent = root is ScrollableControl scrollable
+            ? scrollable.AutoScrollMinSize.Height
+            : 0;
+
+        foreach (Control child in root.Controls)
+        {
+            child.PerformLayout();
+            int childHeight = child.Height;
+            if (child.Controls.Count > 0)
+            {
+                int nestedExtent = GetSettingsContentExtent(child);
+                if (child.Dock == DockStyle.Top && childHeight < nestedExtent)
+                {
+                    child.Height = nestedExtent;
+                    root.PerformLayout();
+                    childHeight = child.Height;
+                }
+                childHeight = Math.Max(childHeight, nestedExtent);
+            }
+            extent = Math.Max(extent, child.Top + childHeight);
+        }
+
+        return Math.Max(extent, root.Padding.Top + root.Padding.Bottom);
+    }
+
+    private void FitSettingsContentWidth(Control parent)
+    {
+        parent.PerformLayout();
+        int availableRight = Math.Max(parent.Padding.Left + 80, parent.ClientSize.Width - parent.Padding.Right - 4);
+        foreach (Control child in parent.Controls)
+        {
+            if (child is TextBox { Name: "FileListFontPreviewSample" or "ViewerFontPreviewSample" })
+                continue;
+
+            if (!_settingsInitialBounds.TryGetValue(child, out Rectangle initialBounds))
+            {
+                initialBounds = child.Bounds;
+                _settingsInitialBounds[child] = initialBounds;
+            }
+
+            if (child.Dock == DockStyle.Fill || child.Dock == DockStyle.Top)
+            {
+                FitSettingsContentWidth(child);
+                continue;
+            }
+
+            if (child is Label { AutoSize: true } label)
+            {
+                int labelWidth = Math.Max(80, availableRight - label.Left);
+                if (label.MaximumSize.Width == 0 || label.MaximumSize.Width > labelWidth)
+                    label.MaximumSize = new Size(labelWidth, label.MaximumSize.Height);
+            }
+            else if (child.Left < availableRight && initialBounds.Right > availableRight
+                && child.Anchor.HasFlag(AnchorStyles.Left)
+                && !child.Anchor.HasFlag(AnchorStyles.Right))
+            {
+                child.Width = Math.Max(40, Math.Min(initialBounds.Width, availableRight - initialBounds.Left));
+            }
+            else if (child.Anchor.HasFlag(AnchorStyles.Left)
+                && !child.Anchor.HasFlag(AnchorStyles.Right)
+                && child.Width < initialBounds.Width
+                && initialBounds.Right <= availableRight)
+                child.Width = initialBounds.Width;
+
+            FitSettingsContentWidth(child);
+        }
+    }
+
+    private void BuildSettingsNavigation(string initialPageId)
+    {
+        _settingsNavigationTree.BeginUpdate();
+        try
+        {
+            _settingsNavigationTree.Nodes.Clear();
+            foreach (SettingsNavigationCategory category in SettingsNavigationCategories)
+            {
+                string categoryText = UiText.Get(category.TextKey);
+                if (string.Equals(categoryText, category.TextKey, StringComparison.Ordinal))
+                    categoryText = category.Fallback;
+                var categoryNode = new TreeNode(categoryText) { Tag = category.Id };
+                foreach (SettingsPageContext page in _settingsPageOrder.Where(page => page.CategoryId == category.Id))
+                {
+                    categoryNode.Nodes.Add(new TreeNode(page.Title) { Tag = page.PageId });
+                }
+                if (categoryNode.Nodes.Count > 0)
+                {
+                    categoryNode.Expand();
+                    _settingsNavigationTree.Nodes.Add(categoryNode);
+                }
+            }
+
+            _settingsNavigationReady = true;
+            _settingsNavigationTree.AfterSelect += SettingsNavigationTree_AfterSelect;
+            TreeNode? initialNode = FindSettingsPageNode(initialPageId);
+            if (initialNode is not null) _settingsNavigationTree.SelectedNode = initialNode;
+            else SelectSettingsPage("display.file-list");
+        }
+        finally
+        {
+            _settingsNavigationTree.EndUpdate();
+        }
+    }
+
+    private void SettingsNavigationTree_AfterSelect(object? sender, TreeViewEventArgs e)
+    {
+        TreeNode? selectedNode = e.Node;
+        if (selectedNode is null) return;
+        if (selectedNode.Tag is string pageId && _settingsPages.ContainsKey(pageId))
+        {
+            SelectSettingsPage(pageId);
+        }
+        else if (selectedNode.Tag is string categoryId && _settingsCategoryPages.ContainsKey(categoryId))
+        {
+            SelectSettingsCategory(categoryId, anchorPageId: null);
+            selectedNode.Expand();
+        }
+        else if (selectedNode.Nodes.Count > 0)
+        {
+            selectedNode.Expand();
+        }
+    }
+
+    private TreeNode? FindSettingsPageNode(string pageId)
+        => _settingsNavigationTree.Nodes
+            .Cast<TreeNode>()
+            .SelectMany(category => category.Nodes.Cast<TreeNode>())
+            .FirstOrDefault(node => string.Equals(node.Tag as string, pageId, StringComparison.Ordinal));
+
+    private static string MapInitialTabToPage(InitialTab initialTab)
+        => initialTab switch
+        {
+            InitialTab.Display => "display.file-list",
+            InitialTab.Color => "display.colors",
+            InitialTab.Operation => "operations.file-operations",
+            InitialTab.InputAssignment => "operations.input-assignments",
+            InitialTab.External => "external.apps-tools",
+            InitialTab.StartupAndLog => "general.startup",
+            InitialTab.MediaPlayback => "media.player",
+            InitialTab.MediaPlaybackMidi => "media.midi",
+            InitialTab.Language => "general.basic",
+            _ => "display.file-list"
+        };
+
+    private void SelectSettingsPage(string pageId)
+    {
+        if (!_settingsNavigationReady || !_settingsPages.TryGetValue(pageId, out SettingsPageContext? page)) return;
+        _externalStatusEnabled = page.CategoryId == "external";
+        if (pageId == "operations.input-assignments") EnsureInputAssignmentPage(page);
+        if (pageId.StartsWith("media.", StringComparison.Ordinal)) EnsureMediaPlaybackPage(pageId);
+
+        SelectSettingsCategory(page.CategoryId, page.PageId);
+        if (_externalStatusEnabled) RefreshExternalStatus();
+    }
+
+    private void SelectSettingsCategory(string categoryId, string? anchorPageId)
+    {
+        if (!_settingsNavigationReady || !_settingsCategoryPages.TryGetValue(categoryId, out SettingsCategoryContext? category)) return;
+        if (categoryId == "operations")
+            EnsureInputAssignmentPage(_settingsPages["operations.input-assignments"]);
+        else if (categoryId == "media")
+            EnsureMediaPlaybackPage("media.player");
+
+        if (!category.WheelControlsTracked)
+        {
+            TrackSettingsWheelControls(category.Root);
+            category.WheelControlsTracked = true;
+        }
+
+        bool isSameCategory = ReferenceEquals(_selectedSettingsCategory, category);
+        if (!isSameCategory)
+        {
+            _settingsPageHost.SuspendLayout();
+            try
+            {
+                _settingsPageHost.Controls.Clear();
+                category.Root.Dock = DockStyle.Fill;
+                _settingsPageHost.Controls.Add(category.Root);
+                _selectedSettingsCategory = category;
+            }
+            finally
+            {
+                _settingsPageHost.ResumeLayout(true);
+            }
+        }
+
+        if (!isSameCategory)
+            ConfigureSettingsCategoryLayout(category);
+        if (anchorPageId is null)
+        {
+            category.DesiredScrollOffset = 0;
+            category.ScrollHost.AutoScrollPosition = Point.Empty;
+            return;
+        }
+
+        SettingsPageContext? anchor = category.Sections.FirstOrDefault(section => section.PageId == anchorPageId);
+        if (anchor is null) return;
+        category.ScrollHost.PerformLayout();
+        category.Stack.PerformLayout();
+        int maximumScroll = GetMaximumScrollOffset(category.ScrollHost, category.Stack.Height);
+        category.DesiredScrollOffset = Math.Max(0, anchor.Root.Top);
+        int target = Math.Clamp(category.DesiredScrollOffset, 0, maximumScroll);
+        category.ScrollHost.AutoScrollPosition = new Point(0, target);
+    }
+
+    private void EnsureInputAssignmentPage(SettingsPageContext page)
+    {
+        if (ReferenceEquals(_embeddedInputAssignmentView.Parent, page.Content))
+        {
+            _embeddedInputAssignmentView.EnsureViewsInitialized();
+            return;
+        }
+        _embeddedInputAssignmentView.EnsureViewsInitialized();
+        page.Content.Controls.Clear();
+        _embeddedInputAssignmentView.Dock = DockStyle.Top;
+        _embeddedInputAssignmentView.Height = 390;
+        _embeddedInputAssignmentView.Width = Math.Max(320, page.Content.ClientSize.Width - page.Content.Padding.Horizontal);
+        page.Content.Controls.Add(_embeddedInputAssignmentView);
+        _externalLocalizationRoots.Add(_embeddedInputAssignmentView);
+        _embeddedInputAssignmentView.Show();
+    }
+
+    private void EnsureMediaPlaybackPage(string pageId)
+    {
+        if (_mediaPlaybackEditor is null)
+        {
+            string categoryKey = GetMediaSettingsCategoryKey(pageId);
+            _mediaPlaybackEditor = _mediaPlaybackEditorFactory?.Invoke(_settings.MidPlayerPlayback?.Clone(), categoryKey);
+            if (_mediaPlaybackEditor is null)
+            {
+                SettingsPageContext unavailablePage = _settingsPages[pageId];
+                unavailablePage.Content.Controls.Clear();
+                unavailablePage.Content.Controls.Add(new Label
+                {
+                    Text = LocalizeSettingsText("メディア再生設定を開けません。"),
+                    Dock = DockStyle.Fill,
+                    TextAlign = ContentAlignment.MiddleCenter
+                });
+                return;
+            }
+            if (_hostedVideoSettingsSupplement is not null)
+            {
+                LocalizeOwnSettingsControls(_hostedVideoSettingsSupplement);
+                _mediaPlaybackEditor.AttachHostedVideoSettings(_hostedVideoSettingsSupplement);
+            }
+        }
+
+        if (_mediaPlaybackSectionsInitialized) return;
+
+        var mediaSections = _mediaPlaybackEditor.GetEmbeddedSettingsSections();
+        foreach ((string categoryKey, Control content) in mediaSections)
+        {
+            string targetPageId = GetMediaPageId(categoryKey);
+            SettingsPageContext targetPage = _settingsPages[targetPageId];
+            targetPage.Content.Controls.Clear();
+            content.Dock = DockStyle.Top;
+            content.AutoSize = false;
+            if (content is ScrollableControl scrollableContent)
+            {
+                scrollableContent.AutoScroll = false;
+                scrollableContent.AutoScrollMinSize = Size.Empty;
+            }
+            content.Width = Math.Max(320, targetPage.Content.ClientSize.Width - targetPage.Content.Padding.Horizontal);
+            targetPage.Content.Controls.Add(content);
+            _externalLocalizationRoots.Add(content);
+        }
+
+        if (!_mediaPlaybackEditor.CanWrite)
+        {
+            var readError = new Label
+            {
+                Text = FormatSettingsText("media.readError", _mediaPlaybackEditor.ReadError),
+                AutoSize = true,
+                ForeColor = Color.DarkRed,
+                Padding = new Padding(8)
+            };
+            _settingsPages["media.player"].Content.Controls.Add(readError);
+            _externalLocalizationRoots.Add(readError);
+        }
+
+        _mediaPlaybackSectionsInitialized = true;
+    }
+
+    private static string GetMediaPageId(string categoryKey) => categoryKey switch
+    {
+        "video" => "media.video",
+        "input" => "media.keyboard-mouse",
+        "audio" => "media.audio",
+        "MIDI" => "media.midi",
+        "Playlist" => "media.playlist",
+        _ => "media.player"
+    };
+
+    private static string GetMediaSettingsCategoryKey(string pageId)
+        => pageId switch
+        {
+            "media.video" => "video",
+            "media.keyboard-mouse" => "input",
+            "media.audio" => "audio",
+            "media.midi" => "MIDI",
+            "media.playlist" => "Playlist",
+            _ => "player"
+        };
+
+    private static void LocalizeSettingsControls(Control root, ISet<Control>? excludedRoots = null)
+    {
+        if (excludedRoots?.Contains(root) == true)
+        {
+            return;
+        }
+
+        if (root is Form or TabPage or GroupBox or Label or Button or CheckBox or RadioButton or LinkLabel)
+        {
+            root.Text = LocalizeSettingsText(root.Text);
+        }
+
+        if (root is DataGridView grid)
+        {
+            foreach (DataGridViewColumn column in grid.Columns)
+            {
+                column.HeaderText = LocalizeSettingsText(column.HeaderText);
+                column.ToolTipText = LocalizeSettingsText(column.ToolTipText);
+            }
+        }
+
+        foreach (Control child in root.Controls)
+        {
+            LocalizeSettingsControls(child, excludedRoots);
+        }
     }
 
     private void ExportSettings()
     {
         using var dialog = new SaveFileDialog
         {
-            Filter = "MidFD設定 (*.json)|*.json|JSONファイル (*.json)|*.json",
+            Title = LocalizeSettingsText("設定をエクスポート"),
+            Filter = LocalizeSettingsText("MidFD設定 (*.json)|*.json|JSONファイル (*.json)|*.json"),
             FileName = "midfd-settings.json",
             AddExtension = true
         };
@@ -431,7 +1400,8 @@ public class SettingsForm : Form
     {
         using var dialog = new OpenFileDialog
         {
-            Filter = "MidFD設定 (*.json)|*.json|JSONファイル (*.json)|*.json",
+            Title = LocalizeSettingsText("設定をインポート"),
+            Filter = LocalizeSettingsText("MidFD設定 (*.json)|*.json|JSONファイル (*.json)|*.json"),
             CheckFileExists = true
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -449,20 +1419,20 @@ public class SettingsForm : Form
             case SettingsTransferAction.Export:
                 if (!result.Succeeded)
                 {
-                    MessageBox.Show(this, result.UserMessage, "設定エクスポート", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, LocalizeSettingsText(result.UserMessage), LocalizeSettingsText("設定エクスポート"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 return;
             case SettingsTransferAction.ReadImport:
                 if (!result.Succeeded || result.Settings == null)
                 {
-                    MessageBox.Show(this, result.UserMessage, "設定インポート", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, LocalizeSettingsTransferMessage(result), LocalizeSettingsText("設定インポート"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
 
                 DialogResult confirmation = MessageBox.Show(
                     this,
-                    "選択した設定を現在の設定へ適用しますか？",
-                    "設定インポート",
+                    LocalizeSettingsText("選択した設定を現在の設定へ適用しますか？"),
+                    LocalizeSettingsText("設定インポート"),
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
                 if (confirmation != DialogResult.Yes || !ConfirmPayloadReplacement()) return;
@@ -474,12 +1444,17 @@ public class SettingsForm : Form
             case SettingsTransferAction.ApplyImport:
                 if (!result.Succeeded)
                 {
-                    MessageBox.Show(this, result.UserMessage, "設定インポート", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, LocalizeSettingsText(result.UserMessage), LocalizeSettingsText("設定インポート"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 if (!result.BackupSucceeded)
                 {
-                    MessageBox.Show(this, "設定は保存されましたが、バックアップ更新に失敗しました。", "設定インポート", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, LocalizeSettingsText("設定は保存されましたが、バックアップ更新に失敗しました。"), LocalizeSettingsText("設定インポート"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                if (result.Settings is { } importedSettings)
+                {
+                    RecordSuccessfulUiLanguage(importedSettings.UiLanguage);
                 }
 
                 ImportedSettingsApplied = true;
@@ -498,7 +1473,7 @@ public class SettingsForm : Form
     {
         if (_executeCommand == null)
         {
-            MessageBox.Show(this, "設定の入出力Commandを実行できません。", "設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, LocalizeSettingsText("設定の入出力Commandを実行できません。"), LocalizeSettingsText("設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
@@ -513,24 +1488,47 @@ public class SettingsForm : Form
             MessageBox.Show(
                 this,
                 _isFileOperationBusy()
-                    ? "ファイル操作中のため設定の読込・書出し・適用を実行できません。設定内容は変更されていません。"
-                    : "設定の読込・書出し・適用Commandを実行できませんでした。",
-                "設定",
+                    ? LocalizeSettingsText("ファイル操作中のため設定の読込・書出し・適用を実行できません。設定内容は変更されていません。")
+                    : LocalizeSettingsText("設定の読込・書出し・適用Commandを実行できませんでした。"),
+                LocalizeSettingsText("設定"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
         }
     }
 
-    private TabPage CreateTab(string title)
+    private static List<UiLanguageOption> BuildUiLanguageOptions(string? requestedLanguage)
     {
-        return new TabPage(title)
+        List<UiLanguageOption> available = UiText.DiscoverAvailableLanguages()
+            .Where(option => !string.Equals(option.Language, "auto", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (!available.Any(option => string.Equals(option.Language, "en-US", StringComparison.OrdinalIgnoreCase)))
         {
-            Padding = new Padding(12),
-            BackColor = SystemColors.Control
+            available.Add(new UiLanguageOption("en-US", UiText.Get("settings.language.english")));
+        }
+
+        available = available
+            .OrderBy(option => option.Language, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(option => option.Language, StringComparer.Ordinal)
+            .ToList();
+
+        var options = new List<UiLanguageOption>(available.Count + 2)
+        {
+            new("auto", UiText.Get("settings.language.auto"))
         };
+        options.AddRange(available);
+
+        string requested = string.IsNullOrWhiteSpace(requestedLanguage) ? "auto" : requestedLanguage.Trim();
+        if (!options.Any(option => string.Equals(option.Language, requested, StringComparison.OrdinalIgnoreCase)))
+        {
+            options.Add(new UiLanguageOption(
+                requested,
+                UiText.Format("settings.language.unavailable", requested)));
+        }
+
+        return options;
     }
 
-    private (DataGridView Plugins, DataGridView DecoderSelections, TextBox DisabledStandardExtensions) BuildImageDecoderTab(TabPage tab)
+    private (DataGridView Plugins, DataGridView DecoderSelections, TextBox DisabledStandardExtensions) BuildImageDecoderTab(Panel tab)
     {
         var pluginGroup = new GroupBox
         {
@@ -575,14 +1573,14 @@ public class SettingsForm : Form
                 int rowIndex = plugins.Rows.Add(plugin.IsEnabled, displayName, ValueOrDash(inspection.VersionInfo),
                     JoinOrDash(inspection.Extensions), string.Empty, path);
                 plugins.Rows[rowIndex].Cells["Path"].ToolTipText = path;
-                plugins.Rows[rowIndex].Cells["Status"].Tag = "確認済";
+                plugins.Rows[rowIndex].Cells["Status"].Tag = "inspected";
                 RefreshSusiePluginRow(plugins.Rows[rowIndex]);
             }
             else
             {
                 int rowIndex = plugins.Rows.Add(plugin.IsEnabled, Path.GetFileNameWithoutExtension(path), "-", "-", string.Empty, path);
                 plugins.Rows[rowIndex].Cells["Path"].ToolTipText = path;
-                plugins.Rows[rowIndex].Cells["Status"].Tag = exists ? "未検査" : "ファイルなし";
+                plugins.Rows[rowIndex].Cells["Status"].Tag = exists ? "not-inspected" : "missing";
                 RefreshSusiePluginRow(plugins.Rows[rowIndex]);
             }
         }
@@ -614,10 +1612,10 @@ public class SettingsForm : Form
         {
             using var dialog = new OpenFileDialog
             {
-                Filter = "Susie画像Plugin (*.spi;*.sph)|*.spi;*.sph|すべてのファイル (*.*)|*.*",
+                Filter = LocalizeSettingsText("Susie画像Plugin (*.spi;*.sph)|*.spi;*.sph|すべてのファイル (*.*)|*.*"),
                 CheckFileExists = true,
                 Multiselect = true,
-                Title = "Susie画像Pluginを登録"
+                Title = LocalizeSettingsText("Susie画像Pluginを登録")
             };
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
             var failures = new List<string>();
@@ -627,7 +1625,7 @@ public class SettingsForm : Form
                 catch (Exception ex) { failures.Add($"{fileName}: {ex.Message}"); }
             }
             if (failures.Count > 0)
-                MessageBox.Show(this, string.Join(Environment.NewLine, failures), "Plugin検査失敗", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, string.Join(Environment.NewLine, failures), LocalizeSettingsText("Plugin検査失敗"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
         };
         var removePlugin = new Button { Text = "選択を解除", Location = new Point(140, 244), Size = new Size(100, 28) };
         removePlugin.Click += (_, _) =>
@@ -733,7 +1731,7 @@ public class SettingsForm : Form
         string extension = Path.GetExtension(fullPath);
         if (!extension.Equals(".spi", StringComparison.OrdinalIgnoreCase)
             && !extension.Equals(".sph", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("登録できる拡張子は .spi または .sph です。");
+            throw new InvalidDataException(LocalizeSettingsText("登録できる拡張子は .spi または .sph です。"));
         if (plugins.Rows.Cast<DataGridViewRow>().Any(row =>
                 string.Equals(row.Cells["Path"].Value?.ToString(), fullPath, StringComparison.OrdinalIgnoreCase)))
             return;
@@ -746,7 +1744,7 @@ public class SettingsForm : Form
         int rowIndex = plugins.Rows.Add(true, displayName, ValueOrDash(inspection.VersionInfo),
             JoinOrDash(inspection.Extensions), string.Empty, fullPath);
         plugins.Rows[rowIndex].Cells["Path"].ToolTipText = fullPath;
-        plugins.Rows[rowIndex].Cells["Status"].Tag = "確認済";
+        plugins.Rows[rowIndex].Cells["Status"].Tag = "inspected";
         RefreshSusiePluginRow(plugins.Rows[rowIndex]);
         RefreshDecoderSelectionGrid(plugins, decoderSelections);
     }
@@ -767,19 +1765,19 @@ public class SettingsForm : Form
                     : inspection.DisplayName;
                 row.Cells["Version"].Value = ValueOrDash(inspection.VersionInfo);
                 row.Cells["Extensions"].Value = JoinOrDash(inspection.Extensions);
-                row.Cells["Status"].Tag = "確認済";
+                row.Cells["Status"].Tag = "inspected";
                 RefreshSusiePluginRow(row);
             }
             catch (Exception ex)
             {
-                row.Cells["Status"].Tag = File.Exists(path) ? "検査失敗" : "ファイルなし";
+                row.Cells["Status"].Tag = File.Exists(path) ? "failed" : "missing";
                 RefreshSusiePluginRow(row);
                 failures.Add($"{path}: {ex.Message}");
             }
         }
         RefreshDecoderSelectionGrid(plugins, decoderSelections);
         if (failures.Count > 0)
-            MessageBox.Show(this, string.Join(Environment.NewLine, failures), "Plugin検査結果", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, string.Join(Environment.NewLine, failures), LocalizeSettingsText("Plugin検査結果"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private async Task<SusiePluginInspection> InspectSusiePluginAsync(string pluginPath)
@@ -796,7 +1794,7 @@ public class SettingsForm : Form
             FormatNames = result.FormatNames
         };
         if (inspection.Extensions.Length == 0 || inspection.Extensions.Any(value => SusiePluginSettings.NormalizeExtension(value).Length < 2))
-            throw new InvalidDataException("Pluginの対応拡張子が空または不正です。");
+            throw new InvalidDataException(LocalizeSettingsText("Pluginの対応拡張子が空または不正です。"));
         return inspection;
     }
 
@@ -905,7 +1903,7 @@ public class SettingsForm : Form
                 }
             }
 
-            var options = new List<DecoderChoice> { new("standard", "標準decoder") };
+            var options = new List<DecoderChoice> { new("standard", LocalizeSettingsText("標準decoder")) };
             var candidateLabels = candidates
                 .Select(plugin => (Plugin: plugin, Name: _susiePluginMetadata[plugin.Path].DisplayName.Trim()))
                 .Select(item => (item.Plugin, Name: item.Name.Length == 0 ? Path.GetFileNameWithoutExtension(item.Plugin.Path) : item.Name))
@@ -928,8 +1926,8 @@ public class SettingsForm : Form
             if (!string.IsNullOrWhiteSpace(selected) && !options.Any(option => option.Value.Equals(selected, StringComparison.OrdinalIgnoreCase)))
             {
                 string label = registered.Any(plugin => plugin.Path.Equals(selected, StringComparison.OrdinalIgnoreCase))
-                    ? $"未検査・無効の登録 ({Path.GetFileName(selected)})"
-                    : $"登録外 ({Path.GetFileName(selected)})";
+                    ? FormatSettingsText("plugins.decoderUnavailable", Path.GetFileName(selected))
+                    : FormatSettingsText("plugins.decoderUnregistered", Path.GetFileName(selected));
                 options.Add(new(selected, label));
             }
 
@@ -944,9 +1942,9 @@ public class SettingsForm : Form
             decoderSelections.Rows[rowIndex].Cells["Decoder"] = comboCell;
             comboCell.Value = selected;
             comboCell.ToolTipText = _susieDecoderRepairOriginals.TryGetValue(extension, out string? orphanedPath)
-                ? $"未保存の修復: 登録一覧にないdecoder参照を標準decoderへ変更します: {orphanedPath}"
+                ? FormatSettingsText("plugins.decoderRepairTooltip", orphanedPath)
                 : string.Equals(selected, "standard", StringComparison.OrdinalIgnoreCase)
-                    ? "標準decoder"
+                    ? LocalizeSettingsText("標準decoder")
                     : selected ?? string.Empty;
         }
     }
@@ -955,10 +1953,11 @@ public class SettingsForm : Form
     {
         if (row.IsNewRow) return;
         bool enabled = Convert.ToBoolean(row.Cells["Enabled"].Value ?? false);
-        string inspectionStatus = row.Cells["Status"].Tag?.ToString() ?? "未検査";
-        row.Cells["Status"].Value = string.Equals(inspectionStatus, "ファイルなし", StringComparison.Ordinal)
-            ? inspectionStatus
-            : $"{(enabled ? "有効" : "無効")} / {inspectionStatus}";
+        string inspectionStatus = row.Cells["Status"].Tag?.ToString() ?? "not-inspected";
+        string localizedStatus = UiText.Get($"settings.plugins.status.{inspectionStatus}");
+        row.Cells["Status"].Value = string.Equals(inspectionStatus, "missing", StringComparison.Ordinal)
+            ? localizedStatus
+            : FormatSettingsText("plugins.enabledStatus", LocalizeSettingsText(enabled ? "有効" : "無効"), localizedStatus);
         foreach (DataGridViewCell cell in row.Cells)
         {
             bool enabledCell = cell.OwningColumn?.Name == "Enabled";
@@ -982,12 +1981,45 @@ public class SettingsForm : Form
         if (summary == null) return;
         int registered = plugins.Rows.Cast<DataGridViewRow>().Count(row => !row.IsNewRow);
         int enabled = plugins.Rows.Cast<DataGridViewRow>().Count(row => !row.IsNewRow && Convert.ToBoolean(row.Cells["Enabled"].Value ?? false));
-        int inspected = plugins.Rows.Cast<DataGridViewRow>().Count(row => !row.IsNewRow && string.Equals(row.Cells["Status"].Tag?.ToString(), "確認済", StringComparison.Ordinal));
-        summary.Text = $"登録 {registered} / 有効 {enabled} / 確認済 {inspected}";
+        int inspected = plugins.Rows.Cast<DataGridViewRow>().Count(row => !row.IsNewRow && string.Equals(row.Cells["Status"].Tag?.ToString(), "inspected", StringComparison.Ordinal));
+        summary.Text = FormatSettingsText("plugins.summary", registered, enabled, inspected);
     }
 
     private sealed record DecoderChoice(string Value, string Label);
     private sealed record SusiePluginChoice(string Path, bool Enabled);
+    private sealed record RetentionPresetOption(string Value, int? Days, string DisplayName);
+    private sealed record IncrementalSearchModeOption(bool EnableShiftSearch, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record ColorPresetOption(string Key, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private string SelectedColorPresetKey
+        => _colorThemeCombo?.SelectedItem is ColorPresetOption option
+            ? option.Key
+            : FileListColorResolver.GetPresetKeyFromDisplayName(_colorThemeCombo?.Text ?? string.Empty);
+
+    private static string GetColorPresetDisplayName(string presetKey)
+    {
+        string canonical = FileListColorResolver.CanonicalizePresetKey(presetKey);
+        if (FileListColorResolver.TryGetUserPresetName(canonical, out string? userPresetName))
+        {
+            return LocalizeSettingsText("ユーザー: ") + userPresetName;
+        }
+
+        return canonical switch
+        {
+            FileListColorResolver.AutoColorSelectionKey => LocalizeSettingsText(FileListColorResolver.AutoColorSelectionDisplayName),
+            "MidFdStandard" => LocalizeSettingsText("MidFD標準"),
+            "WinFdCompatible" => LocalizeSettingsText("FD/WinFD互換"),
+            _ => FileListColorResolver.GetPresetDisplayName(canonical)
+        };
+    }
+
     private sealed class SusiePluginInspection
     {
         public bool Success { get; set; }
@@ -1000,156 +2032,117 @@ public class SettingsForm : Form
 
     private (ComboBox filerFont, NumericUpDown filerSize, NumericUpDown browserTabFontSize, NumericUpDown browserTabWidth, CheckBox showBrowserTabCategoryRow, CheckBox showExtensions, CheckBox showDirectoryMarker, CheckBox showHiddenFiles, CheckBox showItemIcons, CheckBox useUnderlineCursor, CheckBox showFunctionBar, CheckBox showBrowserToolbar, CheckBox showPathAsBreadcrumb, ComboBox fileDisplayMode, ComboBox dateFormat, ComboBox sizeFormat,
              ComboBox viewerFont, NumericUpDown viewerSize, CheckBox viewerWordWrap, ComboBox markdownViewerMode, CheckBox reuseImageViewer, CheckBox closeOnNonImage, CheckBox rememberBounds, CheckBox defaultMediaViewerPlaybackLocked)
-        BuildDisplayAndPreviewTab(TabPage tab, string[] fonts, string[] dateFormats, string[] sizeFormats)
+        BuildDisplayAndPreviewTab(Panel fileListPage, Panel tabsPage, Panel viewerPage, Panel generalPage, string[] fontOptions, string[] dateFormats, string[] sizeFormats)
     {
-        // Layout Constants
-        int lblW = 100;
-        int inpX = 110;
-        int sizeX = 308;
-        int checkX = 32;
-        int rowH = 28;
-        int topY = 22;
+        using var fileListLayout = new LayoutBatch(fileListPage);
+        using var tabsLayout = new LayoutBatch(tabsPage);
+        using var viewerLayout = new LayoutBatch(viewerPage);
+        using var generalLayout = new LayoutBatch(generalPage);
+        const int rowH = 30;
+        const int labelWidth = 176;
+        const int inputX = 190;
 
-        // --- Left: List Display ---
-        var groupList = new GroupBox { Text = "一覧表示", Location = new Point(8, 6), Size = new Size(500, 700) };
-        tab.Controls.Add(groupList);
+        int top = 8;
+        AddLabel(fileListPage, "一覧表示フォント:", top, 136);
+        var filerFont = AddFontComboBox(fileListPage, 148, top, 230, fontOptions, _settings.Fonts.FileListFontFamily);
+        var resetFileListFontButton = new Button { Name = "FileListFontDefaultButton", Text = "初期値", Location = new Point(386, top - 1), Size = new Size(78, 26) };
+        resetFileListFontButton.Click += (_, _) => SetFontComboSettingValue(filerFont, MidFD.Helpers.FontResolver.SystemDefaultFontFamily);
+        fileListPage.Controls.Add(resetFileListFontButton);
+        var fileListEffectiveFontLabel = new Label
+        {
+            Name = "FileListEffectiveFontLabel",
+            AutoSize = true,
+            ForeColor = SystemColors.GrayText,
+            Location = new Point(478, top + 4),
+            Text = string.Empty
+        };
+        fileListPage.Controls.Add(fileListEffectiveFontLabel);
+        int fileListFontRowBottom = Math.Max(filerFont.Bottom, Math.Max(resetFileListFontButton.Bottom, fileListEffectiveFontLabel.Bottom));
+        top = fileListFontRowBottom + ScaleFontSampleLogicalSize(8, filerFont.DeviceDpi > 0 ? filerFont.DeviceDpi : 96);
+        AddLabel(fileListPage, UiText.Get("settings.font.sizeLabel"), top, 136);
+        var filerSize = AddNumericUpDown(fileListPage, 148, top, 64, (decimal)_settings.Fonts.FileListFontSize, min: 0.1m, max: 999m);
+        var resetFileListFontSizeButton = new Button { Name = "FileListFontSizeDefaultButton", Text = "初期値", Location = new Point(220, top - 1), Size = new Size(78, 26) };
+        resetFileListFontSizeButton.Click += (_, _) => filerSize.Value = 11.0m;
+        fileListPage.Controls.Add(resetFileListFontSizeButton);
+        int fileListSizeRowBottom = Math.Max(filerSize.Bottom, resetFileListFontSizeButton.Bottom);
+        top = fileListSizeRowBottom + ScaleFontSampleLogicalSize(10, filerSize.DeviceDpi > 0 ? filerSize.DeviceDpi : 96);
+        _fileListFontSample = CreateFontSampleTextBox(new Point(8, top), new Size(484, 78), UiText.Get("settings.font.sampleText"));
+        _fileListFontSample.Name = "FileListFontPreviewSample";
+        fileListPage.Controls.Add(_fileListFontSample);
+        TextBox fileListFontSample = _fileListFontSample;
+        top = fileListFontSample.Bottom + ScaleFontSampleLogicalSize(FontPreviewSampleControlGapLogical, fileListFontSample.DeviceDpi);
 
-        int top = topY;
-
-        var fileListFontLabel = new Label
-        {
-            Text = "一覧表示フォント:",
-            Location = new Point(16, top + 4),
-            Size = new Size(140, 20),
-            TextAlign = ContentAlignment.MiddleLeft
-        };
-        groupList.Controls.Add(fileListFontLabel);
-        var filerFont = AddFontComboBox(groupList, 160, top, 146, fonts, _settings.Fonts.FileListFontFamily);
-        var filerSize = AddNumericUpDown(groupList, 314, top, 60, (decimal)_settings.Fonts.FileListFontSize, min: 0.1m, max: 999m);
-        var resetFileListFontSizeButton = new Button
-        {
-            Text = "初期値",
-            Location = new Point(382, top - 1),
-            Size = new Size(104, 26)
-        };
-        resetFileListFontSizeButton.Click += (_, _) =>
-        {
-            _filerFontSizeBox.Value = 11.0m;
-        };
-        groupList.Controls.Add(resetFileListFontSizeButton);
-        top += rowH + 8;
-
-        int fileListPreviewTop = top + 4;
-        var fileListFontSample = CreateFontSampleTextBox(new Point(16, fileListPreviewTop), new Size(460, 80), FontPreviewSampleText);
-        groupList.Controls.Add(fileListFontSample);
-        top += 88;
-
-        AddLabel(groupList, "タブ文字サイズ:", top, lblW);
-        var browserTabFontSize = AddNumericUpDown(groupList, inpX, top, 72, (decimal)_settings.BrowserTabs.TabFontSize, min: 0.1m, max: 9999m, decimalPlaces: 1, increment: 0.5m);
-        var resetTabFontSizeButton = new Button
-        {
-            Text = "初期値",
-            Location = new Point(194, top - 1),
-            Size = new Size(104, 26)
-        };
-        resetTabFontSizeButton.Click += (_, _) =>
-        {
-            _browserTabFontSizeBox.Value = (decimal)BrowserTabSettings.DefaultTabFontSize;
-        };
-        groupList.Controls.Add(resetTabFontSizeButton);
-        top += rowH;
-
-        AddLabel(groupList, "タブ幅:", top, lblW);
-        var browserTabWidth = AddNumericUpDown(groupList, inpX, top, 72, _settings.BrowserTabs.TabWidth, min: 0m, max: 99999m, decimalPlaces: 0, increment: 10m);
-        var resetTabWidthButton = new Button
-        {
-            Text = "初期値",
-            Location = new Point(194, top - 1),
-            Size = new Size(104, 26)
-        };
-        resetTabWidthButton.Click += (_, _) =>
-        {
-            _browserTabWidthBox.Value = BrowserTabSettings.DefaultTabWidth;
-        };
-        groupList.Controls.Add(resetTabWidthButton);
-        top += rowH + 8;
-
-        AddLabel(groupList, "タブ表示:", top, lblW);
-        _browserTabLayoutModeCombo = AddComboBox(groupList, inpX, top, 150, new[] { "横型", "縦側" },
-            _settings.BrowserTabs.LayoutMode == BrowserTabLayoutMode.Vertical ? "縦側" : "横型");
-        top += rowH;
-        AddLabel(groupList, "縦navigation幅:", top, lblW);
-        _browserTabNavigationWidthBox = AddNumericUpDown(groupList, inpX, top, 72, _settings.BrowserTabs.NavigationWidth, min: 120m, max: 600m, decimalPlaces: 0, increment: 10m);
-        top += rowH + 8;
-        AddLabel(groupList, "一括Open確認:", top, 150);
-        _browserTabMultiDirectoryOpenThresholdBox = AddNumericUpDown(
-            groupList,
-            inpX + 60,
+        var showHiddenFiles = AddCheckBox(fileListPage, "隠しファイルを表示する", 8, top, _settings.Appearance.ShowHiddenFiles); top += 26;
+        var showExtensions = AddCheckBox(fileListPage, "拡張子を表示する", 8, top, _settings.Appearance.ShowExtensions); top += 26;
+        var showItemIcons = AddCheckBox(fileListPage, "一覧にアイコンを表示する", 8, top, _settings.Appearance.ShowItemIcons); top += 26;
+        var showDirectoryMarker = AddCheckBox(fileListPage, "ディレクトリに <DIR> を表示", 8, top, _settings.Appearance.ShowDirectoryMarker); top += 26;
+        var useUnderlineCursor = AddCheckBox(fileListPage, "カーソル行をアンダーライン表示", 8, top, _settings.Appearance.UseUnderlineCursor); top += 34;
+        AddLabel(fileListPage, "一覧表示:", top, labelWidth);
+        var fileDisplayMode = AddFileDisplayModeCombo(fileListPage, inputX, top, 276, _settings.Appearance.ResolveFileDisplayMode()); top += rowH;
+        AddLabel(fileListPage, "日付形式:", top, labelWidth);
+        var dateFormat = AddComboBox(
+            fileListPage,
+            inputX,
             top,
-            72,
-            Math.Max(
-                BrowserTabSettings.MinimumMultiDirectoryOpenConfirmationThreshold,
-                _settings.BrowserTabs.MultiDirectoryOpenConfirmationThreshold),
-            min: BrowserTabSettings.MinimumMultiDirectoryOpenConfirmationThreshold,
-            max: int.MaxValue,
-            decimalPlaces: 0,
-            increment: 1m);
-        AddHintLabel(groupList, inpX + 140, top - 1, 230, "指定件数以上で確認", 28);
-        top += rowH + 8;
-        AddLabel(groupList, "新しいタブを開く位置:", top, lblW + 20);
-        _browserTabNewPositionCombo = AddComboBox(groupList, inpX + 20, top, 190,
-            new[] { "現在のタブの隣", "タブ列の末尾" },
-            _settings.BrowserTabs.NewTabPosition == BrowserTabNewPosition.End ? "タブ列の末尾" : "現在のタブの隣");
-        top += rowH + 8;
+            276,
+            dateFormats,
+            _settings.Appearance.DateFormat,
+            value => string.Equals(value, AppearanceSettings.SystemDefaultDateFormat, StringComparison.Ordinal)
+                ? UiText.Get("settings.dateFormat.systemDefault")
+                : LocalizeSettingsText(value)); top += rowH;
+        AddLabel(fileListPage, "サイズ形式:", top, labelWidth);
+        var sizeFormat = AddComboBox(fileListPage, inputX, top, 276, sizeFormats, _settings.Appearance.SizeFormat);
 
-        // チェックボックス群（1列配置）
-        int checkY = top;
-        var showBrowserTabCategoryRow = AddCheckBox(groupList, "上段 of category tab to display", 16, checkY, _settings.Appearance.ShowBrowserTabCategoryRow);
-        showBrowserTabCategoryRow.Text = "上段のカテゴリタブを表示する";
-        checkY += 24;
-        var showHiddenFiles = AddCheckBox(groupList, "隠しファイルを表示する", 16, checkY, _settings.Appearance.ShowHiddenFiles);
-        checkY += 24;
-        var showExtensions = AddCheckBox(groupList, "拡張子を表示する", 16, checkY, _settings.Appearance.ShowExtensions);
-        checkY += 24;
-        var showItemIcons = AddCheckBox(groupList, "一覧にアイコンを表示する", 16, checkY, _settings.Appearance.ShowItemIcons);
-        checkY += 24;
-        var showDirectoryMarker = AddCheckBox(groupList, "ディレクトリに <DIR> を表示", 16, checkY, _settings.Appearance.ShowDirectoryMarker);
-        checkY += 24;
-        var useUnderlineCursor = AddCheckBox(groupList, "カーソル行をアンダーライン表示", 16, checkY, _settings.Appearance.UseUnderlineCursor);
-        checkY += 24;
-        var showBrowserToolbar = AddCheckBox(groupList, "上部の戻る・進む・上へ・更新ボタンを表示する", 16, checkY, _settings.Appearance.ShowBrowserToolbar);
-        checkY += 24;
-        var showPathAsBreadcrumb = AddCheckBox(groupList, "パスをパンくず形式で表示", 16, checkY, _settings.Appearance.ShowPathAsBreadcrumb);
-        checkY += 24;
-        var showFunctionBar = AddCheckBox(groupList, "下部のファンクションバーを表示する", 16, checkY, _settings.Appearance.ShowFunctionBar);
-        top = checkY + 28;
+        top = 8;
+        AddLabel(tabsPage, "タブ文字サイズ:", top, labelWidth);
+        var browserTabFontSize = AddNumericUpDown(tabsPage, inputX, top, 80, (decimal)_settings.BrowserTabs.TabFontSize, min: 0.1m, max: 9999m, decimalPlaces: 1, increment: 0.5m);
+        var resetTabFontSizeButton = new Button { Text = "初期値", Location = new Point(inputX + 88, top - 1), Size = new Size(86, 26) };
+        resetTabFontSizeButton.Click += (_, _) => _browserTabFontSizeBox.Value = (decimal)BrowserTabSettings.DefaultTabFontSize;
+        tabsPage.Controls.Add(resetTabFontSizeButton); top += rowH;
+        AddLabel(tabsPage, "タブ幅:", top, labelWidth);
+        var browserTabWidth = AddNumericUpDown(tabsPage, inputX, top, 80, _settings.BrowserTabs.TabWidth, min: 0m, max: 99999m, decimalPlaces: 0, increment: 10m);
+        var resetTabWidthButton = new Button { Text = "初期値", Location = new Point(inputX + 88, top - 1), Size = new Size(86, 26) };
+        resetTabWidthButton.Click += (_, _) => _browserTabWidthBox.Value = BrowserTabSettings.DefaultTabWidth;
+        tabsPage.Controls.Add(resetTabWidthButton); top += rowH;
+        AddLabel(tabsPage, "タブ表示:", top, labelWidth);
+        _browserTabLayoutModeCombo = AddComboBox(tabsPage, inputX, top, 190, new[] { "横型", "縦側" }, _settings.BrowserTabs.LayoutMode == BrowserTabLayoutMode.Vertical ? "縦側" : "横型"); top += rowH;
+        AddLabel(tabsPage, "縦navigation幅:", top, labelWidth);
+        _browserTabNavigationWidthBox = AddNumericUpDown(tabsPage, inputX, top, 80, _settings.BrowserTabs.NavigationWidth, min: 120m, max: 600m, decimalPlaces: 0, increment: 10m); top += rowH;
+        AddLabel(tabsPage, "新しいタブを開く位置:", top, labelWidth);
+        _browserTabNewPositionCombo = AddComboBox(tabsPage, inputX, top, 240, new[] { "現在のタブの隣", "タブ列の末尾" }, _settings.BrowserTabs.NewTabPosition == BrowserTabNewPosition.End ? "タブ列の末尾" : "現在のタブの隣"); top += rowH + 8;
+        var showBrowserTabCategoryRow = AddCheckBox(tabsPage, "上段のカテゴリタブを表示する", 8, top, _settings.Appearance.ShowBrowserTabCategoryRow); top += 26;
+        var showBrowserToolbar = AddCheckBox(tabsPage, "上部の戻る・進む・上へ・更新ボタンを表示する", 8, top, _settings.Appearance.ShowBrowserToolbar); top += 26;
+        var showPathAsBreadcrumb = AddCheckBox(tabsPage, "パスをパンくず形式で表示", 8, top, _settings.Appearance.ShowPathAsBreadcrumb); top += 26;
+        var showFunctionBar = AddCheckBox(tabsPage, "下部のファンクションバーを表示する", 8, top, _settings.Appearance.ShowFunctionBar);
 
-        AddLabel(groupList, "一覧表示:", top, lblW);
-        var fileDisplayMode = AddFileDisplayModeCombo(groupList, inpX, top, 248, _settings.Appearance.ResolveFileDisplayMode());
-        top += rowH;
-
-        AddLabel(groupList, "日付形式:", top, lblW);
-        var dateFormat = AddComboBox(groupList, inpX, top, 248, dateFormats, _settings.Appearance.DateFormat);
-        top += rowH;
-
-        AddLabel(groupList, "サイズ形式:", top, lblW);
-        var sizeFormat = AddComboBox(groupList, inpX, top, 248, sizeFormats, _settings.Appearance.SizeFormat);
-        top += rowH + 16;
-
-        Label paletteHint = AddHintLabel(groupList, 16, top, 460, "※ 配色は「配色」タブで設定します。");
-        groupList.Height = paletteHint.Bottom + 8;
-
-        // --- Right Top: Viewer ---
-        var groupViewer = new GroupBox { Text = "ビューア", Location = new Point(520, 6), Size = new Size(500, 180) };
-        tab.Controls.Add(groupViewer);
-
-        top = topY;
-        AddLabel(groupViewer, "Viewer フォント:", top, 110);
-        var viewerFont = AddFontComboBox(groupViewer, 120, top, 178, fonts, _settings.Fonts.ViewerFontFamily);
-        var viewerSize = AddNumericUpDown(groupViewer, sizeX, top, 60, (decimal)_settings.Fonts.ViewerFontSize);
-
-        var viewerFontSample = CreateFontSampleTextBox(new Point(16, top + 40), new Size(460, 104), FontPreviewSampleText);
-        groupViewer.Controls.Add(viewerFontSample);
+        top = 8;
+        AddLabel(viewerPage, "Viewer フォント:", top, 136);
+        var viewerFont = AddFontComboBox(viewerPage, 148, top, 230, fontOptions, _settings.Fonts.ViewerFontFamily);
+        var resetViewerFontButton = new Button { Name = "ViewerFontDefaultButton", Text = "初期値", Location = new Point(386, top - 1), Size = new Size(78, 26) };
+        resetViewerFontButton.Click += (_, _) => SetFontComboSettingValue(viewerFont, MidFD.Helpers.FontResolver.SystemDefaultFontFamily);
+        viewerPage.Controls.Add(resetViewerFontButton);
+        var viewerEffectiveFontLabel = new Label
+        {
+            Name = "ViewerEffectiveFontLabel",
+            AutoSize = true,
+            ForeColor = SystemColors.GrayText,
+            Location = new Point(478, top + 4),
+            Text = string.Empty
+        };
+        viewerPage.Controls.Add(viewerEffectiveFontLabel);
+        int viewerFontRowBottom = Math.Max(viewerFont.Bottom, Math.Max(resetViewerFontButton.Bottom, viewerEffectiveFontLabel.Bottom));
+        top = viewerFontRowBottom + ScaleFontSampleLogicalSize(8, viewerFont.DeviceDpi > 0 ? viewerFont.DeviceDpi : 96);
+        AddLabel(viewerPage, UiText.Get("settings.font.sizeLabel"), top, 136);
+        var viewerSize = AddNumericUpDown(viewerPage, 148, top, 64, (decimal)_settings.Fonts.ViewerFontSize, min: 0.1m, max: 999m, decimalPlaces: 1, increment: 0.5m);
+        var resetViewerFontSizeButton = new Button { Name = "ViewerFontSizeDefaultButton", Text = "初期値", Location = new Point(220, top - 1), Size = new Size(78, 26) };
+        resetViewerFontSizeButton.Click += (_, _) => viewerSize.Value = 10.0m;
+        viewerPage.Controls.Add(resetViewerFontSizeButton);
+        int viewerSizeRowBottom = Math.Max(viewerSize.Bottom, resetViewerFontSizeButton.Bottom);
+        top = viewerSizeRowBottom + ScaleFontSampleLogicalSize(10, viewerSize.DeviceDpi > 0 ? viewerSize.DeviceDpi : 96);
+        _viewerFontSample = CreateFontSampleTextBox(new Point(8, top), new Size(620, 100), UiText.Get("settings.font.sampleText"));
+        _viewerFontSample.Name = "ViewerFontPreviewSample";
+        TextBox viewerFontSample = _viewerFontSample;
+        viewerPage.Controls.Add(viewerFontSample);
 
         Font? fileListFontSampleOwnedFont = null;
         Font? viewerFontSampleOwnedFont = null;
@@ -1159,79 +2152,200 @@ public class SettingsForm : Form
             viewerFontSampleOwnedFont?.Dispose();
         };
 
-        void UpdateFontSample(TextBox sample, ref Font? ownedFont, string familyName, float size)
+        var reflowingFontSamples = new HashSet<TextBox>();
+
+        void ReflowFontSample(TextBox sample)
         {
-            Font? nextFont = CreatePreviewFont(familyName, size);
+            if (sample.IsDisposed || sample.Parent is not Control parent || !reflowingFontSamples.Add(sample))
+                return;
+
+            try
+            {
+                int dpi = sample.DeviceDpi > 0 ? sample.DeviceDpi : 96;
+                int margin = ScaleFontSampleLogicalSize(FontPreviewSampleRightMarginLogical, dpi);
+                int nextWidth = Math.Max(80, parent.ClientSize.Width - sample.Left - parent.Padding.Right - margin);
+                int nextHeight = CalculateFontPreviewSampleHeight(sample, nextWidth, dpi);
+                int previousBottom = sample.Bottom;
+                int heightDelta = nextHeight - sample.Height;
+                int nextGap = ScaleFontSampleLogicalSize(FontPreviewSampleControlGapLogical, dpi);
+                int previousGap = parent.Controls.Cast<Control>()
+                    .Where(control => !ReferenceEquals(control, sample) && control.Top >= previousBottom)
+                    .Select(control => control.Top - previousBottom)
+                    .DefaultIfEmpty(nextGap)
+                    .Min();
+                int layoutDelta = heightDelta + nextGap - previousGap;
+                bool boundsChanged = sample.Width != nextWidth || heightDelta != 0 || layoutDelta != 0;
+                if (!boundsChanged)
+                {
+                    ApplyFontSampleInnerPadding(sample, dpi);
+                    return;
+                }
+
+                sample.SetBounds(sample.Left, sample.Top, nextWidth, nextHeight);
+                ApplyFontSampleInnerPadding(sample, dpi);
+                if (layoutDelta != 0)
+                {
+                    int nextControlTop = previousBottom + previousGap;
+                    foreach (Control control in parent.Controls.Cast<Control>().Where(control => !ReferenceEquals(control, sample) && control.Top >= nextControlTop).ToArray())
+                        control.Top += layoutDelta;
+                }
+
+                parent.PerformLayout();
+                if (layoutDelta != 0)
+                    RefreshSettingsCategoryLayoutForContent(parent);
+            }
+            finally
+            {
+                reflowingFontSamples.Remove(sample);
+            }
+        }
+
+        void ApplyEffectiveFontLabel(Label label, string requestedFamilyName, string activeFontName)
+        {
+            if (MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(requestedFamilyName))
+            {
+                label.Text = UiText.Format("settings.font.effectiveFont", activeFontName);
+                label.Visible = true;
+                return;
+            }
+
+            string trimmedRequested = requestedFamilyName.Trim();
+            string expectedName = _installedFontNames.TryGetValue(trimmedRequested, out string? normalizedName)
+                ? normalizedName
+                : MidFD.Helpers.FontResolver.IsFontInstalled(trimmedRequested, out string localizedResolved)
+                    ? localizedResolved
+                    : trimmedRequested;
+            if (string.Equals(expectedName, activeFontName, StringComparison.OrdinalIgnoreCase))
+            {
+                label.Text = string.Empty;
+                label.Visible = false;
+                return;
+            }
+
+            label.Text = UiText.Format("settings.font.fallbackFont", activeFontName);
+            label.Visible = true;
+        }
+
+        void UpdateFontSample(TextBox sample, Label effectiveFontLabel, ref Font? ownedFont, string familyName, float size, bool viewerSample)
+        {
+            string effectiveFamilyName = MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(familyName)
+                ? MidFD.Helpers.FontResolver.ResolveMonospaceFontFamily()
+                : _installedFontNames.TryGetValue(familyName.Trim(), out string? normalizedName)
+                    ? normalizedName
+                    : MidFD.Helpers.FontResolver.IsFontInstalled(familyName, out string localizedResolved)
+                        ? localizedResolved
+                        : MidFD.Helpers.FontResolver.ResolveMonospaceFontFamily();
+            if (ownedFont != null && string.Equals(ownedFont.Name, effectiveFamilyName, StringComparison.OrdinalIgnoreCase) && ownedFont.SizeInPoints == size)
+            {
+                ApplyEffectiveFontLabel(effectiveFontLabel, familyName, ownedFont.Name);
+                return;
+            }
+
+            Font? nextFont = MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(familyName)
+                ? viewerSample
+                    ? MidFD.Helpers.FontResolver.CreateViewerFont(familyName, size)
+                    : MidFD.Helpers.FontResolver.CreateFileListFont(familyName, size)
+                : CreatePreviewFont(familyName, size) ?? MidFD.Helpers.FontResolver.CreateMonospaceFont(size);
             if (nextFont == null)
             {
                 ownedFont?.Dispose();
                 ownedFont = null;
-                sample.Font = sample.Parent?.Font ?? SystemFonts.DefaultFont;
+                Font fallbackFont = sample.Parent?.Font ?? SystemFonts.DefaultFont;
+                sample.Font = fallbackFont;
+                ApplyEffectiveFontLabel(effectiveFontLabel, familyName, fallbackFont.Name);
+                ReflowFontSample(sample);
                 return;
             }
 
             ownedFont?.Dispose();
             ownedFont = nextFont;
             sample.Font = nextFont;
+            ApplyEffectiveFontLabel(effectiveFontLabel, familyName, nextFont.Name);
+            ReflowFontSample(sample);
         }
 
-        void UpdateFileListFontSample() => UpdateFontSample(fileListFontSample, ref fileListFontSampleOwnedFont, filerFont.Text, (float)filerSize.Value);
-        void UpdateViewerFontSample() => UpdateFontSample(viewerFontSample, ref viewerFontSampleOwnedFont, viewerFont.Text, (float)viewerSize.Value);
+        void UpdateFileListFontSample() => UpdateFontSample(fileListFontSample, fileListEffectiveFontLabel, ref fileListFontSampleOwnedFont, GetFontComboSettingValue(filerFont), (float)filerSize.Value, viewerSample: false);
+        void UpdateViewerFontSample() => UpdateFontSample(viewerFontSample, viewerEffectiveFontLabel, ref viewerFontSampleOwnedFont, GetFontComboSettingValue(viewerFont), (float)viewerSize.Value, viewerSample: true);
 
-        filerFont.SelectedIndexChanged += (_, _) => UpdateFileListFontSample();
-        filerFont.TextChanged += (_, _) => UpdateFileListFontSample();
+        filerFont.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_suppressFontPreviewEvents) UpdateFileListFontSample();
+        };
+        filerFont.TextChanged += (_, _) =>
+        {
+            if (!_suppressFontPreviewEvents) UpdateFileListFontSample();
+        };
         filerSize.ValueChanged += (_, _) => UpdateFileListFontSample();
-        viewerFont.SelectedIndexChanged += (_, _) => UpdateViewerFontSample();
-        viewerFont.TextChanged += (_, _) => UpdateViewerFontSample();
+        viewerFont.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_suppressFontPreviewEvents) UpdateViewerFontSample();
+        };
+        viewerFont.TextChanged += (_, _) =>
+        {
+            if (!_suppressFontPreviewEvents) UpdateViewerFontSample();
+        };
         viewerSize.ValueChanged += (_, _) => UpdateViewerFontSample();
+        fileListFontSample.TextChanged += (_, _) => ReflowFontSample(fileListFontSample);
+        viewerFontSample.TextChanged += (_, _) => ReflowFontSample(viewerFontSample);
+        fileListPage.SizeChanged += (_, _) => ReflowFontSample(fileListFontSample);
+        viewerPage.SizeChanged += (_, _) => ReflowFontSample(viewerFontSample);
+        fileListFontSample.DpiChangedAfterParent += (_, _) => ReflowFontSample(fileListFontSample);
+        viewerFontSample.DpiChangedAfterParent += (_, _) => ReflowFontSample(viewerFontSample);
         UpdateFileListFontSample();
         UpdateViewerFontSample();
+        ReflowFontSample(fileListFontSample);
+        ReflowFontSample(viewerFontSample);
 
-        top += 145;
-
-        var viewerWordWrap = AddCheckBox(groupViewer, "折り返しを既定で ON にする", checkX, top, _settings.Preview.ViewerWordWrap);
+        top = viewerFontSample.Bottom + ScaleFontSampleLogicalSize(FontPreviewSampleControlGapLogical, viewerFontSample.DeviceDpi);
+        var viewerWordWrap = AddCheckBox(viewerPage, "折り返しを既定で ON にする", 8, top, _settings.Preview.ViewerWordWrap);
         top += rowH;
-        AddLabel(groupViewer, "Markdown表示:", top, 110);
-        var markdownViewerMode = AddComboBox(groupViewer, 120, top, 150, new[] { "Rendered", "Raw" },
+        AddLabel(viewerPage, "Markdown表示:", top, 136);
+        var markdownViewerMode = AddComboBox(viewerPage, 148, top, 190, new[] { "Rendered", "Raw" },
             _settings.Preview.MarkdownViewerMode == MarkdownViewerMode.Raw ? "Raw" : "Rendered");
         top += rowH;
-        var reuseImageViewer = AddCheckBox(groupViewer, "画像ビューアを再利用する", checkX, top, _settings.Preview.ReuseImageViewer);
+        var reuseImageViewer = AddCheckBox(viewerPage, "画像ビューアを再利用する", 8, top, _settings.Preview.ReuseImageViewer);
         top += rowH;
-        var closeOnNonImage = AddCheckBox(groupViewer, "非画像時にビューアを閉じる", checkX, top, _settings.Preview.CloseImageViewerOnNonImageSelection);
+        var closeOnNonImage = AddCheckBox(viewerPage, "非画像時にビューアを閉じる", 8, top, _settings.Preview.CloseImageViewerOnNonImageSelection);
         top += rowH;
-        var rememberBounds = AddCheckBox(groupViewer, "ビューアのサイズを記憶する", checkX, top, _settings.Preview.RememberImageViewerBounds);
+        var rememberBounds = AddCheckBox(viewerPage, "ビューアのサイズを記憶する", 8, top, _settings.Preview.RememberImageViewerBounds);
         top = rememberBounds.Bottom + 4;
         var defaultMediaViewerPlaybackLocked = AddCheckBox(
-            groupViewer,
+            viewerPage,
             "通常のメディアOpenを再生モードで開く",
-            checkX,
+            8,
             top,
             _settings.Preview.DefaultMediaViewerPresentationMode == MidFD.ViewerIpc.ViewerPresentationMode.PlaybackLocked);
         top += rowH;
         Label defaultModeHint = AddWrappedHintLabel(
-            groupViewer,
-            32,
-            top,
-            444,
-            "次回の通常Openから適用します。Viewer内の一時的な固定/解除では設定を変更しません。");
-        groupViewer.Height = defaultModeHint.Bottom + 16;
-
-        var groupWorkspaceSnapshot = new GroupBox
-        {
-            Text = "機能",
-            Location = new Point(520, groupViewer.Bottom + 8),
-            Size = new Size(500, 72)
-        };
-        tab.Controls.Add(groupWorkspaceSnapshot);
-        _workspaceSnapshotEnabledCheckBox = AddCheckBox(
-            groupWorkspaceSnapshot,
-            "Workspace Snapshotを有効にする",
-            16,
+            viewerPage,
             24,
+            top,
+            620,
+            "次回の通常Openから適用します。Viewer内の一時的な固定/解除では設定を変更しません。");
+
+        top = 8;
+        var uiLanguageLabel = new Label { Name = "UiLanguageLabel", Text = UiText.Get("settings.language.label"), Location = new Point(8, top + 3), Size = new Size(132, 24), TextAlign = ContentAlignment.MiddleLeft };
+        generalPage.Controls.Add(uiLanguageLabel);
+        _uiLanguageCombo = new ComboBox { Name = "UiLanguageCombo", Location = new Point(148, top), Size = new Size(340, 26), DropDownStyle = ComboBoxStyle.DropDownList, DisplayMember = nameof(UiLanguageOption.DisplayName) };
+        List<UiLanguageOption> languageOptions = BuildUiLanguageOptions(_settings.UiLanguage);
+        _uiLanguageCombo.Items.AddRange(languageOptions.Cast<object>().ToArray());
+        string requestedLanguage = string.IsNullOrWhiteSpace(_settings.UiLanguage) ? "auto" : _settings.UiLanguage.Trim();
+        _uiLanguageCombo.SelectedIndex = languageOptions.FindIndex(option => string.Equals(option.Language, requestedLanguage, StringComparison.OrdinalIgnoreCase));
+        generalPage.Controls.Add(_uiLanguageCombo);
+        Label uiLanguageRestartHint = AddWrappedHintLabel(generalPage, 8, 38, 620, UiText.Get("settings.language.restartRequired"));
+        _workspaceSnapshotEnabledCheckBox = AddCheckBox(
+            generalPage,
+            "Workspace Snapshotを有効にする",
+            8,
+            uiLanguageRestartHint.Bottom + 20,
             new FeatureGateService(
                 FeatureProfileService.ResolveProfile(_settings.Profile),
                 _settings.WorkspaceSnapshotEnabledOverride).IsEnabled(FeatureId.WorkspaceSnapshot));
-        AddHintLabel(groupWorkspaceSnapshot, 260, 23, 220, "現在のWorkspace全体を保存", 24);
+        AddHintLabel(generalPage, 300, _workspaceSnapshotEnabledCheckBox.Top + 1, 380, "現在のWorkspace全体を保存", 24);
+        var btnOpenFirstSetup = new Button { Text = "基本セットアップを開く...", Location = new Point(8, _workspaceSnapshotEnabledCheckBox.Bottom + 12), Size = new Size(204, 32) };
+        btnOpenFirstSetup.Click += (_, _) => OpenFirstLaunchSetupDialog();
+        generalPage.Controls.Add(btnOpenFirstSetup);
+        AddWrappedHintLabel(generalPage, 8, btnOpenFirstSetup.Bottom + 8, 620, "初回オプション、Fキー配置、メディアEnter動作、外部連携の基本設定を再設定できます。初期化ではありません。");
 
         return (filerFont, filerSize, browserTabFontSize, browserTabWidth, showBrowserTabCategoryRow, showExtensions, showDirectoryMarker, showHiddenFiles, showItemIcons, useUnderlineCursor, showFunctionBar, showBrowserToolbar, showPathAsBreadcrumb, fileDisplayMode, dateFormat, sizeFormat,
                 viewerFont, viewerSize, viewerWordWrap, markdownViewerMode, reuseImageViewer, closeOnNonImage, rememberBounds, defaultMediaViewerPlaybackLocked);
@@ -1239,343 +2353,129 @@ public class SettingsForm : Form
 
     private (CheckBox confirmDelete, CheckBox confirmPermanentDelete, CheckBox useMidFdManagedTrash, CheckBox managedTrashAutoHandoff, NumericUpDown managedTrashUndoRetentionDays, ComboBox managedTrashRetentionPreset, CheckBox reloadAfterFileOperation, CheckBox selectCreatedItem, CheckBox clipboardPasteTextAsFile,
              CheckBox enableMouseGestures, ComboBox videoSeekStepSeconds, ComboBox videoPlaybackVolume)
-        BuildOperationAndInputTab(TabPage tab)
+        BuildOperationAndInputTab(Panel deleteTrashPage, Panel fileOperationsPage, Panel searchInputPage, Panel videoPage, Panel dragZipPage)
     {
-        tab.AutoScroll = true;
-        int rowH = 28;
-
-        // --- Left: File Operation ---
-        var groupFile = new GroupBox { Text = "ファイル操作", Location = new Point(8, 6), Size = new Size(490, 620) };
-        tab.Controls.Add(groupFile);
-
-        int top = 28;
-        var confirmDelete = AddCheckBox(groupFile, "削除前に確認する", 16, top, _settings.FileOperations.ConfirmDelete);
-        top += rowH;
-        var confirmPermanentDelete = AddCheckBox(groupFile, "完全削除前に確認する", 16, top, _settings.FileOperations.ConfirmPermanentDelete);
-        top += rowH;
-        Label confirmPermanentDeleteHint = AddWrappedHintLabel(
-            groupFile,
-            32,
-            top,
-            430,
-            "OFFにすると、Shift+Dなどによる完全削除を確認なしで実行します。\nゴミ箱へ移動せず、通常の復元はできません。");
-        top = confirmPermanentDeleteHint.Bottom + 8;
-        var useMidFdManagedTrash = AddCheckBox(groupFile, "削除時に MidFD管理ゴミ箱を使う", 16, top, _settings.FileOperations.UseMidFdManagedTrash);
-        top += rowH;
-        Label managedTrashHint = AddWrappedHintLabel(groupFile, 32, top, 430, "ON: Ctrl+Z による復元が可能になります。\n環境に応じ SQLite / JSON を自動選択します。");
-        top = managedTrashHint.Bottom + 10;
-
-        var managedTrashAutoHandoff = AddCheckBox(groupFile, "期限切れ退避ファイルを自動整理する", 16, top, _settings.FileOperations.ManagedTrashAutoHandoffEnabled);
-        top += rowH;
-        AddLabel(groupFile, "保持期限:", top, 112);
-
-        var managedTrashRetentionPreset = new ComboBox
+        const int rowH = 30;
+        int top = 8;
+        var confirmDelete = AddCheckBox(deleteTrashPage, "削除前に確認する", 8, top, _settings.FileOperations.ConfirmDelete); top = confirmDelete.Bottom + 4;
+        var confirmPermanentDelete = AddCheckBox(deleteTrashPage, "完全削除前に確認する", 8, top, _settings.FileOperations.ConfirmPermanentDelete); top = confirmPermanentDelete.Bottom + 4;
+        Label confirmPermanentDeleteHint = AddWrappedHintLabel(deleteTrashPage, 24, top, 610, "OFFにすると、Shift+Dなどによる完全削除を確認なしで実行します。ゴミ箱へ移動せず、通常の復元はできません。"); top = confirmPermanentDeleteHint.Bottom + 8;
+        var useMidFdManagedTrash = AddCheckBox(deleteTrashPage, "削除時に MidFD管理ゴミ箱を使う", 8, top, _settings.FileOperations.UseMidFdManagedTrash); top = useMidFdManagedTrash.Bottom + 4;
+        Label managedTrashHint = AddWrappedHintLabel(deleteTrashPage, 24, top, 610, "ON: Ctrl+Z による復元が可能になります。環境に応じ SQLite / JSON を自動選択します。"); top = managedTrashHint.Bottom + 8;
+        var managedTrashAutoHandoff = AddCheckBox(deleteTrashPage, "期限切れ退避ファイルを自動整理する", 8, top, _settings.FileOperations.ManagedTrashAutoHandoffEnabled); top = managedTrashAutoHandoff.Bottom + 4;
+        AddLabel(deleteTrashPage, "保持期限:", top, 112);
+        var managedTrashRetentionPreset = new ComboBox { Location = new Point(130, top), Size = new Size(120, 26), DropDownStyle = ComboBoxStyle.DropDownList };
+        var retentionOptions = new[]
         {
-            Location = new Point(130, top),
-            Size = new Size(100, 24),
-            DropDownStyle = ComboBoxStyle.DropDownList
+            new RetentionPresetOption("days-1", 1, LocalizeSettingsText("1日")),
+            new RetentionPresetOption("days-3", 3, LocalizeSettingsText("3日")),
+            new RetentionPresetOption("days-7", 7, LocalizeSettingsText("7日")),
+            new RetentionPresetOption("days-14", 14, LocalizeSettingsText("14日")),
+            new RetentionPresetOption("days-30", 30, LocalizeSettingsText("30日")),
+            new RetentionPresetOption("unlimited", 0, LocalizeSettingsText("無期限")),
+            new RetentionPresetOption("custom", null, LocalizeSettingsText("カスタム"))
         };
-        managedTrashRetentionPreset.Items.AddRange(new object[] { "1日", "3日", "7日", "14日", "30日", "無期限", "カスタム" });
-        groupFile.Controls.Add(managedTrashRetentionPreset);
-
-        var managedTrashUndoRetentionDays = AddNumericUpDown(groupFile, 240, top, 60, _settings.FileOperations.ManagedTrashUndoRetentionDays);
-        managedTrashUndoRetentionDays.Minimum = 1;
-        managedTrashUndoRetentionDays.Maximum = 365;
-        managedTrashUndoRetentionDays.DecimalPlaces = 0;
-        managedTrashUndoRetentionDays.Increment = 1;
-
-        managedTrashRetentionPreset.SelectedIndexChanged += (s, e) =>
+        managedTrashRetentionPreset.DisplayMember = nameof(RetentionPresetOption.DisplayName);
+        managedTrashRetentionPreset.Items.AddRange(retentionOptions);
+        deleteTrashPage.Controls.Add(managedTrashRetentionPreset);
+        var managedTrashUndoRetentionDays = AddNumericUpDown(deleteTrashPage, 262, top, 72, _settings.FileOperations.ManagedTrashUndoRetentionDays, min: 1m, max: 365m, decimalPlaces: 0, increment: 1m);
+        managedTrashRetentionPreset.SelectedIndexChanged += (_, _) =>
         {
-            string sel = managedTrashRetentionPreset.SelectedItem?.ToString() ?? "カスタム";
-            switch (sel)
+            if (managedTrashRetentionPreset.SelectedItem is not RetentionPresetOption selectedOption) return;
+            if (selectedOption.Days is int days)
             {
-                case "1日":
-                    managedTrashUndoRetentionDays.Value = 1;
-                    managedTrashUndoRetentionDays.Enabled = false;
-                    break;
-                case "3日":
-                    managedTrashUndoRetentionDays.Value = 3;
-                    managedTrashUndoRetentionDays.Enabled = false;
-                    break;
-                case "7日":
-                    managedTrashUndoRetentionDays.Value = 7;
-                    managedTrashUndoRetentionDays.Enabled = false;
-                    break;
-                case "14日":
-                    managedTrashUndoRetentionDays.Value = 14;
-                    managedTrashUndoRetentionDays.Enabled = false;
-                    break;
-                case "30日":
-                    managedTrashUndoRetentionDays.Value = 30;
-                    managedTrashUndoRetentionDays.Enabled = false;
-                    break;
-                case "無期限":
-                    managedTrashUndoRetentionDays.Value = 1; // Minimum is 1, save logic handles 0
-                    managedTrashUndoRetentionDays.Enabled = false;
-                    break;
-                case "カスタム":
-                    managedTrashUndoRetentionDays.Enabled = true;
-                    break;
+                managedTrashUndoRetentionDays.Value = days == 0 ? 1 : days;
+                managedTrashUndoRetentionDays.Enabled = false;
             }
+            else managedTrashUndoRetentionDays.Enabled = true;
         };
-
-        // Initialize state
         int currentDays = _settings.FileOperations.ManagedTrashUndoRetentionDays;
-        if (currentDays <= 0)
-        {
-            managedTrashRetentionPreset.SelectedItem = "無期限";
-        }
-        else if (currentDays == 1 || currentDays == 3 || currentDays == 7 || currentDays == 14 || currentDays == 30)
-        {
-            managedTrashRetentionPreset.SelectedItem = $"{currentDays}日";
-        }
+        if (currentDays <= 0) managedTrashRetentionPreset.SelectedItem = retentionOptions.Single(option => option.Value == "unlimited");
+        else if (currentDays is 1 or 3 or 7 or 14 or 30) managedTrashRetentionPreset.SelectedItem = retentionOptions.Single(option => option.Value == $"days-{currentDays}");
         else
         {
-            managedTrashRetentionPreset.SelectedItem = "カスタム";
+            managedTrashRetentionPreset.SelectedItem = retentionOptions.Single(option => option.Value == "custom");
             managedTrashUndoRetentionDays.Value = Math.Clamp(currentDays, 1, 365);
         }
+        top = Math.Max(managedTrashRetentionPreset.Bottom, managedTrashUndoRetentionDays.Bottom) + 4;
+        var managedTrashRetentionHint = AddWrappedHintLabel(deleteTrashPage, 24, top, 610, "指定期間を過ぎるとMidFD管理ゴミ箱から完全削除します。無期限では自動削除しません。"); top = managedTrashRetentionHint.Bottom + 8;
+        var btnEmptyTrash = new Button { Text = "MidFD管理ゴミ箱を確認...", Location = new Point(24, top), Size = new Size(240, 30) };
+        btnEmptyTrash.Click += (_, _) => _ = _executeCommand?.Invoke(CommandIds.AppOpenManagedTrash, new CommandExecutionContext { Scope = CommandScope.Global, Source = "SettingsForm.ManagedTrash" });
+        deleteTrashPage.Controls.Add(btnEmptyTrash);
 
-        top += rowH - 2;
-        var managedTrashRetentionHint = AddWrappedHintLabel(groupFile, 32, top, 430, "指定期間を過ぎるとMidFD管理ゴミ箱から完全削除します。無期限では自動削除しません。");
-        top = managedTrashRetentionHint.Bottom + 8;
-
-        var btnEmptyTrash = new Button
-        {
-            Text = "MidFD管理ゴミ箱を確認...",
-            Location = new Point(32, top),
-            Size = new Size(240, 28)
-        };
-        btnEmptyTrash.Click += (s, e) =>
-        {
-            _ = _executeCommand?.Invoke(CommandIds.AppOpenManagedTrash, new CommandExecutionContext
-            {
-                Scope = CommandScope.Global,
-                Source = "SettingsForm.ManagedTrash"
-            });
-        };
-        groupFile.Controls.Add(btnEmptyTrash);
-        top += rowH + 6;
-
-        var reloadAfterFileOperation = AddCheckBox(groupFile, "操作後に一覧を再読込する", 16, top, _settings.FileOperations.ReloadAfterFileOperation);
-        top += rowH;
-        var selectCreatedItem = AddCheckBox(groupFile, "新規作成後に自動選択する", 16, top, _settings.FileOperations.SelectCreatedItemAfterCreate);
-        top += rowH;
-        var clipboardPasteTextAsFile = AddCheckBox(groupFile, "テキストクリップボードをファイルとして貼り付ける", 16, top, _settings.FileOperations.ClipboardPasteTextAsFileEnabled);
-        top += rowH - 4;
-        Label clipboardHint = AddWrappedHintLabel(groupFile, 32, top, 430, "Ctrl+Vで .txt ファイルを作成します。\n誤作成防止のため通常はOFF推奨です。");
-        top = clipboardHint.Bottom + 18;
-
-        var newFileExtensionsButton = new Button
-        {
-            Text = "新規作成の拡張子...",
-            Location = new Point(32, top),
-            Size = new Size(220, 28)
-        };
+        top = 8;
+        _browserTabMultiDirectoryOpenThresholdBox = AddNumericUpDown(fileOperationsPage, 244, top, 88, Math.Max(BrowserTabSettings.MinimumMultiDirectoryOpenConfirmationThreshold, _settings.BrowserTabs.MultiDirectoryOpenConfirmationThreshold), min: BrowserTabSettings.MinimumMultiDirectoryOpenConfirmationThreshold, max: int.MaxValue, decimalPlaces: 0, increment: 1m);
+        AddLabel(fileOperationsPage, "一括Open確認:", top, 224);
+        AddHintLabel(fileOperationsPage, 344, top - 1, 260, "指定件数以上で確認", 28); top += rowH;
+        var reloadAfterFileOperation = AddCheckBox(fileOperationsPage, "操作後に一覧を再読込する", 8, top, _settings.FileOperations.ReloadAfterFileOperation); top = reloadAfterFileOperation.Bottom + 4;
+        var selectCreatedItem = AddCheckBox(fileOperationsPage, "新規作成後に自動選択する", 8, top, _settings.FileOperations.SelectCreatedItemAfterCreate); top = selectCreatedItem.Bottom + 4;
+        var clipboardPasteTextAsFile = AddCheckBox(fileOperationsPage, "テキストクリップボードをファイルとして貼り付ける", 8, top, _settings.FileOperations.ClipboardPasteTextAsFileEnabled); top = clipboardPasteTextAsFile.Bottom + 4;
+        Label clipboardHint = AddWrappedHintLabel(fileOperationsPage, 24, top, 610, "Ctrl+Vで .txt ファイルを作成します。誤作成防止のため通常はOFF推奨です。"); top = clipboardHint.Bottom + 8;
+        var newFileExtensionsButton = new Button { Text = "新規作成の拡張子...", Location = new Point(24, top), Size = new Size(220, 30) };
         newFileExtensionsButton.Click += (_, _) => OpenNewFileExtensionsDialog();
-        groupFile.Controls.Add(newFileExtensionsButton);
-        top += rowH + 4;
-        Label newFileExtensionsHint = AddWrappedHintLabel(
-            groupFile,
-            32,
-            top,
-            430,
-            "右クリックの「新規作成」に表示する拡張子を管理します。\nファイル内容のtemplateは設定しません。");
-        groupFile.ClientSize = new Size(groupFile.ClientSize.Width, newFileExtensionsHint.Bottom + 16);
+        fileOperationsPage.Controls.Add(newFileExtensionsButton); top = newFileExtensionsButton.Bottom + 4;
+        AddWrappedHintLabel(fileOperationsPage, 24, top, 610, "右クリックの「新規作成」に表示する拡張子を管理します。ファイル内容のtemplateは設定しません。");
 
-        // --- Right: Operation/Input Information Architecture ---
-        int rightX = 506;
-        int rightW = 490;
-        int rightTop = 206;
+        int videoTop = 8;
+        AddLabel(videoPage, "送り/戻し秒数:", videoTop, 160);
+        var videoSeekStepSeconds = AddEditableComboBox(videoPage, 174, videoTop, 112, new[] { "5", "10", "15", "30", "60" }, _settings.Preview.VideoSeekStepSeconds.ToString()); videoTop += rowH;
+        AddLabel(videoPage, "初期音量(%):", videoTop, 160);
+        var videoPlaybackVolume = AddEditableComboBox(videoPage, 174, videoTop, 112, new[] { "0", "30", "50", "70", "100" }, _settings.Preview.VideoPlaybackVolumePercent.ToString()); videoTop += rowH;
+        _hostedVideoSettingsSupplement = new Panel { Name = "HostedVideoSettingsSupplement", Size = new Size(660, videoTop + 8), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        _hostedVideoSettingsSupplement.Controls.AddRange(videoPage.Controls.Cast<Control>().ToArray());
+        videoPage.Controls.Clear();
 
-        var groupVideoPlayback = new GroupBox { Text = "動画操作", Location = new Point(rightX, 6), Size = new Size(rightW, 192) };
-        tab.Controls.Add(groupVideoPlayback);
-        int videoTop = 26;
-        AddLabel(groupVideoPlayback, "送り/戻し秒数:", videoTop, 128);
-        var videoSeekStepSeconds = AddEditableComboBox(groupVideoPlayback, 148, videoTop, 100, new[] { "5", "10", "15", "30", "60" }, _settings.Preview.VideoSeekStepSeconds.ToString());
-        videoTop += 32;
-        AddLabel(groupVideoPlayback, "初期音量(%):", videoTop, 128);
-        var videoPlaybackVolume = AddEditableComboBox(groupVideoPlayback, 148, videoTop, 100, new[] { "0", "30", "50", "70", "100" }, _settings.Preview.VideoPlaybackVolumePercent.ToString());
-        videoTop += 32;
-        AddLabel(groupVideoPlayback, "動画再生エンジン:", videoTop, 128);
-        _videoPlaybackBackendCombo = new ComboBox { Location = new Point(148, videoTop), Width = 320, DropDownStyle = ComboBoxStyle.DropDownList };
-        if (MidPlayerRuntimeFeatures.HasFullVideoBackend)
-        {
-            _videoPlaybackBackendCombo.Items.AddRange(["自動選択（推奨）", "LibVLC", "Windows Media Foundation"]);
-            _videoPlaybackBackendCombo.SelectedIndex = _settings.Preview.VideoPlaybackBackend switch
-            {
-                VideoPlaybackBackendKind.LibVLC => 1,
-                VideoPlaybackBackendKind.MediaFoundation => 2,
-                _ => 0
-            };
-        }
-        else
-        {
-            _videoPlaybackBackendCombo.Items.Add("Windows Media Foundation");
-            _videoPlaybackBackendCombo.SelectedIndex = 0;
-        }
-        groupVideoPlayback.Controls.Add(_videoPlaybackBackendCombo);
-        videoTop += 32;
-        AddHintLabel(groupVideoPlayback, 16, videoTop, 454, "音量・エンジンは次回の動画Openから適用します。\nMedia Foundationの対応形式はWindowsの構成に依存します。", 36);
+        int searchTop = 8;
+        var enableMouseGestures = AddCheckBox(searchInputPage, "マウスジェスチャーを使う", 8, searchTop, _settings.Input.EnableMouseGestures);
+        var mouseHint = AddWrappedHintLabel(searchInputPage, 24, searchTop + 24, 610, "右ドラッグで戻る/進む等の操作を行います。"); searchTop = mouseHint.Bottom + 10;
+        _showFunctionBarTooltipsCheckBox = AddCheckBox(searchInputPage, "Functionバーの詳細説明を表示する", 8, searchTop, _settings.Input.ShowFunctionBarTooltips);
+        var tooltipHint = AddWrappedHintLabel(searchInputPage, 24, searchTop + 24, 610, "Functionバーのマウスオーバー時に説明とキーヒントを表示します。"); searchTop = tooltipHint.Bottom + 12;
+        searchInputPage.Controls.Add(new Label { Text = UiText.Get("settings.input.searchMode.title"), Location = new Point(8, searchTop + 3), Size = new Size(178, 24), TextAlign = ContentAlignment.MiddleLeft });
+        _incrementalSearchModeCombo = new ComboBox { Name = "IncrementalSearchModeCombo", Location = new Point(194, searchTop), Size = new Size(300, 26), DropDownStyle = ComboBoxStyle.DropDownList };
+        _incrementalSearchModeCombo.Items.AddRange(new object[] { new IncrementalSearchModeOption(false, UiText.Get("settings.input.searchMode.fd")), new IncrementalSearchModeOption(true, UiText.Get("settings.input.searchMode.takku")) });
+        _incrementalSearchModeCombo.SelectedItem = _incrementalSearchModeCombo.Items.Cast<IncrementalSearchModeOption>().Single(option => option.EnableShiftSearch == _settings.Input.EnableShiftIncrementalSearch);
+        searchInputPage.Controls.Add(_incrementalSearchModeCombo); searchTop += rowH;
+        var shiftIncrementalSearchHint = AddWrappedHintLabel(searchInputPage, 24, searchTop, 610, UiText.Get("settings.input.searchMode.hint")); searchTop = shiftIncrementalSearchHint.Bottom + 12;
+        searchTop = AddSettingsSubsectionHeading(searchInputPage, UiText.Get("settings.operation.menuAssist"), 8, searchTop, 620);
+        _cascadeMidFdContextMenuCheckBox = AddCheckBox(searchInputPage, "MidFDをサブメニュー化", 8, searchTop, _settings.FileOperations.CascadeMidFdContextMenu);
+        AddWrappedHintLabel(searchInputPage, 24, searchTop + 24, 610, "OFFにするとMidFD固有項目をメニュー上部へ展開します。");
 
-        var groupAdvanced = new GroupBox { Text = "高度な使い方 / 詳細オプション", Location = new Point(rightX, rightTop), Width = rightW };
-        tab.Controls.Add(groupAdvanced);
-        int advancedTop = 24;
-        var enableMouseGestures = AddCheckBox(groupAdvanced, "マウスジェスチャーを使う", 16, advancedTop, _settings.Input.EnableMouseGestures);
-        var mouseHint = AddWrappedHintLabel(groupAdvanced, 32, advancedTop + 24, 444, "右ドラッグで戻る/進む等の操作を行います。");
-        advancedTop = mouseHint.Bottom + 8;
-
-        _showFunctionBarTooltipsCheckBox = AddCheckBox(groupAdvanced, "Functionバーの詳細説明を表示する", 16, advancedTop, _settings.Input.ShowFunctionBarTooltips);
-        var tooltipHint = AddWrappedHintLabel(groupAdvanced, 32, advancedTop + 24, 444, "Functionバーのマウスオーバー時に説明とキーヒントを表示します。");
-        advancedTop = tooltipHint.Bottom + 8;
-
-        var workspaceHint = AddWrappedHintLabel(groupAdvanced, 16, advancedTop, 444, "詳細な復元設定は起動・ログで調整できます。\nここでは管理導線だけを設定します。");
-        groupAdvanced.ClientSize = new Size(groupAdvanced.ClientSize.Width, workspaceHint.Bottom + 16);
-
-        var groupDragZip = new GroupBox
-        {
-            Text = "Drag ZIP",
-            Location = new Point(rightX, groupAdvanced.Bottom + 8),
-            Size = new Size(rightW, 180)
-        };
-        tab.Controls.Add(groupDragZip);
-        int dragZipTop = 24;
-        _enableDragArchiveHandoffCheckBox = AddCheckBox(
-            groupDragZip,
-            "Shift/Ctrl+ドラッグでマーク対象をZIP化して渡す",
-            16,
-            dragZipTop,
-            _settings.FileOperations.EnableDragArchiveHandoff);
-        _enableDragArchiveHandoffCheckBox.CheckedChanged += (_, _) => UpdateDragArchiveManifestCheckboxEnabledState();
-        dragZipTop = _enableDragArchiveHandoffCheckBox.Bottom + 4;
-        Label dragHint = AddWrappedHintLabel(
-            groupDragZip,
-            32,
-            dragZipTop,
-            444,
-            "ChatGPT等へ複数ソースをまとめて渡す場合に便利です。\n通常のドラッグ操作と挙動が変わります。");
-        dragZipTop = dragHint.Bottom + 6;
-        _includeDragZipManifestCheckBox = AddCheckBox(
-            groupDragZip,
-            "ZIPに内容一覧manifestを同梱する",
-            32,
-            dragZipTop,
-            _settings.FileOperations.IncludeDragZipManifest);
-        dragZipTop = _includeDragZipManifestCheckBox.Bottom + 4;
-        Label dragManifestHint = AddWrappedHintLabel(
-            groupDragZip,
-            48,
-            dragZipTop,
-            414,
-            "対象ファイル一覧を確認しやすくします。\nローカルパス情報を含む場合があります。");
-        groupDragZip.ClientSize = new Size(groupDragZip.ClientSize.Width, dragManifestHint.Bottom + 12);
+        int dragZipTop = 8;
+        _enableDragArchiveHandoffCheckBox = AddCheckBox(dragZipPage, "Shift/Ctrl+ドラッグでマーク対象をZIP化して渡す", 8, dragZipTop, _settings.FileOperations.EnableDragArchiveHandoff);
+        _enableDragArchiveHandoffCheckBox.CheckedChanged += (_, _) => UpdateDragArchiveManifestCheckboxEnabledState(); dragZipTop = _enableDragArchiveHandoffCheckBox.Bottom + 4;
+        Label dragHint = AddWrappedHintLabel(dragZipPage, 24, dragZipTop, 610, "ChatGPT等へ複数ソースをまとめて渡す場合に便利です。通常のドラッグ操作と挙動が変わります。"); dragZipTop = dragHint.Bottom + 8;
+        _includeDragZipManifestCheckBox = AddCheckBox(dragZipPage, "ZIP manifestを同梱（両操作共通）", 24, dragZipTop, _settings.FileOperations.IncludeDragZipManifest); dragZipTop = _includeDragZipManifestCheckBox.Bottom + 4;
+        AddWrappedHintLabel(dragZipPage, 40, dragZipTop, 594, "対象ファイル一覧を確認しやすくします。ローカルパス情報を含む場合があります。");
         UpdateDragArchiveManifestCheckboxEnabledState();
-
-        bool updatingOperationLayout = false;
-
-        int ScaleOperationSpacing(int logicalPixels)
-        {
-            double scale = groupAdvanced.Width / (double)rightW;
-            return (int)Math.Round(logicalPixels * scale, MidpointRounding.AwayFromZero);
-        }
-
-        void UpdateOperationScrollExtent()
-        {
-            int scrollOffset = tab.AutoScrollPosition.Y;
-            int contentBottom = Math.Max(
-                groupFile.Bottom - scrollOffset,
-                Math.Max(
-                    groupDragZip.Bottom - scrollOffset,
-                    Math.Max(groupAdvanced.Bottom - scrollOffset, groupVideoPlayback.Bottom - scrollOffset))) + 16;
-            if (tab.AutoScrollMinSize.Height != contentBottom)
-            {
-                tab.AutoScrollMinSize = new Size(tab.AutoScrollMinSize.Width, contentBottom);
-            }
-        }
-
-        void UpdateOperationLayout()
-        {
-            if (updatingOperationLayout)
-            {
-                return;
-            }
-
-            updatingOperationLayout = true;
-            try
-            {
-                int advancedClientHeight = workspaceHint.Bottom + ScaleOperationSpacing(16);
-                if (groupAdvanced.ClientSize.Height != advancedClientHeight)
-                {
-                    groupAdvanced.ClientSize = new Size(groupAdvanced.ClientSize.Width, advancedClientHeight);
-                }
-
-                int dragZipTop = groupAdvanced.Bottom + ScaleOperationSpacing(8);
-                if (groupDragZip.Top != dragZipTop)
-                {
-                    groupDragZip.Top = dragZipTop;
-                }
-
-                int dragZipClientHeight = dragManifestHint.Bottom + ScaleOperationSpacing(12);
-                if (groupDragZip.ClientSize.Height != dragZipClientHeight)
-                {
-                    groupDragZip.ClientSize = new Size(groupDragZip.ClientSize.Width, dragZipClientHeight);
-                }
-
-                UpdateOperationScrollExtent();
-            }
-            finally
-            {
-                updatingOperationLayout = false;
-            }
-        }
-
-        tab.Layout += (_, _) => UpdateOperationLayout();
-        UpdateOperationLayout();
 
         return (confirmDelete, confirmPermanentDelete, useMidFdManagedTrash, managedTrashAutoHandoff, managedTrashUndoRetentionDays, managedTrashRetentionPreset, reloadAfterFileOperation, selectCreatedItem, clipboardPasteTextAsFile, enableMouseGestures, videoSeekStepSeconds, videoPlaybackVolume);
     }
 
     private (CheckBox restoreStartupState, CheckBox restoreTabsOnStartup, CheckBox restoreLastPath, CheckBox restoreDisplayState, CheckBox restoreWindowBounds, CheckBox restoreColumnCount, CheckBox restoreSort)
-        BuildLaunchAndRestoreTab(TabPage tab)
+        BuildLaunchAndRestoreTab(Panel startupPage)
     {
-        int rowH = 32;
-
-        var groupStartup = new GroupBox { Text = "起動時に復元する内容", Location = new Point(8, 6), Size = new Size(490, 432) };
-        tab.Controls.Add(groupStartup);
-
-        int top = 28;
-        var restoreStartupState = AddCheckBox(groupStartup, "起動時に前回の状態を復元する", 16, top, _settings.Session.RestoreStartupState);
-        top += rowH - 4;
-        var hint1 = AddWrappedHintLabel(groupStartup, 32, top, 436, "下の項目を使って、前回終了時の状態を復元します。\nOFFにすると復元は行いませんが、下のチェック状態は保持します。");
+        const int rowH = 32;
+        int top = AddSettingsSubsectionHeading(startupPage, "起動時に復元する内容", 8, 8, 680) + 2;
+        var restoreStartupState = AddCheckBox(startupPage, "起動時に前回の状態を復元する", 8, top, _settings.Session.RestoreStartupState);
+        top = restoreStartupState.Bottom + 4;
+        var hint1 = AddWrappedHintLabel(startupPage, 24, top, 660, "下の項目を使って、前回終了時の状態を復元します。\nOFFにすると復元は行いませんが、下のチェック状態は保持します。");
         top = hint1.Bottom + 10;
 
-        var restoreTabsOnStartup = AddCheckBox(groupStartup, "前回のカテゴリ・タブ構成を復元する", 32, top, _settings.Session.RestoreTabsOnStartup);
+        var restoreTabsOnStartup = AddCheckBox(startupPage, "前回のカテゴリ・タブ構成を復元する", 24, top, _settings.Session.RestoreTabsOnStartup);
         top += rowH - 4;
-        var hint2 = AddWrappedHintLabel(groupStartup, 48, top, 420, "カテゴリ、タブ、タブごとの場所、固定状態などを復元します。");
+        var hint2 = AddWrappedHintLabel(startupPage, 44, top, 640, "カテゴリ、タブ、タブごとの場所、固定状態などを復元します。");
         top = hint2.Bottom + 8;
 
-        var restoreLastPath = AddCheckBox(groupStartup, "前回開いていたフォルダを初期表示する", 32, top, _settings.Session.RestoreLastPath);
+        var restoreLastPath = AddCheckBox(startupPage, "前回開いていたフォルダを初期表示する", 24, top, _settings.Session.RestoreLastPath);
         top += rowH - 4;
-        var hint3 = AddWrappedHintLabel(groupStartup, 48, top, 420, "カテゴリ・タブ構成を復元しない場合に、最後に開いていたフォルダを開きます。");
+        var hint3 = AddWrappedHintLabel(startupPage, 44, top, 640, "カテゴリ・タブ構成を復元しない場合に、最後に開いていたフォルダを開きます。");
         top = hint3.Bottom + 8;
 
-        var restoreWindowBounds = AddCheckBox(groupStartup, "ウィンドウ位置/サイズを復元する", 32, top, _settings.Session.RestoreWindowBounds);
+        var restoreWindowBounds = AddCheckBox(startupPage, "ウィンドウ位置/サイズを復元する", 24, top, _settings.Session.RestoreWindowBounds);
         top += rowH - 4;
-        var restoreColumnCount = AddCheckBox(groupStartup, "前回の列数を復元する", 32, top, _settings.Session.RestoreColumnCount);
+        var restoreColumnCount = AddCheckBox(startupPage, "前回の列数を復元する", 24, top, _settings.Session.RestoreColumnCount);
         top += rowH - 4;
-        var restoreSort = AddCheckBox(groupStartup, "前回のソートを復元する", 32, top, _settings.Session.RestoreSort);
-        top += rowH + 2;
-
-        var btnOpenFirstSetup = new Button
-        {
-            Text = "基本セットアップを開く...",
-            Location = new Point(16, top),
-            Size = new Size(180, 32)
-        };
-        btnOpenFirstSetup.Click += (_, _) => OpenFirstLaunchSetupDialog();
-        groupStartup.Controls.Add(btnOpenFirstSetup);
-        top += rowH + 4;
-        var hint4 = AddWrappedHintLabel(groupStartup, 16, top, 460, "初回オプション、Fキー配置、メディアEnter動作、外部連携の基本設定を再設定できます。\n初期化ではありません。");
-        groupStartup.Height = hint4.Bottom + 16;
+        var restoreSort = AddCheckBox(startupPage, "前回のソートを復元する", 24, top, _settings.Session.RestoreSort);
 
         void UpdateStartupRestoreControlsEnabledStateLocal()
         {
@@ -1599,9 +2499,9 @@ public class SettingsForm : Form
         return (restoreStartupState, restoreTabsOnStartup, restoreLastPath, restoreDisplayState, restoreWindowBounds, restoreColumnCount, restoreSort);
     }
 
-    private InputAssignmentDialog BuildInputAssignmentTab(TabPage tab)
+    private InputAssignmentDialog BuildInputAssignmentTab()
     {
-        var embedded = new InputAssignmentDialog(_settings.Input, _commandRegistry)
+        var embedded = new InputAssignmentDialog(_settings.Input, _commandRegistry, deferInitialProjection: true)
         {
             TopLevel = false,
             FormBorderStyle = FormBorderStyle.None,
@@ -1610,8 +2510,6 @@ public class SettingsForm : Form
 
         embedded.ProfileChanged += HandleInputProfileChanged;
 
-        tab.Controls.Add(embedded);
-        embedded.Show();
         return embedded;
     }
 
@@ -1666,6 +2564,7 @@ public class SettingsForm : Form
         }
 
         InputSettings result = _embeddedInputAssignmentView.ResultSettings;
+        _settings.Input.EnableShiftIncrementalSearch = GetShiftSearchModeFromControl();
         _settings.Input.BrowserKeyCommandOverrides = result.BrowserKeyCommandOverrides;
         _settings.Input.MouseGestureCommandMap = result.MouseGestureCommandMap;
         _settings.Input.FunctionBarCommandOverridesStandard = new Dictionary<string, string?>(result.FunctionBarCommandOverridesStandard, StringComparer.OrdinalIgnoreCase);
@@ -1708,27 +2607,25 @@ public class SettingsForm : Form
         _functionBarLabelOverridesAltFdCompatibleDraft = _settings.Input.FunctionBarLabelOverridesAltFdCompatible.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
     }
 
-    private (TextBox sevenZip, ComboBox packDialogMode, TextBox diff, TextBox editor, TextBox editorSearchHitArgumentTemplate, Button applyEditorArgumentPresetButton, Label editorArgumentPresetStatus, TextBox videoStillPreviewFfmpegPath, Label sevenZipStatus, Label diffStatus, Label editorStatus, Label videoStillPreviewFfmpegStatus)
-        BuildExternalTab(TabPage tab)
+    private (TextBox sevenZip, ComboBox packDialogMode, TextBox diff, TextBox editor, TextBox editorSearchHitArgumentTemplate, Button applyEditorArgumentPresetButton, Label editorArgumentPresetStatus, Label sevenZipStatus, Label diffStatus, Label editorStatus)
+        BuildExternalTab(Panel toolsPage, Panel editorPage)
     {
-        tab.AutoScroll = true;
+        toolsPage.AutoScroll = true;
+        editorPage.AutoScroll = true;
         int labelWidth = 124;
         int baseX = labelWidth + 12;
-        int rowH = 82;
         int textBoxWidth = 280;
         int browseButtonWidth = 56;
         int browseButtonX = baseX + textBoxWidth + 8;
 
-        // --- Left: Archive / Diff / Editor ---
-        var groupArchive = new GroupBox { Text = "外部アプリケーション", Location = new Point(8, 6), Size = new Size(500, 500) };
-        tab.Controls.Add(groupArchive);
+        var groupArchive = CreateSettingsSectionPanel(toolsPage, UiText.Get("settings.external.archive"), 8, 6, 540, 248);
 
         int top = 28;
         AddLabel(groupArchive, "7-Zip パス:", top, labelWidth);
         var sevenZip = AddTextBox(groupArchive, baseX, top, textBoxWidth, _settings.SevenZip.ExePath ?? "");
         AddBrowseButton(groupArchive, browseButtonX, top - 1, browseButtonWidth, sevenZip);
         var sevenZipStatus = AddStatusLabel(groupArchive, baseX, top + 26, 360);
-        top += rowH;
+        top += 58;
 
         groupArchive.Controls.Add(new Label
         {
@@ -1745,9 +2642,9 @@ public class SettingsForm : Form
         };
         packDialogMode.Items.AddRange(new object[]
         {
-            "自動（7-Zip標準を優先）",
-            "7-Zip標準Dialogを使用",
-            "MidFD簡易Dialogを使用"
+            LocalizeSettingsText("自動（7-Zip標準を優先）"),
+            LocalizeSettingsText("7-Zip標準Dialogを使用"),
+            LocalizeSettingsText("MidFD簡易Dialogを使用")
         });
         packDialogMode.SelectedIndex = Math.Clamp((int)_settings.SevenZip.PackDialogMode, 0, 2);
         groupArchive.Controls.Add(packDialogMode);
@@ -1761,26 +2658,44 @@ public class SettingsForm : Form
         {
             packDialogModeDescription.Text = GetPackDialogModeDescription(packDialogMode.SelectedIndex);
         };
-        top += rowH;
+        top = AddSettingsSubsectionHeading(groupArchive, UiText.Get("settings.external.diff"), 16, packDialogModeDescription.Bottom + 8, 460);
 
         AddLabel(groupArchive, "外部 Diff:", top, labelWidth);
         var diff = AddTextBox(groupArchive, baseX, top, textBoxWidth, _settings.ExternalTools.ExternalDiffPath ?? "");
         AddBrowseButton(groupArchive, browseButtonX, top - 1, browseButtonWidth, diff);
         var diffStatus = AddStatusLabel(groupArchive, baseX, top + 26, 360);
-        top += rowH;
+        groupArchive.Height = diffStatus.Bottom + 14;
 
-        AddLabel(groupArchive, "外部エディタ:", top, labelWidth);
-        var editor = AddTextBox(groupArchive, baseX, top, textBoxWidth, _settings.ExternalTools.ExternalEditorPath ?? "");
-        AddBrowseButton(groupArchive, browseButtonX, top - 1, browseButtonWidth, editor, CommitExternalEditorPathSelectionFromBrowse);
-        var editorStatus = AddStatusLabel(groupArchive, baseX, top + 26, 360);
-        top += rowH + 8;
+        // --- Left: External tool management ---
+        var groupTools = CreateSettingsSectionPanel(toolsPage, "外部ツール管理", 8, groupArchive.Bottom + 12, 540, 120);
+        var btnManageTools = new Button
+        {
+            Text = "外部ツール定義の編集...",
+            Location = new Point(16, 28),
+            Size = new Size(180, 32)
+        };
+        btnManageTools.Click += (_, _) =>
+        {
+            using var dlg = new ExternalToolDefinitionEditorDialog(_executeCommand, _isFileOperationBusy);
+            dlg.ShowDialog(this);
+        };
+        groupTools.Controls.Add(btnManageTools);
+        Label toolsHint = AddWrappedHintLabel(groupTools, 16, 66, 460, "コマンドパレット (Ctrl+Shift+P) や Alt+英数字の外部ツール namespace で起動するツールを管理します。Alt+F1〜F12 の Function layer とは別です。");
+        groupTools.Height = toolsHint.Bottom + 14;
 
-        Label editorHint = AddWrappedHintLabel(groupArchive, 16, top, 460, "BrowserのEは選択ファイル、検索結果のEは選択中のfileまたはGrep hit、Text ViewerのEは表示中sourceを開きます。未設定時はnotepad.exeを使用します。");
+        var groupEditor = CreateSettingsSectionPanel(editorPage, UiText.Get("settings.external.editor"), 8, 6, 660, 380);
+        top = 28;
+        AddLabel(groupEditor, "外部エディタ:", top, labelWidth);
+        var editor = AddTextBox(groupEditor, baseX, top, textBoxWidth, _settings.ExternalTools.ExternalEditorPath ?? "");
+        AddBrowseButton(groupEditor, browseButtonX, top - 1, browseButtonWidth, editor, CommitExternalEditorPathSelectionFromBrowse);
+        var editorStatus = AddStatusLabel(groupEditor, baseX, top + 26, 360);
+        top = editorStatus.Bottom + 8;
+        Label editorHint = AddWrappedHintLabel(groupEditor, 16, top, 460, "BrowserのEは選択ファイル、検索結果のEは選択中のfileまたはGrep hit、Text ViewerのEは表示中sourceを開きます。未設定時はnotepad.exeを使用します。");
         top = editorHint.Bottom + 8;
 
-        AddLabel(groupArchive, "検索結果Editor引数:", top, labelWidth);
+        AddLabel(groupEditor, "検索結果Editor引数:", top, labelWidth);
         var editorSearchHitArgumentTemplate = AddTextBox(
-            groupArchive,
+            groupEditor,
             baseX,
             top,
             textBoxWidth + 64,
@@ -1795,7 +2710,7 @@ public class SettingsForm : Form
             Size = new Size(138, 26)
         };
         applyEditorArgumentPresetButton.Click += (_, _) => ApplyRecommendedEditorArgumentPreset();
-        groupArchive.Controls.Add(applyEditorArgumentPresetButton);
+        groupEditor.Controls.Add(applyEditorArgumentPresetButton);
         var editorArgumentPresetStatus = new Label
         {
             Location = new Point(162, top + 2),
@@ -1803,67 +2718,24 @@ public class SettingsForm : Form
             ForeColor = SystemColors.GrayText,
             TextAlign = ContentAlignment.MiddleLeft
         };
-        groupArchive.Controls.Add(editorArgumentPresetStatus);
+        groupEditor.Controls.Add(editorArgumentPresetStatus);
         top += 30;
         AddWrappedHintLabel(
-            groupArchive,
+            groupEditor,
             16,
             top,
             460,
             "対応Editorを選択するとGrep hit用の推奨引数を提案します。手動編集は優先されます。推奨引数の適用はこの画面で明示できます。");
         top += 42;
         Label editorSearchHitArgumentHint = AddWrappedHintLabel(
-            groupArchive,
+            groupEditor,
             16,
             top,
             460,
             "検索結果から設定Editorを開く際だけに適用します。{file}=フルpath（必須）、{line}=1-based行、{column}=1-based UTF-16列です。未設定ならfileのみを開きます。例: --open \"{file}\" --line {line} --column {column}\n引用符は引数の区切りです。Editor側が引数に対応する必要があり、位置移動の成否はMidFDから確認できません。");
-        groupArchive.Height = Math.Max(groupArchive.Height, editorSearchHitArgumentHint.Bottom + 16);
-
-        // --- Right: External Tools / Video ---
-        var groupTools = new GroupBox { Text = "外部ツール管理", Location = new Point(516, 6), Size = new Size(500, 188) };
-        tab.Controls.Add(groupTools);
-
-        top = 28;
-        var btnManageTools = new Button
-        {
-            Text = "外部ツール定義の編集...",
-            Location = new Point(16, top),
-            Size = new Size(180, 32)
-        };
-        btnManageTools.Click += (_, _) =>
-        {
-            using var dlg = new ExternalToolDefinitionEditorDialog(_executeCommand, _isFileOperationBusy);
-            dlg.ShowDialog(this);
-        };
-        groupTools.Controls.Add(btnManageTools);
-        top += 48;
-
-        AddWrappedHintLabel(groupTools, 16, top, 460, "コマンドパレット (Ctrl+Shift+P) や Alt+英数字の外部ツール namespace で起動するツールを管理します。Alt+F1〜F12 の Function layer とは別です。");
-
-        var groupVideoTools = new GroupBox { Text = "外部音声再生 / MidPlayer動画", Location = new Point(516, 200), Size = new Size(500, 196) };
-        tab.Controls.Add(groupVideoTools);
-        top = 28;
-
-        AddLabel(groupVideoTools, "ffplayフォルダ:", top, labelWidth);
-        var videoStillPreviewFfmpegPath = AddTextBox(groupVideoTools, baseX, top, textBoxWidth, _settings.Preview.VideoToolDirectory ?? "");
-        AddBrowseFolderButton(groupVideoTools, browseButtonX, top - 1, browseButtonWidth, videoStillPreviewFfmpegPath);
-
-        var videoStillPreviewFfmpegStatus = new Label
-        {
-            Location = new Point(16, top + 32),
-            Size = new Size(460, 28),
-            ForeColor = SystemColors.GrayText,
-            TextAlign = ContentAlignment.TopLeft
-        };
-        groupVideoTools.Controls.Add(videoStillPreviewFfmpegStatus);
-
-        top += 42;
-        AddHintLabel(groupVideoTools, 16, top, 460,
-            "音声のEnter／Ctrl+Enterはffplayで外部再生します。ffplay未検出時はWindowsの関連付けを使います。\nBrowser動画はEnter／Ctrl+EnterでMidPlayer再生、Vは内容probe Preview（通常動画はBinary）です。ZはWindowsの関連付けで開きます。",
-            48);
-
-        tab.AutoScrollMinSize = new Size(0, Math.Max(groupArchive.Bottom, groupVideoTools.Bottom) + 16);
+        groupEditor.Height = Math.Max(groupEditor.Height, editorSearchHitArgumentHint.Bottom + 16);
+        toolsPage.AutoScrollMinSize = new Size(0, groupTools.Bottom + 16);
+        editorPage.AutoScrollMinSize = new Size(0, groupEditor.Bottom + 16);
 
         sevenZip.TextChanged += (_, _) => RefreshExternalStatus();
         diff.TextChanged += (_, _) => RefreshExternalStatus();
@@ -1872,39 +2744,29 @@ public class SettingsForm : Form
             RefreshExternalStatus();
             RefreshExternalEditorPresetStatus();
         };
-        videoStillPreviewFfmpegPath.TextChanged += (_, _) => RefreshExternalStatus();
-
-        return (sevenZip, packDialogMode, diff, editor, editorSearchHitArgumentTemplate, applyEditorArgumentPresetButton, editorArgumentPresetStatus, videoStillPreviewFfmpegPath, sevenZipStatus, diffStatus, editorStatus, videoStillPreviewFfmpegStatus);
+        return (sevenZip, packDialogMode, diff, editor, editorSearchHitArgumentTemplate, applyEditorArgumentPresetButton, editorArgumentPresetStatus, sevenZipStatus, diffStatus, editorStatus);
     }
 
-    private (CheckBox enableLog, CheckBox enableDetail) BuildLogTab(TabPage tab)
+    private (CheckBox enableLog, CheckBox enableDetail) BuildLogTab(Panel page)
     {
-        // --- Right: Log settings ---
-        var groupLog = new GroupBox { Text = "ログ設定", Location = new Point(506, 6), Size = new Size(490, 160) };
-        tab.Controls.Add(groupLog);
-
-        int top = 28;
+        int top = AddSettingsSubsectionHeading(page, "ログ設定", 8, 8, 680);
         int rowH = 32;
-        var enableLog = AddCheckBox(groupLog, "ログ出力を有効化", 16, top, _settings.Logging.IsEnabled);
+        var enableLog = AddCheckBox(page, "ログ出力を有効化", 8, top, _settings.Logging.IsEnabled);
         top += rowH;
-        var enableDetail = AddCheckBox(groupLog, "詳細ログを有効化（調査用）", 16, top, _settings.Logging.IsDetailedEnabled);
+        var enableDetail = AddCheckBox(page, "詳細ログを有効化（調査用）", 8, top, _settings.Logging.IsDetailedEnabled);
         top += rowH + 8;
 
-        var hint = AddWrappedHintLabel(groupLog, 16, top, 460, "通常はOFF推奨です。問題調査時のみONにしてください。\nログはサイズローテーションされ、古いログは自動削除されます。");
-        groupLog.Height = hint.Bottom + 16;
+        AddWrappedHintLabel(page, 8, top, 680, "通常はOFF推奨です。問題調査時のみONにしてください。\nログはサイズローテーションされ、古いログは自動削除されます。");
 
         return (enableLog, enableDetail);
     }
 
     private void RefreshExternalStatus()
     {
+        if (!_externalStatusEnabled) return;
         ApplyStatus(_sevenZipStatusLabel, GetSevenZipStatus(_sevenZipPathBox.Text));
         ApplyStatus(_diffStatusLabel, GetToolStatus(_diffPathBox.Text, fallbackToShell: false));
         ApplyStatus(_editorStatusLabel, GetToolStatus(_editorPathBox.Text, fallbackToShell: false));
-        var videoToolStatus = GetVideoToolStatus(_videoStillPreviewFfmpegPathBox.Text);
-        ApplyStatus(_videoStillPreviewFfmpegStatusLabel, (videoToolStatus.Text, videoToolStatus.Color));
-        _statusToolTip.SetToolTip(_videoStillPreviewFfmpegStatusLabel, videoToolStatus.ToolTipText);
-        _statusToolTip.SetToolTip(_videoStillPreviewFfmpegPathBox, videoToolStatus.ToolTipText);
     }
 
     private void CommitExternalEditorPathSelectionFromBrowse()
@@ -1970,7 +2832,7 @@ public class SettingsForm : Form
                 out KnownEditorSearchHitArgumentPreset preset))
         {
             _applyEditorArgumentPresetButton.Enabled = true;
-            _editorArgumentPresetStatusLabel.Text = $"{preset.EditorName}: 推奨引数あり";
+            _editorArgumentPresetStatusLabel.Text = FormatSettingsText("externalEditor.presetReady", preset.EditorName);
             _statusToolTip.SetToolTip(_applyEditorArgumentPresetButton, preset.ArgumentTemplate);
             _statusToolTip.SetToolTip(_editorArgumentPresetStatusLabel, preset.ArgumentTemplate);
         }
@@ -1978,10 +2840,10 @@ public class SettingsForm : Form
         {
             _applyEditorArgumentPresetButton.Enabled = false;
             _editorArgumentPresetStatusLabel.Text = string.IsNullOrWhiteSpace(_editorPathBox.Text)
-                ? "Editorを選択すると候補を確認できます"
+                ? LocalizeSettingsText("Editorを選択すると候補を確認できます")
                 : string.IsNullOrWhiteSpace(_editorSearchHitArgumentTemplateBox.Text)
-                    ? "未対応Editor（推奨引数なし）"
-                    : "未対応Editor（入力済み引数を保持）";
+                    ? LocalizeSettingsText("未対応Editor（推奨引数なし）")
+                    : LocalizeSettingsText("未対応Editor（入力済み引数を保持）");
             _statusToolTip.SetToolTip(_applyEditorArgumentPresetButton, string.Empty);
             _statusToolTip.SetToolTip(_editorArgumentPresetStatusLabel, string.Empty);
         }
@@ -2000,25 +2862,25 @@ public class SettingsForm : Form
         {
             if (!File.Exists(path))
             {
-                return ("状態: NG（指定パスが見つからない）", Color.Firebrick);
+                return (LocalizeSettingsText("状態: NG（指定パスが見つからない）"), Color.Firebrick);
             }
 
             string? cliPath = SevenZipService.ResolveCliExecutable(path);
             if (string.IsNullOrWhiteSpace(cliPath) || !File.Exists(cliPath))
             {
-                return ("状態: NG（7z.exe が見つからない）", Color.Firebrick);
+                return (LocalizeSettingsText("状態: NG（7z.exe が見つからない）"), Color.Firebrick);
             }
 
             string? guiPath = SevenZipService.ResolveGuiExecutable(cliPath);
             return string.IsNullOrWhiteSpace(guiPath)
-                ? ("状態: OK（7z.exeあり / 7zG.exeなし）", Color.DarkOrange)
-                : ("状態: OK（7z.exe / 7zG.exe あり）", Color.DarkGreen);
+                ? (LocalizeSettingsText("状態: OK（7z.exeあり / 7zG.exeなし）"), Color.DarkOrange)
+                : (LocalizeSettingsText("状態: OK（7z.exe / 7zG.exe あり）"), Color.DarkGreen);
         }
 
         string? autoFound = SevenZipService.FindSevenZip();
         return string.IsNullOrEmpty(autoFound)
-            ? ("状態: 未設定（自動探索でも見つからない）", Color.DarkOrange)
-            : ("状態: 未設定（自動探索で見つかった）", Color.DarkGreen);
+            ? (LocalizeSettingsText("状態: 未設定（自動探索でも見つからない）"), Color.DarkOrange)
+            : (LocalizeSettingsText("状態: 未設定（自動探索で見つかった）"), Color.DarkGreen);
     }
 
     private static (string Text, Color Color) GetToolStatus(string pathText, bool fallbackToShell)
@@ -2027,13 +2889,13 @@ public class SettingsForm : Form
         if (!string.IsNullOrEmpty(path))
         {
             return File.Exists(path)
-                ? ("状態: OK（指定パスあり）", Color.DarkGreen)
-                : ("状態: NG（指定パスが見つからない）", Color.Firebrick);
+                ? (LocalizeSettingsText("状態: OK（指定パスあり）"), Color.DarkGreen)
+                : (LocalizeSettingsText("状態: NG（指定パスが見つからない）"), Color.Firebrick);
         }
 
         return fallbackToShell
-            ? ("状態: 未設定（関連付けへフォールバック）", Color.DarkOrange)
-            : ("状態: 未設定（フォールバックなし）", Color.Gray);
+            ? (LocalizeSettingsText("状態: 未設定（関連付けへフォールバック）"), Color.DarkOrange)
+            : (LocalizeSettingsText("状態: 未設定（フォールバックなし）"), Color.Gray);
     }
 
     private Label AddStatusLabel(Control parent, int x, int y, int width)
@@ -2075,6 +2937,27 @@ public class SettingsForm : Form
         return label;
     }
 
+    private static int AddSettingsSubsectionHeading(Control parent, string text, int x, int y, int width)
+    {
+        var heading = new Label
+        {
+            Text = text,
+            Location = new Point(x, y),
+            Size = new Size(width, 20),
+            Font = new Font(parent.Font, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        heading.Disposed += (_, _) => heading.Font.Dispose();
+        parent.Controls.Add(heading);
+        parent.Controls.Add(new Panel
+        {
+            Location = new Point(x, y + 23),
+            Size = new Size(width, 1),
+            BackColor = SystemColors.ControlDark
+        });
+        return y + 30;
+    }
+
     private void AddLabel(Control parent, string text, int top, int width)
     {
         parent.Controls.Add(new Label
@@ -2102,7 +2985,7 @@ public class SettingsForm : Form
     {
         var btn = new Button
         {
-            Text = "参照",
+            Text = LocalizeSettingsText("参照"),
             Location = new Point(x, top),
             Size = new Size(width, 26),
         };
@@ -2110,8 +2993,8 @@ public class SettingsForm : Form
         {
             using var dlg = new OpenFileDialog
             {
-                Title = "実行ファイルを選択",
-                Filter = "実行ファイル (*.exe)|*.exe|すべてのファイル (*.*)|*.*",
+                Title = LocalizeSettingsText("実行ファイルを選択"),
+                Filter = LocalizeSettingsText("実行ファイル (*.exe)|*.exe|すべてのファイル (*.*)|*.*"),
             };
 
             string cur = target.Text.Trim();
@@ -2129,32 +3012,14 @@ public class SettingsForm : Form
         parent.Controls.Add(btn);
     }
 
-    private void AddBrowseFolderButton(Control parent, int x, int top, int width, TextBox target)
-    {
-        var btn = new Button
-        {
-            Text = "参照",
-            Location = new Point(x, top),
-            Size = new Size(width, 26),
-        };
-        btn.Click += (_, _) =>
-        {
-            using var dlg = new FolderBrowserDialog
-            {
-                Description = "音声外部再生用のffplayフォルダを選択",
-                UseDescriptionForTitle = true,
-                SelectedPath = Directory.Exists(target.Text.Trim()) ? target.Text.Trim() : string.Empty
-            };
-
-            if (dlg.ShowDialog(this) == DialogResult.OK)
-            {
-                target.Text = dlg.SelectedPath;
-            }
-        };
-        parent.Controls.Add(btn);
-    }
-
-    private ComboBox AddComboBox(Control parent, int x, int top, int width, string[] items, string current)
+    private ComboBox AddComboBox(
+        Control parent,
+        int x,
+        int top,
+        int width,
+        string[] items,
+        string current,
+        Func<string, string>? displayTextResolver = null)
     {
         var cb = new ComboBox
         {
@@ -2162,53 +3027,277 @@ public class SettingsForm : Form
             Size = new Size(width, 24),
             DropDownStyle = ComboBoxStyle.DropDownList
         };
-        cb.Items.AddRange(items);
-        int idx = cb.FindStringExact(current);
-        if (idx >= 0) cb.SelectedIndex = idx;
-        else if (cb.Items.Count > 0) cb.SelectedIndex = 0;
+        var options = items
+            .Select(value => new SettingsComboOption(value, displayTextResolver?.Invoke(value) ?? LocalizeSettingsText(value)))
+            .ToArray();
+        cb.DisplayMember = nameof(SettingsComboOption.DisplayName);
+        cb.ValueMember = nameof(SettingsComboOption.Value);
+        cb.Items.AddRange(options);
+        int idx = Array.FindIndex(options, option => string.Equals(option.Value, current, StringComparison.Ordinal));
+        cb.SelectedIndex = idx >= 0 ? idx : options.Length > 0 ? 0 : -1;
         parent.Controls.Add(cb);
         return cb;
+    }
+
+    private static string GetComboOptionValue(ComboBox combo)
+        => combo.SelectedItem is SettingsComboOption option ? option.Value : combo.Text;
+
+    private sealed record FontComboOption(string FontFamilyName, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed class DeferredFontComboBox : ComboBox
+    {
+        private readonly FontComboOption[] _fontCatalog;
+        private readonly Action<bool> _setSuppressPreviewEvents;
+        private bool _itemsLoaded;
+
+        public DeferredFontComboBox(FontComboOption[] fontCatalog, Action<bool> setSuppressPreviewEvents)
+        {
+            _fontCatalog = fontCatalog;
+            _setSuppressPreviewEvents = setSuppressPreviewEvents;
+        }
+
+        public bool IsFontCatalogLoaded => _itemsLoaded;
+        public FontComboOption[] FontCatalog => _fontCatalog;
+
+        public void EnsureFontItemsLoaded()
+        {
+            if (_itemsLoaded || IsDisposed)
+                return;
+
+            string text = Text;
+            bool hasHandle = IsHandleCreated;
+            int selectionStart = hasHandle ? SelectionStart : 0;
+            int selectionLength = hasHandle ? SelectionLength : 0;
+            _setSuppressPreviewEvents(true);
+            BeginUpdate();
+            try
+            {
+                Items.Clear();
+                if (_fontCatalog.Length > 0)
+                {
+                    Items.AddRange(_fontCatalog);
+                }
+
+                int idx = FindFontOptionIndexByText(_fontCatalog, text);
+                if (idx >= 0)
+                {
+                    SelectedIndex = idx;
+                }
+                else
+                {
+                    SelectedIndex = -1;
+                    Text = text;
+                }
+
+                if (IsHandleCreated)
+                {
+                    int safeStart = Math.Clamp(selectionStart, 0, Text.Length);
+                    int safeLength = Math.Clamp(selectionLength, 0, Text.Length - safeStart);
+                    SelectionStart = safeStart;
+                    SelectionLength = safeLength;
+                }
+
+                _itemsLoaded = true;
+            }
+            finally
+            {
+                EndUpdate();
+                _setSuppressPreviewEvents(false);
+            }
+        }
+
+        protected override void OnDropDown(EventArgs e)
+        {
+            EnsureFontItemsLoaded();
+            base.OnDropDown(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode is Keys.Down or Keys.Up or Keys.PageDown or Keys.PageUp or Keys.F4)
+            {
+                EnsureFontItemsLoaded();
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            EnsureFontItemsLoaded();
+            base.OnMouseWheel(e);
+        }
+    }
+
+    private static string GetFontComboDisplayText(string? fontFamilyName)
+    {
+        string value = fontFamilyName?.Trim() ?? string.Empty;
+        return MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(value)
+            ? UiText.Get("settings.font.systemDefault")
+            : value;
+    }
+
+    private static bool FontComboOptionMatchesText(FontComboOption option, string text)
+    {
+        if (MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(option.FontFamilyName))
+        {
+            return MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(text)
+                || string.Equals(option.DisplayName, text, StringComparison.CurrentCultureIgnoreCase);
+        }
+
+        return string.Equals(option.FontFamilyName, text, StringComparison.CurrentCultureIgnoreCase);
+    }
+
+    private static int FindFontOptionIndexByText(FontComboOption[] items, string text)
+        => Array.FindIndex(items, option => FontComboOptionMatchesText(option, text));
+
+    private static int FindFontOptionIndexByValue(FontComboOption[] items, string value)
+        => Array.FindIndex(items, option => string.Equals(option.FontFamilyName, value, StringComparison.CurrentCultureIgnoreCase));
+
+    private static string GetFontComboSettingValue(ComboBox combo)
+    {
+        if (combo.SelectedItem is FontComboOption selected
+            && string.Equals(combo.Text, selected.DisplayName, StringComparison.CurrentCultureIgnoreCase))
+        {
+            return selected.FontFamilyName;
+        }
+
+        string text = combo.Text.Trim();
+        if (MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(text)
+            || string.Equals(text, UiText.Get("settings.font.systemDefault"), StringComparison.CurrentCultureIgnoreCase))
+        {
+            return MidFD.Helpers.FontResolver.SystemDefaultFontFamily;
+        }
+
+        return text;
+    }
+
+    private static void SetFontComboSettingValue(ComboBox combo, string? fontFamilyName)
+    {
+        string value = fontFamilyName?.Trim() ?? string.Empty;
+        if (combo is DeferredFontComboBox deferred && deferred.IsFontCatalogLoaded)
+        {
+            int selectedIndex = FindFontOptionIndexByValue(deferred.FontCatalog, value);
+            if (selectedIndex >= 0)
+            {
+                combo.SelectedIndex = selectedIndex;
+                return;
+            }
+        }
+
+        combo.SelectedIndex = -1;
+        combo.Text = GetFontComboDisplayText(value);
     }
 
     private ComboBox AddFontComboBox(Control parent, int x, int top, int width, string[] items, string current)
     {
-        var cb = new ComboBox
+        FontComboOption[] fontOptions = items
+            .Select(value => new FontComboOption(value, GetFontComboDisplayText(value)))
+            .ToArray();
+        var autoCompleteSource = new AutoCompleteStringCollection();
+        string[] autoCompleteFonts = fontOptions
+            .Where(option => !MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(option.FontFamilyName))
+            .Select(option => option.DisplayName)
+            .ToArray();
+        if (autoCompleteFonts.Length > 0)
+            autoCompleteSource.AddRange(autoCompleteFonts);
+
+        var cb = new DeferredFontComboBox(fontOptions, suppress => _suppressFontPreviewEvents = suppress)
         {
             Location = new Point(x, top),
             Size = new Size(width, 24),
             DropDownStyle = ComboBoxStyle.DropDown,
+            DisplayMember = nameof(FontComboOption.DisplayName),
+            AutoCompleteCustomSource = autoCompleteSource,
+            AutoCompleteSource = AutoCompleteSource.CustomSource,
             AutoCompleteMode = AutoCompleteMode.SuggestAppend,
-            AutoCompleteSource = AutoCompleteSource.ListItems
+            DrawMode = DrawMode.OwnerDrawFixed,
+            IntegralHeight = false
         };
-        cb.Items.AddRange(items);
-        int idx = cb.FindStringExact(current);
-        if (idx >= 0) cb.SelectedIndex = idx;
-        else cb.Text = current;
-
-        cb.DrawMode = DrawMode.OwnerDrawFixed;
-        cb.IntegralHeight = false;
         cb.ItemHeight = Math.Max(20, cb.Font.Height + 6);
         cb.DrawItem += FontCombo_DrawItem;
+        SetFontComboSettingValue(cb, current);
         parent.Controls.Add(cb);
         return cb;
     }
 
+    private static int ScaleFontSampleLogicalSize(int logicalSize, int dpi)
+        => Math.Max(1, (int)Math.Ceiling(logicalSize * Math.Max(1, dpi) / 96d));
+
+    private static int CalculateFontPreviewSampleHeight(TextBox sample, int width, int dpi)
+    {
+        int minimumHeight = ScaleFontSampleLogicalSize(FontPreviewSampleMinimumHeightLogical, dpi);
+        int maximumHeight = ScaleFontSampleLogicalSize(FontPreviewSampleMaximumHeightLogical, dpi);
+        int innerPadding = ScaleFontSampleLogicalSize(FontPreviewSampleInnerPaddingLogical, dpi);
+        int borderAndMargin = ScaleFontSampleLogicalSize(4, dpi) + innerPadding * 2;
+        int scrollbarWidth = SystemInformation.VerticalScrollBarWidth;
+        int padding = ScaleFontSampleLogicalSize(4, dpi) + innerPadding * 2;
+        int contentWidth = Math.Max(1, width - borderAndMargin);
+        Size MeasureContent(int availableWidth)
+            => TextRenderer.MeasureText(
+                string.IsNullOrEmpty(sample.Text) ? " " : sample.Text,
+                sample.Font,
+                new Size(Math.Max(1, availableWidth), int.MaxValue),
+                TextFormatFlags.TextBoxControl | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+
+        sample.ScrollBars = ScrollBars.None;
+        int measuredHeight = MeasureContent(contentWidth).Height + padding;
+        if (measuredHeight > maximumHeight)
+        {
+            sample.ScrollBars = ScrollBars.Vertical;
+            measuredHeight = MeasureContent(contentWidth - scrollbarWidth).Height + padding;
+        }
+
+        return Math.Clamp(measuredHeight, minimumHeight, maximumHeight);
+    }
+
+    private static void ApplyFontSampleInnerPadding(TextBox sample, int dpi)
+    {
+        if (!sample.IsHandleCreated || sample.IsDisposed)
+            return;
+
+        int pad = ScaleFontSampleLogicalSize(FontPreviewSampleInnerPaddingLogical, dpi);
+        var rect = new FontSampleRect(
+            pad,
+            pad,
+            Math.Max(pad + 1, sample.ClientSize.Width - pad),
+            Math.Max(pad + 1, sample.ClientSize.Height - pad));
+        SendMessage(sample.Handle, 0x00B3, IntPtr.Zero, ref rect); // EM_SETRECT
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FontSampleRect(int left, int top, int right, int bottom)
+    {
+        public int Left = left;
+        public int Top = top;
+        public int Right = right;
+        public int Bottom = bottom;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref FontSampleRect lParam);
+
     private static TextBox CreateFontSampleTextBox(Point location, Size size, string text)
     {
-        return new TextBox
+        var box = new TextBox
         {
             Text = text,
             Location = location,
             Size = size,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left,
             Multiline = true,
             ReadOnly = false,
-            ScrollBars = ScrollBars.Both,
-            WordWrap = false,
+            ScrollBars = ScrollBars.None,
+            WordWrap = true,
             AcceptsReturn = true,
             AcceptsTab = false,
             TabStop = true,
             BorderStyle = BorderStyle.FixedSingle
         };
+        box.HandleCreated += (_, _) => ApplyFontSampleInnerPadding(box, box.DeviceDpi > 0 ? box.DeviceDpi : 96);
+        return box;
     }
 
     private ComboBox AddEditableComboBox(Control parent, int x, int top, int width, string[] items, string current)
@@ -2234,10 +3323,10 @@ public class SettingsForm : Form
             DropDownStyle = ComboBoxStyle.DropDownList
         };
 
-        cb.Items.Add("ファイル名のみ");
-        cb.Items.Add("サイズ");
-        cb.Items.Add("サイズ・更新日時");
-        cb.Items.Add("拡張子整列");
+        cb.Items.Add(LocalizeSettingsText("ファイル名のみ"));
+        cb.Items.Add(LocalizeSettingsText("サイズ"));
+        cb.Items.Add(LocalizeSettingsText("サイズ・更新日時"));
+        cb.Items.Add(LocalizeSettingsText("拡張子整列"));
 
         cb.SelectedIndex = ResolveFileDisplayModeSelectionIndex(current);
 
@@ -2253,6 +3342,37 @@ public class SettingsForm : Form
         _ => 0
     };
 
+    private Panel CreateSettingsSectionPanel(Control parent, string title, int x, int y, int width, int height)
+    {
+        var section = new Panel
+        {
+            Name = $"SettingsSection_{GetSettingsLiteralKey(title)[15..]}",
+            Location = new Point(x, y),
+            Size = new Size(width, height),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left
+        };
+        var heading = new Label
+        {
+            Text = title,
+            Location = new Point(0, 0),
+            Size = new Size(width - 8, 18),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            Font = new Font(Font, FontStyle.Bold),
+            AutoEllipsis = true
+        };
+        heading.Disposed += (_, _) => heading.Font.Dispose();
+        section.Controls.Add(heading);
+        section.Controls.Add(new Panel
+        {
+            Location = new Point(0, 20),
+            Size = new Size(width, 1),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = SystemColors.ControlDark
+        });
+        parent.Controls.Add(section);
+        return section;
+    }
+
     internal static BrowserFileDisplayMode ResolveFileDisplayModeSelection(int selectedIndex) => selectedIndex switch
     {
         1 => BrowserFileDisplayMode.NameSize,
@@ -2261,12 +3381,15 @@ public class SettingsForm : Form
         _ => BrowserFileDisplayMode.NameOnly
     };
 
-    private static Font? CreatePreviewFont(string familyName, float size)
+    private Font? CreatePreviewFont(string familyName, float size)
     {
-        if (string.IsNullOrWhiteSpace(familyName) || !MidFD.Helpers.FontResolver.IsFontInstalled(familyName, out string normalizedName))
+        if (string.IsNullOrWhiteSpace(familyName))
         {
             return null;
         }
+
+        if (!_installedFontNames.TryGetValue(familyName.Trim(), out string? normalizedName)
+            && !MidFD.Helpers.FontResolver.IsFontInstalled(familyName, out normalizedName)) return null;
 
         try
         {
@@ -2287,9 +3410,8 @@ public class SettingsForm : Form
 
         e.DrawBackground();
 
-        string fontName = e.Index >= 0
-            ? combo.Items[e.Index]?.ToString() ?? string.Empty
-            : combo.Text;
+        FontComboOption? option = e.Index >= 0 ? combo.Items[e.Index] as FontComboOption : null;
+        string fontName = option?.FontFamilyName ?? GetFontComboSettingValue(combo);
 
         if (string.IsNullOrWhiteSpace(fontName))
         {
@@ -2297,8 +3419,10 @@ public class SettingsForm : Form
             return;
         }
 
+        bool isSystemDefault = MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(fontName);
+        string displayText = option?.DisplayName ?? GetFontComboDisplayText(fontName);
         Font fallbackFont = e.Font ?? combo.Font;
-        Font? drawFont = CreatePreviewFont(fontName, fallbackFont.Size);
+        Font? drawFont = isSystemDefault ? null : CreatePreviewFont(fontName, fallbackFont.Size);
         bool ownsFont = drawFont != null;
         drawFont ??= fallbackFont;
 
@@ -2309,7 +3433,7 @@ public class SettingsForm : Form
                 ? SystemColors.HighlightText
                 : combo.ForeColor;
             TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
-            TextRenderer.DrawText(e.Graphics, fontName, drawFont, textBounds, textColor, flags);
+            TextRenderer.DrawText(e.Graphics, displayText, drawFont, textBounds, textColor, flags);
         }
         finally
         {
@@ -2349,6 +3473,11 @@ public class SettingsForm : Form
         };
         parent.Controls.Add(checkBox);
         return checkBox;
+    }
+
+    private sealed record SettingsComboOption(string Value, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
     }
 
     private sealed record MouseGestureItem(string GestureId, string DisplayName);
@@ -2401,13 +3530,13 @@ public class SettingsForm : Form
         {
             if (!NewFileExtensionHelper.TryNormalize(input.Text, out string normalized, out string errorMessage))
             {
-                error.Text = errorMessage;
+                error.Text = LocalizeSettingsText(errorMessage);
                 return;
             }
 
             if (working.Contains(normalized, StringComparer.OrdinalIgnoreCase))
             {
-                error.Text = "同じ拡張子は追加できません。";
+                error.Text = LocalizeSettingsText("同じ拡張子は追加できません。");
                 return;
             }
 
@@ -2466,6 +3595,7 @@ public class SettingsForm : Form
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;
 
+        LocalizeSettingsControls(dialog);
         RefreshList();
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
@@ -2536,10 +3666,10 @@ public class SettingsForm : Form
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 Tag = item.GestureId
             };
-            combo.Items.Add(new CommandOption(InputSettings.MouseGestureUnassignedCommandId, "無効"));
+            combo.Items.Add(new CommandOption(InputSettings.MouseGestureUnassignedCommandId, LocalizeSettingsText("無効")));
             foreach (CommandDefinition definition in assignableCommands)
             {
-                combo.Items.Add(new CommandOption(definition.Id, definition.DisplayName));
+                combo.Items.Add(new CommandOption(definition.Id, CommandLocalization.ResolveDisplayName(definition)));
             }
             string selectedCommandId = ResolveGestureCommandIdForSettings(gestureId, workingMap);
             SelectCommandOption(combo, selectedCommandId);
@@ -2621,6 +3751,8 @@ public class SettingsForm : Form
         dialog.AcceptButton = okButton;
         dialog.CancelButton = cancelButton;
 
+        LocalizeSettingsControls(dialog);
+
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
             foreach ((string gestureId, ComboBox combo) in comboBindings)
@@ -2667,7 +3799,7 @@ public class SettingsForm : Form
         {
             var label = new Label
             {
-                Text = command.DisplayName,
+                Text = CommandLocalization.ResolveDisplayName(command),
                 Location = new Point(20, top + 4),
                 Size = new Size(280, 24)
             };
@@ -2729,6 +3861,8 @@ public class SettingsForm : Form
         dialog.AcceptButton = okButton;
         dialog.CancelButton = cancelButton;
 
+        LocalizeSettingsControls(dialog);
+
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -2756,8 +3890,11 @@ public class SettingsForm : Form
             {
                 if (keyToCommand.TryGetValue(selectedGesture, out string? conflictCommandId))
                 {
-                    string conflictName = _commandRegistry.Find(conflictCommandId)?.DisplayName ?? conflictCommandId;
-                    conflicts.Add($"{selectedGesture}: {conflictName} / {command.DisplayName}");
+                    CommandDefinition? conflictCommand = _commandRegistry.Find(conflictCommandId);
+                    string conflictName = conflictCommand == null
+                        ? conflictCommandId
+                        : CommandLocalization.ResolveDisplayName(conflictCommand);
+                    conflicts.Add($"{selectedGesture}: {conflictName} / {CommandLocalization.ResolveDisplayName(command)}");
                 }
                 else
                 {
@@ -2797,8 +3934,8 @@ public class SettingsForm : Form
         {
             MessageBox.Show(
                 this,
-                "キー割り当てが競合しています。修正してください。\r\n\r\n" + string.Join("\r\n", conflicts),
-                "キーバインド競合",
+                FormatSettingsText("validation.keyConflict", string.Join("\r\n", conflicts)),
+                LocalizeSettingsText("キーバインド競合"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
             return;
@@ -3062,7 +4199,7 @@ public class SettingsForm : Form
         public override string ToString()
         {
             return string.Equals(Gesture, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase)
-                ? "無効"
+                ? LocalizeSettingsText("無効")
                 : Gesture;
         }
     }
@@ -3070,6 +4207,22 @@ public class SettingsForm : Form
     private bool SaveCurrentSettings()
     {
         SyncInputAssignmentDraftFromEmbeddedView();
+        if (_uiLanguageCombo.SelectedItem is UiLanguageOption selectedUiLanguage)
+        {
+            _settings.UiLanguage = selectedUiLanguage.Language;
+        }
+
+        System.Text.Json.JsonElement? latestMidPlayerPayload = _latestMidPlayerPayload?.Invoke()
+            ?? _settings.MidPlayerPlayback?.Clone();
+        if (_mediaPlaybackEditor?.CanWrite == true
+            && _mediaPlaybackEditor.TryMergeIntoLatest(latestMidPlayerPayload, out System.Text.Json.JsonElement? mergedMidPlayerPayload))
+        {
+            _settings.MidPlayerPlayback = mergedMidPlayerPayload?.Clone();
+        }
+        else
+        {
+            _settings.MidPlayerPlayback = latestMidPlayerPayload?.Clone();
+        }
 
         string? searchHitArgumentTemplate = NullIfEmpty(_editorSearchHitArgumentTemplateBox.Text);
         if (searchHitArgumentTemplate != null &&
@@ -3077,8 +4230,8 @@ public class SettingsForm : Form
         {
             MessageBox.Show(
                 this,
-                $"Grep用外部Editor引数テンプレートを確認してください。\n{templateError}",
-                "設定値エラー",
+                FormatSettingsText("validation.editorTemplate", LocalizeEditorArgumentTemplateError(templateError)),
+                LocalizeSettingsText("設定値エラー"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
             _editorSearchHitArgumentTemplateBox.Focus();
@@ -3087,7 +4240,7 @@ public class SettingsForm : Form
 
         if (!TryParseVideoSeekStepSeconds(_videoSeekStepSecondsCombo.Text, out int videoSeekStepSeconds))
         {
-            MessageBox.Show(this, "動画の移動幅は1～600秒で入力してください。", "設定値エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, LocalizeSettingsText("動画の移動幅は1～600秒で入力してください。"), LocalizeSettingsText("設定値エラー"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _videoSeekStepSecondsCombo.Focus();
             return false;
         }
@@ -3118,6 +4271,7 @@ public class SettingsForm : Form
         _settings.Input.FunctionBarLabelOverridesAltStandard = _functionBarLabelOverridesAltStandardDraft.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
         _settings.Input.FunctionBarLabelOverridesAltFdCompatible = _functionBarLabelOverridesAltFdCompatibleDraft.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
         _settings.Input.ShowFunctionBarTooltips = _showFunctionBarTooltipsCheckBox?.Checked ?? _settings.Input.ShowFunctionBarTooltips;
+        _settings.Input.EnableShiftIncrementalSearch = GetShiftSearchModeFromControl();
         _settings.SevenZip.ExePath = NullIfEmpty(_sevenZipPathBox.Text);
         _settings.SevenZip.PackDialogMode = (PackDialogMode)Math.Clamp(_packDialogModeCombo.SelectedIndex, 0, 2);
         _settings.ExternalTools.ExternalDiffPath = NullIfEmpty(_diffPathBox.Text);
@@ -3132,14 +4286,14 @@ public class SettingsForm : Form
             {
                 MessageBox.Show(
                     this,
-                    "7z.exe は確認できましたが、7zG.exe が見つかりません。\n圧縮・解凍は従来どおり実行できますが、7-ZipのGUI進捗表示は使用できません。",
-                    "7-Zip 設定",
+                    LocalizeSettingsText("7z.exe は確認できましたが、7zG.exe が見つかりません。\n圧縮・解凍は従来どおり実行できますが、7-ZipのGUI進捗表示は使用できません。"),
+                    LocalizeSettingsText("7-Zip 設定"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
             }
         }
 
-        _settings.Fonts.FileListFontFamily = _filerFontCombo.Text;
+        _settings.Fonts.FileListFontFamily = GetFontComboSettingValue(_filerFontCombo);
         _settings.Fonts.FileListFontSize = (float)_filerFontSizeBox.Value;
         _settings.BrowserTabs.TabFontSize = (float)_browserTabFontSizeBox.Value;
         _settings.BrowserTabs.TabWidth = (int)_browserTabWidthBox.Value;
@@ -3149,11 +4303,11 @@ public class SettingsForm : Form
         _settings.BrowserTabs.MultiDirectoryOpenConfirmationThreshold = Math.Max(
             BrowserTabSettings.MinimumMultiDirectoryOpenConfirmationThreshold,
             (int)_browserTabMultiDirectoryOpenThresholdBox.Value);
-        _settings.Fonts.ViewerFontFamily = _viewerFontCombo.Text;
+        _settings.Fonts.ViewerFontFamily = GetFontComboSettingValue(_viewerFontCombo);
         _settings.Fonts.ViewerFontSize = (float)_viewerFontSizeBox.Value;
 
         PersistEditedFileListColorsAsPresetIfNeeded();
-        string selectedColorKey = FileListColorResolver.GetPresetKeyFromDisplayName(_colorThemeCombo.Text);
+        string selectedColorKey = SelectedColorPresetKey;
         if (string.Equals(selectedColorKey, FileListColorResolver.AutoColorSelectionKey, StringComparison.OrdinalIgnoreCase))
         {
             _settings.Appearance.ColorSelectionMode = AppearanceSettings.AutoColorSelectionMode;
@@ -3180,11 +4334,11 @@ public class SettingsForm : Form
         _settings.Appearance.UseUnderlineCursor = _useUnderlineCursorCheckBox.Checked;
         _settings.Appearance.FileDisplayMode = ResolveFileDisplayModeSelection(_fileDisplayModeCombo.SelectedIndex);
         _settings.Appearance.ShowFileSizeAndDateInBrowser = _settings.Appearance.FileDisplayMode == BrowserFileDisplayMode.NameSizeDate;
-        _settings.Appearance.DateFormat = _dateFormatCombo.Text;
-        _settings.Appearance.SizeFormat = _sizeFormatCombo.Text;
+        _settings.Appearance.DateFormat = GetComboOptionValue(_dateFormatCombo);
+        _settings.Appearance.SizeFormat = GetComboOptionValue(_sizeFormatCombo);
 
         _settings.Preview.ViewerWordWrap = _viewerWordWrapCheckBox.Checked;
-        _settings.Preview.MarkdownViewerMode = _markdownViewerModeCombo.SelectedItem?.ToString() == "Raw"
+        _settings.Preview.MarkdownViewerMode = _markdownViewerModeCombo.SelectedItem is SettingsComboOption { Value: "Raw" }
             ? MarkdownViewerMode.Raw
             : MarkdownViewerMode.Rendered;
         _settings.Preview.ReuseImageViewer = _reuseImageViewerCheckBox.Checked;
@@ -3193,23 +4347,13 @@ public class SettingsForm : Form
         _settings.Preview.DefaultMediaViewerPresentationMode = _defaultMediaViewerPlaybackLockedCheckBox.Checked
             ? MidFD.ViewerIpc.ViewerPresentationMode.PlaybackLocked
             : MidFD.ViewerIpc.ViewerPresentationMode.PreviewFollow;
-        _settings.Preview.VideoToolDirectory = NullIfEmpty(_videoStillPreviewFfmpegPathBox.Text);
-        _settings.Preview.VideoStillPreviewFfmpegPath = null;
         _settings.Preview.VideoSeekStepSeconds = videoSeekStepSeconds;
         if (!int.TryParse(_videoPlaybackVolumeCombo.Text, out int videoPlaybackVolume))
         {
             videoPlaybackVolume = 100;
         }
         _settings.Preview.VideoPlaybackVolumePercent = Math.Clamp(videoPlaybackVolume, 0, 100);
-        if (MidPlayerRuntimeFeatures.HasFullVideoBackend)
-        {
-            _settings.Preview.VideoPlaybackBackend = _videoPlaybackBackendCombo.SelectedIndex switch
-            {
-                1 => VideoPlaybackBackendKind.LibVLC,
-                2 => VideoPlaybackBackendKind.MediaFoundation,
-                _ => VideoPlaybackBackendKind.Auto
-            };
-        }
+        _settings.Preview.VideoPlaybackBackend = VideoPlaybackBackendKind.MediaFoundation;
         _susiePluginsGrid.EndEdit();
         _decoderSelectionGrid.EndEdit();
         var existingRegistrations = _settings.Preview.SusiePlugins.Plugins
@@ -3228,7 +4372,7 @@ public class SettingsForm : Form
             try { fullPath = Path.GetFullPath(line); }
             catch (Exception ex)
             {
-                MessageBox.Show(this, $"Plugin pathが不正です: {line}\n{ex.Message}", "画像デコーダー設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, FormatSettingsText("validation.pluginPath", line, ex.Message), LocalizeSettingsText("画像デコーダー設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
 
@@ -3237,7 +4381,7 @@ public class SettingsForm : Form
             if (!extension.Equals(".spi", StringComparison.OrdinalIgnoreCase)
                 && !extension.Equals(".sph", StringComparison.OrdinalIgnoreCase))
             {
-                MessageBox.Show(this, $"登録できる拡張子は .spi または .sph です: {line}", "画像デコーダー設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, FormatSettingsText("validation.pluginExtension", line), LocalizeSettingsText("画像デコーダー設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
 
@@ -3273,12 +4417,12 @@ public class SettingsForm : Form
             string? decoder = row.Cells["Decoder"].Value?.ToString();
             if (extension.Length < 2)
             {
-                MessageBox.Show(this, "拡張子decoder一覧に不正な行があります。", "画像デコーダー設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, LocalizeSettingsText("拡張子decoder一覧に不正な行があります。"), LocalizeSettingsText("画像デコーダー設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
             if (string.IsNullOrWhiteSpace(decoder))
             {
-                MessageBox.Show(this, $"{extension} に複数のPlugin候補があります。使用するdecoderを選択してください。", "画像デコーダー設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, FormatSettingsText("validation.decoderAmbiguous", extension), LocalizeSettingsText("画像デコーダー設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
             if (!decoder.Equals("standard", StringComparison.OrdinalIgnoreCase))
@@ -3286,12 +4430,12 @@ public class SettingsForm : Form
                 try { decoder = Path.GetFullPath(decoder); }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, $"decoder Plugin pathが不正です: {decoder}\n{ex.Message}", "画像デコーダー設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, FormatSettingsText("validation.decoderPath", decoder, ex.Message), LocalizeSettingsText("画像デコーダー設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return false;
                 }
                 if (!pluginRegistrations.Any(plugin => string.Equals(plugin.PluginPath, decoder, StringComparison.OrdinalIgnoreCase)))
                 {
-                    MessageBox.Show(this, $"decoder候補Pluginが登録一覧にありません: {decoder}", "画像デコーダー設定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, FormatSettingsText("validation.decoderNotRegistered", decoder), LocalizeSettingsText("画像デコーダー設定"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return false;
                 }
             }
@@ -3313,25 +4457,22 @@ public class SettingsForm : Form
         _settings.FileOperations.ConfirmPermanentDelete = _confirmPermanentDeleteCheckBox.Checked;
         _settings.FileOperations.UseMidFdManagedTrash = _useMidFdManagedTrashCheckBox.Checked;
         _settings.FileOperations.ManagedTrashAutoHandoffEnabled = _managedTrashAutoHandoffCheckBox.Checked;
-        string selectedPreset = _managedTrashRetentionPresetBox.SelectedItem?.ToString() ?? "カスタム";
-        if (selectedPreset == "無期限")
+        RetentionPresetOption? selectedRetention = _managedTrashRetentionPresetBox.SelectedItem as RetentionPresetOption;
+        if (selectedRetention?.Value == "unlimited")
         {
             _settings.FileOperations.ManagedTrashUndoRetentionDays = 0;
         }
-        else if (selectedPreset == "カスタム")
+        else if (selectedRetention?.Value == "custom" || selectedRetention?.Days is null)
         {
             _settings.FileOperations.ManagedTrashUndoRetentionDays = (int)_managedTrashUndoRetentionDaysBox.Value;
         }
+        else if (selectedRetention?.Days is int selectedDays)
+        {
+            _settings.FileOperations.ManagedTrashUndoRetentionDays = selectedDays;
+        }
         else
         {
-            if (int.TryParse(selectedPreset.Replace("日", ""), out int days))
-            {
-                _settings.FileOperations.ManagedTrashUndoRetentionDays = days;
-            }
-            else
-            {
-                _settings.FileOperations.ManagedTrashUndoRetentionDays = (int)_managedTrashUndoRetentionDaysBox.Value;
-            }
+            _settings.FileOperations.ManagedTrashUndoRetentionDays = (int)_managedTrashUndoRetentionDaysBox.Value;
         }
         // _settings.FileOperations.ManagedTrashStoreMode は Initialize 時に自動決定するためUIからは変更しない
 
@@ -3340,6 +4481,7 @@ public class SettingsForm : Form
         _settings.FileOperations.ClipboardPasteTextAsFileEnabled = _clipboardPasteTextAsFileCheckBox.Checked;
         _settings.FileOperations.EnableDragArchiveHandoff = _enableDragArchiveHandoffCheckBox.Checked;
         _settings.FileOperations.IncludeDragZipManifest = _includeDragZipManifestCheckBox.Checked;
+        _settings.FileOperations.CascadeMidFdContextMenu = _cascadeMidFdContextMenuCheckBox.Checked;
 
         _settings.Session.RestoreStartupState = _restoreStartupStateCheckBox.Checked;
         _settings.Session.RestoreTabsOnStartup = _restoreTabsOnStartupCheckBox.Checked;
@@ -3369,24 +4511,121 @@ public class SettingsForm : Form
         Configuration.SettingsSqliteStore.SettingsSaveResult? saveResult = _lastSettingsSaveResult;
         if (handled && saveResult?.PrimarySaved == true)
         {
+            _mediaPlaybackEditor?.AcceptSavedPayload(_settings.MidPlayerPlayback);
             ClearSusieDecoderRepairNotes();
             if (!saveResult.BackupSucceeded)
             {
-                MessageBox.Show(this, saveResult.UserMessage, "設定バックアップ警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, LocalizeSettingsText(saveResult.UserMessage), LocalizeSettingsText("設定バックアップ警告"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+            RecordSuccessfulUiLanguage(_settings.UiLanguage);
             return true;
         }
         MessageBox.Show(
             this,
-            saveResult?.UserMessage
-                ?? (_isFileOperationBusy()
-                    ? "ファイル操作中のため設定を保存できません。設定画面を開いたまま、操作の完了後に再度保存してください。"
-                    : "設定保存Commandを実行できませんでした。設定は保存されていません。"),
-            "設定保存エラー",
+            saveResult?.UserMessage is string userMessage
+                ? LocalizeSettingsText(userMessage)
+                : (_isFileOperationBusy()
+                    ? LocalizeSettingsText("ファイル操作中のため設定を保存できません。設定画面を開いたまま、操作の完了後に再度保存してください。")
+                    : LocalizeSettingsText("設定保存Commandを実行できませんでした。設定は保存されていません。")),
+            LocalizeSettingsText("設定保存エラー"),
             MessageBoxButtons.OK,
             MessageBoxIcon.Error);
         return false;
     }
+
+    private bool GetShiftSearchModeFromControl()
+        => _incrementalSearchModeCombo?.SelectedItem is IncrementalSearchModeOption option
+            ? option.EnableShiftSearch
+            : _settings.Input.EnableShiftIncrementalSearch;
+
+    private void SetShiftSearchModeControl(bool enabled)
+    {
+        if (_incrementalSearchModeCombo == null) return;
+        _incrementalSearchModeCombo.SelectedItem = _incrementalSearchModeCombo.Items
+            .Cast<IncrementalSearchModeOption>()
+            .FirstOrDefault(option => option.EnableShiftSearch == enabled);
+    }
+
+    private void SyncShiftSearchModeFromControls()
+    {
+        bool enabled = GetShiftSearchModeFromControl();
+        _settings.Input.EnableShiftIncrementalSearch = enabled;
+        _embeddedInputAssignmentView?.SetEnableShiftIncrementalSearch(enabled);
+    }
+
+    private void RecordSuccessfulUiLanguage(string? savedLanguage)
+    {
+        string normalizedLanguage = NormalizeUiLanguageForComparison(savedLanguage);
+        bool changed = !string.Equals(
+            _lastPersistedUiLanguage,
+            normalizedLanguage,
+            StringComparison.OrdinalIgnoreCase);
+        _lastPersistedUiLanguage = normalizedLanguage;
+        if (changed && ConfirmLanguageRestart())
+        {
+            RestartRequested = true;
+        }
+    }
+
+    internal static bool ConfirmLanguageRestart(IWin32Window owner)
+        => ShowLanguageRestartConfirmation(owner);
+
+    private bool ConfirmLanguageRestart()
+        => _confirmLanguageRestart?.Invoke() ?? ConfirmLanguageRestart(this);
+
+    private static bool ShowLanguageRestartConfirmation(IWin32Window owner)
+    {
+        using var dialog = new Form
+        {
+            Text = UiText.Get("settings.language.restartPrompt.title"),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            ClientSize = new Size(470, 160)
+        };
+        var message = new Label
+        {
+            Text = UiText.Get("settings.language.restartPrompt.message"),
+            Dock = DockStyle.Fill,
+            Padding = new Padding(12, 12, 12, 4),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 48,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(8, 4, 8, 8),
+            WrapContents = false
+        };
+        var later = new Button
+        {
+            Text = UiText.Get("settings.language.restartPrompt.later"),
+            DialogResult = DialogResult.No,
+            AutoSize = true,
+            MinimumSize = new Size(120, 28)
+        };
+        var now = new Button
+        {
+            Text = UiText.Get("settings.language.restartPrompt.now"),
+            DialogResult = DialogResult.Yes,
+            AutoSize = true,
+            MinimumSize = new Size(140, 28)
+        };
+        actions.Controls.Add(later);
+        actions.Controls.Add(now);
+        dialog.Controls.Add(message);
+        dialog.Controls.Add(actions);
+        dialog.AcceptButton = later;
+        dialog.CancelButton = later;
+        dialog.Shown += (_, _) => later.Select();
+        return dialog.ShowDialog(owner) == DialogResult.Yes;
+    }
+
+    private static string NormalizeUiLanguageForComparison(string? language)
+        => string.IsNullOrWhiteSpace(language) ? "auto" : language.Trim();
 
     private void ClearSusieDecoderRepairNotes()
     {
@@ -3394,7 +4633,7 @@ public class SettingsForm : Form
         {
             string? decoder = row.Cells["Decoder"].Value?.ToString();
             row.Cells["Decoder"].ToolTipText = string.Equals(decoder, "standard", StringComparison.OrdinalIgnoreCase)
-                ? "標準decoder"
+                ? LocalizeSettingsText("標準decoder")
                 : decoder ?? string.Empty;
         }
         _susieDecoderRepairOriginals.Clear();
@@ -3413,35 +4652,56 @@ public class SettingsForm : Form
     {
         return selectedIndex switch
         {
-            (int)PackDialogMode.SevenZipNative => "7zG.exeを使用します。利用できない場合は圧縮を開始できません。",
-            (int)PackDialogMode.MidFd => "MidFD簡易Dialogを使用します。実処理は7z.exeまたはWindows標準機能です。",
-            _ => "7zG.exeが利用可能なら7-Zip標準Dialog、利用できない場合はMidFD簡易Dialogを使用します。"
+            (int)PackDialogMode.SevenZipNative => LocalizeSettingsText("7zG.exeを使用します。利用できない場合は圧縮を開始できません。"),
+            (int)PackDialogMode.MidFd => LocalizeSettingsText("MidFD簡易Dialogを使用します。実処理は7z.exeまたはWindows標準機能です。"),
+            _ => LocalizeSettingsText("7zG.exeが利用可能なら7-Zip標準Dialog、利用できない場合はMidFD簡易Dialogを使用します。")
         };
     }
 
-    private bool ConfirmPayloadReplacement()
+    internal static bool ConfirmPayloadReplacement(
+        IWin32Window owner,
+        ISettingsApplicationPort settingsApplication)
     {
-        SettingsPayloadProtectionInfo? protection = _settingsApplication.CurrentPayloadProtection;
+        SettingsPayloadProtectionInfo? protection = settingsApplication.CurrentPayloadProtection;
         if (protection == null)
         {
             return true;
         }
 
-        string detected = protection.PayloadVersion?.ToString() ?? "不明";
+        string detected = protection.PayloadVersion?.ToString() ?? LocalizeSettingsText("不明");
         return MessageBox.Show(
-            this,
-            $"未対応の設定形式(PayloadVersion={detected})を現行形式(PayloadVersion={_settingsApplication.CurrentPayloadVersion})へ置換します。\n既存のbackup世代管理は維持されます。",
-            "設定形式の置換確認",
+            owner,
+            FormatSettingsText("confirmation.payloadReplacement", detected, settingsApplication.CurrentPayloadVersion),
+            LocalizeSettingsText("設定形式の置換確認"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+    }
+
+    private bool ConfirmPayloadReplacement()
+        => ConfirmPayloadReplacement(this, _settingsApplication);
+
+    internal static void ShowUiLanguageSaveResult(
+        IWin32Window owner,
+        Configuration.SettingsSqliteStore.SettingsSaveResult result)
+    {
+        if (result.PrimarySaved)
+        {
+            if (!result.BackupSucceeded)
+            {
+                MessageBox.Show(owner, LocalizeSettingsText(result.UserMessage), LocalizeSettingsText("設定バックアップ警告"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            return;
+        }
+
+        MessageBox.Show(owner, LocalizeSettingsText(result.UserMessage), LocalizeSettingsText("設定保存エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private void UpdateDragArchiveManifestCheckboxEnabledState()
     {
         if (_includeDragZipManifestCheckBox != null)
         {
-            _includeDragZipManifestCheckBox.Enabled = _enableDragArchiveHandoffCheckBox?.Checked ?? false;
+            _includeDragZipManifestCheckBox.Enabled = true;
         }
     }
 
@@ -3478,7 +4738,7 @@ public class SettingsForm : Form
         {
             return;
         }
-        string currentThemeKey = FileListColorResolver.GetPresetKeyFromDisplayName(_colorThemeCombo.Text);
+        string currentThemeKey = SelectedColorPresetKey;
         string targetPresetName;
 
         if (FileListColorResolver.TryGetUserPresetName(currentThemeKey, out string? userPresetName) &&
@@ -3552,36 +4812,38 @@ public class SettingsForm : Form
 
     private bool ValidateFontSettings()
     {
-        string filerFamily = _filerFontCombo.Text.Trim();
+        string filerFamily = GetFontComboSettingValue(_filerFontCombo).Trim();
+        bool filerSystemDefault = MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(filerFamily);
         if (string.IsNullOrWhiteSpace(filerFamily))
         {
-            MessageBox.Show(this, "一覧表示フォント名を入力してください。", "設定エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, LocalizeSettingsText("一覧表示フォント名を入力してください。"), LocalizeSettingsText("設定エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             _filerFontCombo.Focus();
             return false;
         }
-        if (!MidFD.Helpers.FontResolver.IsFontInstalled(filerFamily, out string normalizedFiler))
+        bool filerUnchanged = string.Equals(filerFamily, (_settings.Fonts.FileListFontFamily ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase);
+        if (!filerSystemDefault && !filerUnchanged && !MidFD.Helpers.FontResolver.IsFontInstalled(filerFamily, out _))
         {
-            MessageBox.Show(this, $"一覧表示フォント「{filerFamily}」はシステムにインストールされていません。\n有効なフォント名を指定してください。", "設定エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, FormatSettingsText("validation.fileListFont", filerFamily), LocalizeSettingsText("設定エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             _filerFontCombo.Focus();
             return false;
         }
 
-        string viewerFamily = _viewerFontCombo.Text.Trim();
+        string viewerFamily = GetFontComboSettingValue(_viewerFontCombo).Trim();
+        bool viewerSystemDefault = MidFD.Helpers.FontResolver.IsSystemDefaultFontFamily(viewerFamily);
         if (string.IsNullOrWhiteSpace(viewerFamily))
         {
-            MessageBox.Show(this, "Viewerフォント名を入力してください。", "設定エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, LocalizeSettingsText("Viewerフォント名を入力してください。"), LocalizeSettingsText("設定エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             _viewerFontCombo.Focus();
             return false;
         }
-        if (!MidFD.Helpers.FontResolver.IsFontInstalled(viewerFamily, out string normalizedViewer))
+        bool viewerUnchanged = string.Equals(viewerFamily, (_settings.Fonts.ViewerFontFamily ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase);
+        if (!viewerSystemDefault && !viewerUnchanged && !MidFD.Helpers.FontResolver.IsFontInstalled(viewerFamily, out _))
         {
-            MessageBox.Show(this, $"Viewerフォント「{viewerFamily}」はシステムにインストールされていません。\n有効なフォント名を指定してください。", "設定エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, FormatSettingsText("validation.viewerFont", viewerFamily), LocalizeSettingsText("設定エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             _viewerFontCombo.Focus();
             return false;
         }
 
-        _filerFontCombo.Text = normalizedFiler;
-        _viewerFontCombo.Text = normalizedViewer;
         return true;
     }
 
@@ -3609,20 +4871,50 @@ public class SettingsForm : Form
         }
         if (!SaveCurrentSettings()) return;
         SettingsApplied?.Invoke(this, EventArgs.Empty);
+        if (RestartRequested)
+        {
+            ClosedByApplyingRestart = true;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
     }
 
     private void OpenFirstLaunchSetupDialog()
     {
         var setupSettings = _settings.Clone();
         setupSettings.Input.FunctionKeyProfile = _embeddedInputAssignmentView.SelectedProfileValue;
+        setupSettings.Input.EnableShiftIncrementalSearch = GetShiftSearchModeFromControl();
+        setupSettings.Input.EnableMouseGestures = _enableMouseGesturesCheckBox.Checked;
+        setupSettings.Input.ShowFunctionBarTooltips = _showFunctionBarTooltipsCheckBox?.Checked ?? setupSettings.Input.ShowFunctionBarTooltips;
+        setupSettings.UiLanguage = _uiLanguageCombo.SelectedItem is UiLanguageOption languageOption
+            ? languageOption.Language
+            : setupSettings.UiLanguage;
         setupSettings.Appearance.ShowPathAsBreadcrumb = _showPathAsBreadcrumbCheckBox.Checked;
-        setupSettings.Appearance.ColorTheme = FileListColorResolver.CanonicalizePresetKey(_colorThemeCombo.Text);
+        setupSettings.Appearance.ShowBrowserToolbar = _showBrowserToolbarCheckBox.Checked;
+        setupSettings.Appearance.ShowFunctionBar = _showFunctionBarCheckBox.Checked;
+        setupSettings.Appearance.FileDisplayMode = ResolveFileDisplayModeSelection(_fileDisplayModeCombo.SelectedIndex);
+        string selectedDraftColorKey = SelectedColorPresetKey;
+        if (string.Equals(selectedDraftColorKey, FileListColorResolver.AutoColorSelectionKey, StringComparison.OrdinalIgnoreCase))
+        {
+            setupSettings.Appearance.ColorSelectionMode = AppearanceSettings.AutoColorSelectionMode;
+            setupSettings.Appearance.ExplicitColorPresetKey = null;
+            setupSettings.Appearance.ColorTheme = FileListColorResolver.ResolveInputProfileDefaultPresetKey(setupSettings.Input.FunctionKeyProfile);
+        }
+        else
+        {
+            string canonicalDraftColorKey = FileListColorResolver.CanonicalizePresetKey(selectedDraftColorKey);
+            setupSettings.Appearance.ColorSelectionMode = AppearanceSettings.ExplicitColorSelectionMode;
+            setupSettings.Appearance.ExplicitColorPresetKey = canonicalDraftColorKey;
+            setupSettings.Appearance.ColorTheme = canonicalDraftColorKey;
+        }
+        setupSettings.BrowserTabs.LayoutMode = _browserTabLayoutModeCombo.SelectedIndex == 1
+            ? BrowserTabLayoutMode.Vertical
+            : BrowserTabLayoutMode.Horizontal;
         setupSettings.FileOperations.UseMidFdManagedTrash = _useMidFdManagedTrashCheckBox.Checked;
         setupSettings.FileOperations.ClipboardPasteTextAsFileEnabled = _clipboardPasteTextAsFileCheckBox.Checked;
         setupSettings.FileOperations.EnableDragArchiveHandoff = _enableDragArchiveHandoffCheckBox.Checked;
         setupSettings.FileOperations.IncludeDragZipManifest = _includeDragZipManifestCheckBox.Checked;
         setupSettings.SevenZip.ExePath = NullIfEmpty(_sevenZipPathBox.Text);
-        setupSettings.Preview.VideoToolDirectory = NullIfEmpty(_videoStillPreviewFfmpegPathBox.Text);
         setupSettings.ExternalTools.ExternalEditorPath = NullIfEmpty(_editorPathBox.Text);
         setupSettings.ExternalTools.ExternalEditorSearchHitArgumentTemplate = NullIfEmpty(_editorSearchHitArgumentTemplateBox.Text);
         setupSettings.Session.RestoreStartupState = _restoreStartupStateCheckBox.Checked;
@@ -3652,8 +4944,33 @@ public class SettingsForm : Form
         _suppressWorkspaceSnapshotSettingEvents = false;
         _workspaceSnapshotOverrideEdited = false;
         _embeddedInputAssignmentView.SelectedProfileValue = dialog.UseFdCompatibleFunctionKeys ? InputSettings.FdCompatibleProfileValue : InputSettings.StandardProfileValue;
+        SetShiftSearchModeControl(dialog.EnableShiftIncrementalSearch);
+        _settings.Input.EnableShiftIncrementalSearch = dialog.EnableShiftIncrementalSearch;
+        _embeddedInputAssignmentView.SetEnableShiftIncrementalSearch(dialog.EnableShiftIncrementalSearch);
+        int languageIndex = _uiLanguageCombo.Items
+            .Cast<UiLanguageOption>()
+            .Select((option, index) => (option, index))
+            .Where(pair => string.Equals(pair.option.Language, dialog.UiLanguage, StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair.index)
+            .DefaultIfEmpty(-1)
+            .First();
+        if (languageIndex >= 0)
+        {
+            _uiLanguageCombo.SelectedIndex = languageIndex;
+        }
         _showPathAsBreadcrumbCheckBox.Checked = dialog.ShowPathAsBreadcrumb;
-        int setupThemeIndex = _colorThemeCombo.FindStringExact(FileListColorResolver.GetPresetDisplayName(dialog.ColorTheme));
+        _showBrowserToolbarCheckBox.Checked = dialog.ShowBrowserToolbar;
+        _showFunctionBarCheckBox.Checked = dialog.ShowFunctionBar;
+        _fileDisplayModeCombo.SelectedIndex = ResolveFileDisplayModeSelectionIndex(dialog.FileDisplayMode);
+        string setupThemeKey = FileListColorResolver.CanonicalizePresetKey(dialog.ColorTheme);
+        int setupThemeIndex = _colorThemeCombo.Items.Cast<object>()
+            .Select((item, index) => (item, index))
+            .Where(pair => pair.item is ColorPresetOption)
+            .Select(pair => ((ColorPresetOption)pair.item, pair.index))
+            .Where(pair => string.Equals(pair.Item1.Key, setupThemeKey, StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair.index)
+            .DefaultIfEmpty(-1)
+            .First();
         if (setupThemeIndex >= 0)
         {
             _colorThemeCombo.SelectedIndex = setupThemeIndex;
@@ -3665,9 +4982,11 @@ public class SettingsForm : Form
         _showFunctionBarTooltipsCheckBox!.Checked = dialog.ShowFunctionBarTooltips;
         _enableDragArchiveHandoffCheckBox.Checked = dialog.EnableDragArchiveHandoff;
         _includeDragZipManifestCheckBox.Checked = dialog.IncludeDragZipManifest;
-        ApplyFirstLaunchRestoreStartupState(dialog.RestoreStartupState);
+        if (dialog.RestoreStartupStateChanged)
+        {
+            ApplyFirstLaunchRestoreStartupState(dialog.RestoreStartupState);
+        }
         _sevenZipPathBox.Text = dialog.SevenZipPath ?? string.Empty;
-        _videoStillPreviewFfmpegPathBox.Text = dialog.VideoToolDirectory ?? string.Empty;
         _editorPathBox.Text = dialog.ExternalEditorPath ?? string.Empty;
         _lastPresetEditorPath = NullIfEmpty(_editorPathBox.Text);
         SetEditorSearchHitArgumentTemplate(dialog.ExternalEditorSearchHitArgumentTemplate);
@@ -3689,38 +5008,6 @@ public class SettingsForm : Form
 
 
 
-    private static (string Text, Color Color, string ToolTipText) GetVideoToolStatus(string pathText)
-    {
-        string? path = NullIfEmpty(pathText);
-        VideoToolResolutionResult resolution = VideoToolResolutionService.Resolve(path);
-        string text = resolution.FfplayFound
-            ? $"音声再生: ffplay OK ({Path.GetFileName(resolution.FfplayPath)})"
-            : "音声再生: ffplay未検出（Windowsの関連付けを使用）";
-        Color color = resolution.FfplayFound ? Color.DarkGreen : Color.DarkOrange;
-        return (text, color, BuildVideoToolStatusToolTip(path, resolution));
-    }
-
-    private static string BuildVideoToolStatusToolTip(string? configuredPath, VideoToolResolutionResult resolution)
-    {
-        var lines = new List<string>();
-        lines.Add($"設定値: {(string.IsNullOrWhiteSpace(configuredPath) ? "(未設定)" : configuredPath)}");
-        lines.Add($"ffplay: {(resolution.FfplayFound ? resolution.FfplayPath : "(未検出)")}");
-        if (!string.IsNullOrWhiteSpace(resolution.FfplaySource))
-        {
-            lines.Add($"ffplay解決元: {resolution.FfplaySource}");
-        }
-
-        if (!resolution.FfplayFound && resolution.FfplayCandidates.Count > 0)
-        {
-            lines.Add("ffplay探索候補:");
-            foreach (string candidate in resolution.FfplayCandidates.Take(4))
-            {
-                lines.Add($"- {candidate}");
-            }
-        }
-        return string.Join(Environment.NewLine, lines);
-    }
-
     private sealed class ColorTabResult
     {
         public required CheckBox EnableColorAssistCheckBox;
@@ -3738,12 +5025,12 @@ public class SettingsForm : Form
         public required Panel FunctionBarPreviewPanel;
     }
 
-    private ColorTabResult BuildColorTab(TabPage tab)
+    private ColorTabResult BuildColorTab(Panel page)
     {
-        var groupCustom = new GroupBox { Text = "一覧配色カスタマイズ", Location = new Point(8, 6), Size = new Size(540, 372) };
-        var groupPreview = new GroupBox { Text = "プレビュー", Location = new Point(556, 6), Size = new Size(492, 372) };
-        tab.Controls.Add(groupCustom);
-        tab.Controls.Add(groupPreview);
+        bool compactLayout = page.ClientSize.Width < 1080;
+        var groupCustom = CreateSettingsSectionPanel(page, "一覧配色カスタマイズ", 8, 6, 540, 372);
+        int previewX = compactLayout ? 8 : 556;
+        var groupPreview = CreateSettingsSectionPanel(page, "プレビュー", previewX, 6, 492, 372);
 
         int top = 22;
         var lblTheme = new Label
@@ -3755,6 +5042,7 @@ public class SettingsForm : Form
         };
         var colorThemeCombo = new ComboBox
         {
+            Name = "ColorThemeCombo",
             Location = new Point(82, top),
             Size = new Size(150, 24),
             DropDownStyle = ComboBoxStyle.DropDownList
@@ -3901,7 +5189,7 @@ public class SettingsForm : Form
         {
             Location = new Point(12, top),
             Size = new Size(370, 24),
-            Font = new Font(tab.Font, FontStyle.Bold)
+            Font = new Font(page.Font, FontStyle.Bold)
         };
         groupCustom.Controls.Add(warningLabelLocal);
 
@@ -3910,6 +5198,9 @@ public class SettingsForm : Form
             groupCustom.ClientSize.Width,
             warningLabelLocal.Bottom + colorGroupBottomPadding);
         groupPreview.Height = groupCustom.Height;
+        if (compactLayout)
+            groupPreview.Location = new Point(8, groupCustom.Bottom + 12);
+        page.AutoScrollMinSize = new Size(0, groupPreview.Bottom + 12);
 
         var fileListColorPreviewPanel = new ListView
         {
@@ -3945,7 +5236,7 @@ public class SettingsForm : Form
         };
         string[] functionSampleLabels = { "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10" };
         int functionLabelX = 8;
-        FunctionPreviewPalette functionPalette = ResolveFunctionPreviewPalette();
+        FunctionPreviewPalette functionPalette = _functionPreviewPalette = ResolveFunctionPreviewPalette();
         foreach (string sampleLabel in functionSampleLabels)
         {
             int sampleWidth = sampleLabel.Length >= 3 ? 44 : 38;
@@ -3962,7 +5253,7 @@ public class SettingsForm : Form
             };
             sample.Paint += (_, e) =>
             {
-                FunctionPreviewPalette currentPalette = ResolveFunctionPreviewPalette();
+                FunctionPreviewPalette currentPalette = _functionPreviewPalette;
                 Color borderColor = BlendColors(sample.BackColor, currentPalette.PanelBackColor, 0.22);
                 using var pen = new Pen(borderColor);
                 e.Graphics.DrawRectangle(pen, 0, 0, sample.Width - 1, sample.Height - 1);
@@ -3996,27 +5287,11 @@ public class SettingsForm : Form
 
         colorThemeCombo.SelectedIndexChanged += (_, _) =>
         {
-            if (_suppressColorUiEvents) return;
+            if (_suppressColorUiEvents || _updatingColorFromUi || colorThemeCombo.SelectedIndex < 0) return;
             ApplySelectedColorPresetToEditor(forceRefresh: true);
-        };
-
-        colorThemeCombo.SelectionChangeCommitted += (_, _) =>
-        {
-            if (_suppressColorUiEvents) return;
-            ApplySelectedColorPresetToEditor(forceRefresh: true);
-        };
-        colorThemeCombo.DropDownClosed += (_, _) =>
-        {
-            if (_suppressColorUiEvents) return;
-            BeginInvoke(new Action(() =>
-            {
-                ApplySelectedColorPresetToEditor(forceRefresh: true);
-            }));
         };
         fileListColorPreviewPanel.DrawSubItem += PreviewListView_DrawSubItem;
         fileListColorPreviewPanel.SelectedIndexChanged += (s, e) => fileListColorPreviewPanel.Invalidate();
-
-        UpdatePreview();
 
         return new ColorTabResult
         {
@@ -4071,7 +5346,7 @@ public class SettingsForm : Form
             ? _enableColorAssistCheckBox.Checked
             : _settings.Appearance.EnableSemanticColorAssist;
         previewSettings.Appearance.EnableSemanticColorAssist = enableColorAssist;
-        string selectedColorKey = FileListColorResolver.GetPresetKeyFromDisplayName(_colorThemeCombo?.Text ?? string.Empty);
+        string selectedColorKey = SelectedColorPresetKey;
         if (string.Equals(selectedColorKey, FileListColorResolver.AutoColorSelectionKey, StringComparison.OrdinalIgnoreCase))
         {
             previewSettings.Appearance.ColorSelectionMode = AppearanceSettings.AutoColorSelectionMode;
@@ -4178,7 +5453,11 @@ public class SettingsForm : Form
 
     private FunctionPreviewPalette ResolveFunctionPreviewPalette()
     {
-        AppSettings previewSettings = BuildColorTabPreviewSettings();
+        return ResolveFunctionPreviewPalette(BuildColorTabPreviewSettings());
+    }
+
+    private FunctionPreviewPalette ResolveFunctionPreviewPalette(AppSettings previewSettings)
+    {
         var resolved = FileListColorResolver.ResolveColors(previewSettings);
         string themeNormalized = FileListColorResolver.NormalizeCoreTheme(previewSettings.Appearance.ColorTheme, previewSettings);
         bool isLightTheme = themeNormalized == "Light";
@@ -4317,17 +5596,19 @@ public class SettingsForm : Form
         e.DrawBackground();
 
         var item = ColorFieldItems[e.Index];
-        Color color = GetCurrentFieldColor(item);
-
         int boxSize = e.Bounds.Height - 4;
-        Rectangle colorBox = new Rectangle(e.Bounds.X + 2, e.Bounds.Y + 2, boxSize, boxSize);
-        using (var brush = new SolidBrush(color))
+        Color[]? swatches = _fieldSwatchColors;
+        if (swatches != null && e.Index < swatches.Length)
         {
-            e.Graphics.FillRectangle(brush, colorBox);
-        }
-        using (var pen = new Pen(Color.FromArgb(128, 128, 128)))
-        {
-            e.Graphics.DrawRectangle(pen, colorBox);
+            Rectangle colorBox = new Rectangle(e.Bounds.X + 2, e.Bounds.Y + 2, boxSize, boxSize);
+            using (var brush = new SolidBrush(swatches[e.Index]))
+            {
+                e.Graphics.FillRectangle(brush, colorBox);
+            }
+            using (var pen = new Pen(Color.FromArgb(128, 128, 128)))
+            {
+                e.Graphics.DrawRectangle(pen, colorBox);
+            }
         }
 
         var font = e.Font ?? SystemFonts.DefaultFont;
@@ -4485,40 +5766,56 @@ public class SettingsForm : Form
             return;
         }
 
-        _updatingColorFromUi = true;
-        _colorThemeCombo.Items.Clear();
-        _colorThemeCombo.Items.Add(FileListColorResolver.AutoColorSelectionDisplayName);
-
-        foreach (var key in FileListColorResolver.BuiltInPresetKeys)
-        {
-            _colorThemeCombo.Items.Add(FileListColorResolver.GetPresetDisplayName(key));
-        }
-
-        foreach (var preset in _settings.Appearance.CustomFileListColorPresets)
-        {
-            _colorThemeCombo.Items.Add(FileListColorResolver.MakeUserPresetKey(preset.Name));
-        }
-
         string target = selectPresetKey ?? (IsCurrentAutoColorSelection()
             ? FileListColorResolver.AutoColorSelectionKey
             : _settings.Appearance.ExplicitColorPresetKey ?? _settings.Appearance.ColorTheme);
         target = FileListColorResolver.CanonicalizePresetKey(target);
-        int idx = _colorThemeCombo.FindStringExact(FileListColorResolver.GetPresetDisplayName(target));
-        if (idx >= 0)
+
+        bool prevSuppress = _suppressColorUiEvents;
+        bool prevUpdating = _updatingColorFromUi;
+        _suppressColorUiEvents = true;
+        _updatingColorFromUi = true;
+        _colorThemeCombo.BeginUpdate();
+        try
         {
-            _colorThemeCombo.SelectedIndex = idx;
+            _colorThemeCombo.Items.Clear();
+            _colorThemeCombo.Items.Add(new ColorPresetOption(
+                FileListColorResolver.AutoColorSelectionKey,
+                GetColorPresetDisplayName(FileListColorResolver.AutoColorSelectionKey)));
+
+            foreach (var key in FileListColorResolver.BuiltInPresetKeys)
+            {
+                _colorThemeCombo.Items.Add(new ColorPresetOption(key, GetColorPresetDisplayName(key)));
+            }
+
+            foreach (var preset in _settings.Appearance.CustomFileListColorPresets)
+            {
+                string key = FileListColorResolver.MakeUserPresetKey(preset.Name);
+                _colorThemeCombo.Items.Add(new ColorPresetOption(key, GetColorPresetDisplayName(key)));
+            }
+
+            int idx = _colorThemeCombo.Items.Cast<object>()
+                .Select((item, index) => (item, index))
+                .Where(pair => pair.item is ColorPresetOption)
+                .Select(pair => ((ColorPresetOption)pair.item, pair.index))
+                .Where(pair => string.Equals(pair.Item1.Key, target, StringComparison.OrdinalIgnoreCase))
+                .Select(pair => pair.index)
+                .DefaultIfEmpty(-1)
+                .First();
+            _colorThemeCombo.SelectedIndex = idx >= 0 ? idx : 0;
         }
-        else
+        finally
         {
-            _colorThemeCombo.SelectedIndex = 0;
+            _colorThemeCombo.EndUpdate();
+            _updatingColorFromUi = prevUpdating;
+            _suppressColorUiEvents = prevSuppress;
         }
-        _updatingColorFromUi = false;
         UpdateDeleteButtonState();
     }
 
     private void UpdateDeleteButtonState()
     {
-        string current = _colorThemeCombo.Text;
+        string current = SelectedColorPresetKey;
         _deleteColorPresetButton.Enabled = FileListColorResolver.TryGetUserPresetName(current, out _);
     }
 
@@ -4550,8 +5847,7 @@ public class SettingsForm : Form
     {
         if (_suppressColorUiEvents || _colorThemeCombo == null) return;
 
-        string selectedPreset = _colorThemeCombo.Text;
-        string presetKey = FileListColorResolver.GetPresetKeyFromDisplayName(selectedPreset);
+        string presetKey = SelectedColorPresetKey;
         if (string.Equals(presetKey, FileListColorResolver.AutoColorSelectionKey, StringComparison.OrdinalIgnoreCase))
         {
             _settings.Appearance.ColorSelectionMode = AppearanceSettings.AutoColorSelectionMode;
@@ -4573,7 +5869,7 @@ public class SettingsForm : Form
         _settings.Appearance.ColorTheme = _settings.Appearance.ExplicitColorPresetKey;
         _fileListCustomColorsEnabledForSave = false;
 
-        var resolved = FileListColorResolver.ResolvePresetColors(selectedPreset, _settings.Appearance.CustomFileListColorPresets);
+        var resolved = FileListColorResolver.ResolvePresetColors(presetKey, _settings.Appearance.CustomFileListColorPresets);
 
         _settings.Appearance.CustomFileListColors.Background = FileListColorResolver.ToHexColor(resolved.Background);
         _settings.Appearance.CustomFileListColors.NormalFile = FileListColorResolver.ToHexColor(resolved.NormalFile);
@@ -4602,16 +5898,9 @@ public class SettingsForm : Form
     private void ForceRefreshColorTabControls()
     {
         _fileListColorFieldListBox?.Invalidate();
-        _fileListColorFieldListBox?.Update();
-
         _fileListColorCurrentPreviewPanel?.Invalidate();
-        _fileListColorCurrentPreviewPanel?.Update();
-
         _fileListColorPreviewPanel?.Invalidate();
-        _fileListColorPreviewPanel?.Update();
-
         _fileListColorWarningLabel?.Invalidate();
-        _fileListColorWarningLabel?.Update();
     }
 
     private void UpdateColorTabUiFromModel()
@@ -4721,7 +6010,7 @@ public class SettingsForm : Form
             return;
         }
 
-        string currentTheme = _colorThemeCombo.Text;
+        string currentTheme = SelectedColorPresetKey;
         string? initialPresetName = null;
         FileListColorResolver.TryGetUserPresetName(currentTheme, out initialPresetName);
 
@@ -4741,7 +6030,7 @@ public class SettingsForm : Form
 
             if (FileListColorResolver.IsBuiltInPreset(targetName))
             {
-                MessageBox.Show(this, "組み込みプリセット名は使用できません。別名を指定してください。", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, LocalizeSettingsText("組み込みプリセット名は使用できません。別名を指定してください。"), LocalizeSettingsText("エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -4800,7 +6089,7 @@ public class SettingsForm : Form
     {
         using (var form = new Form())
         {
-            form.Text = "プリセット上書きの確認";
+            form.Text = LocalizeSettingsText("プリセット上書きの確認");
             form.FormBorderStyle = FormBorderStyle.FixedDialog;
             form.MaximizeBox = false;
             form.MinimizeBox = false;
@@ -4810,7 +6099,7 @@ public class SettingsForm : Form
 
             var label = new Label
             {
-                Text = $"既存のユーザープリセット '{targetName}' を上書きしますか？",
+                Text = FormatSettingsText("colorPreset.overwriteConfirm", targetName),
                 Location = new Point(15, 20),
                 Size = new Size(370, 50),
                 TextAlign = ContentAlignment.MiddleLeft
@@ -4835,6 +6124,8 @@ public class SettingsForm : Form
             form.Controls.Add(label);
             form.Controls.Add(btnYes);
             form.Controls.Add(btnNo);
+
+            LocalizeSettingsControls(form);
 
             form.AcceptButton = btnYes;
             form.CancelButton = btnNo;
@@ -4847,7 +6138,7 @@ public class SettingsForm : Form
     {
         using (var form = new Form())
         {
-            form.Text = "プリセット削除の確認";
+            form.Text = LocalizeSettingsText("プリセット削除の確認");
             form.FormBorderStyle = FormBorderStyle.FixedDialog;
             form.MaximizeBox = false;
             form.MinimizeBox = false;
@@ -4857,7 +6148,7 @@ public class SettingsForm : Form
 
             var label = new Label
             {
-                Text = $"プリセット '{userName}' を削除しますか？",
+                Text = FormatSettingsText("colorPreset.deleteConfirm", userName),
                 Location = new Point(15, 20),
                 Size = new Size(370, 50),
                 TextAlign = ContentAlignment.MiddleLeft
@@ -4882,6 +6173,8 @@ public class SettingsForm : Form
             form.Controls.Add(label);
             form.Controls.Add(btnYes);
             form.Controls.Add(btnNo);
+
+            LocalizeSettingsControls(form);
 
             form.AcceptButton = btnYes;
             form.CancelButton = btnNo;
@@ -4896,7 +6189,7 @@ public class SettingsForm : Form
         {
             return;
         }
-        string current = _colorThemeCombo.Text;
+        string current = SelectedColorPresetKey;
         if (!FileListColorResolver.TryGetUserPresetName(current, out string? userName) || userName == null) return;
 
         var confirm = ShowColorPresetDeleteConfirmationDialog(userName);
@@ -4916,9 +6209,6 @@ public class SettingsForm : Form
 
         ReloadPresetsCombo(FileListColorResolver.AutoColorSelectionKey);
         ApplySelectedColorPresetToEditor(forceRefresh: true);
-
-        UpdateColorTabUiFromModel();
-        UpdatePreview();
     }
 
     private void ResetPresetButton_Click(object? sender, EventArgs e)
@@ -4943,7 +6233,7 @@ public class SettingsForm : Form
             ForceRefreshColorTabControls();
             return;
         }
-        string currentTheme = FileListColorResolver.CanonicalizePresetKey(_colorThemeCombo.Text);
+        string currentTheme = FileListColorResolver.CanonicalizePresetKey(SelectedColorPresetKey);
         var resolved = FileListColorResolver.ResolvePresetColors(currentTheme, _settings.Appearance.CustomFileListColorPresets);
 
         _settings.Appearance.CustomFileListColors.Background = FileListColorResolver.ToHexColor(resolved.Background);
@@ -4966,6 +6256,82 @@ public class SettingsForm : Form
         ForceRefreshColorTabControls(); // リスト色見本を即時再描画 (OwnerDraw Invalidate漏れ修正)
     }
 
+    private Color[] BuildFieldSwatchColors(AppSettings previewSettings)
+    {
+        var defaultColors = FileListColorResolver.ResolvePresetColors(
+            FileListColorResolver.ResolveEffectiveColorPresetKey(previewSettings),
+            previewSettings.Appearance.CustomFileListColorPresets);
+        FunctionPreviewPalette defaultFunctionPalette = ResolveDefaultFunctionPreviewPalette(previewSettings);
+        CustomFileListColorSettings? customColors = GetCurrentCustomFileListColors();
+        AutoProfileColorSettings? autoColors = GetCurrentAutoProfileColors();
+        bool isAuto = IsCurrentAutoColorSelection();
+
+        var swatches = new Color[ColorFieldItems.Length];
+        for (int i = 0; i < ColorFieldItems.Length; i++)
+        {
+            ColorFieldItem item = ColorFieldItems[i];
+            if (item.IsFunctionColor)
+            {
+                string? customFuncColor = item.PropertyName == nameof(AppearanceSettings.CustomFunctionBarBackColor)
+                    ? autoColors?.CustomFunctionBarBackColor ?? (!isAuto ? _settings.Appearance.CustomFunctionBarBackColor : null)
+                    : item.PropertyName == nameof(AppearanceSettings.CustomFunctionBarForeColor)
+                        ? autoColors?.CustomFunctionBarForeColor ?? (!isAuto ? _settings.Appearance.CustomFunctionBarForeColor : null)
+                        : null;
+                swatches[i] = item.PropertyName switch
+                {
+                    nameof(AppearanceSettings.CustomFunctionBarBackColor) =>
+                        UiThemeResolver.TryParseColor(customFuncColor) ?? defaultFunctionPalette.ButtonBackColor,
+                    nameof(AppearanceSettings.CustomFunctionBarForeColor) =>
+                        UiThemeResolver.TryParseColor(customFuncColor) ?? defaultFunctionPalette.ButtonForeColor,
+                    _ => defaultFunctionPalette.ButtonBackColor
+                };
+                continue;
+            }
+
+            string? hex = customColors == null ? null : GetFileListColorHex(customColors, item.PropertyName);
+            if (FileListColorResolver.ParseHexColor(hex) is Color parsed)
+            {
+                swatches[i] = parsed;
+                continue;
+            }
+
+            swatches[i] = item.PropertyName switch
+            {
+                nameof(CustomFileListColorSettings.Background) => defaultColors.Background,
+                nameof(CustomFileListColorSettings.NormalFile) => defaultColors.NormalFile,
+                nameof(CustomFileListColorSettings.Directory) => defaultColors.Directory,
+                nameof(CustomFileListColorSettings.ReadOnly) => defaultColors.ReadOnly,
+                nameof(CustomFileListColorSettings.Hidden) => defaultColors.Hidden,
+                nameof(CustomFileListColorSettings.System) => defaultColors.System,
+                nameof(CustomFileListColorSettings.Marked) => defaultColors.Marked,
+                nameof(CustomFileListColorSettings.SelectedBackground) => defaultColors.SelectedBackground,
+                nameof(CustomFileListColorSettings.SelectedForeground) => defaultColors.SelectedForeground,
+                nameof(CustomFileListColorSettings.StatusNormal) => defaultColors.StatusNormal,
+                nameof(CustomFileListColorSettings.StatusResult) => defaultColors.StatusResult,
+                nameof(CustomFileListColorSettings.StatusError) => defaultColors.StatusError,
+                _ => Color.White
+            };
+        }
+        return swatches;
+    }
+
+    private static string? GetFileListColorHex(CustomFileListColorSettings target, string propertyName) => propertyName switch
+    {
+        nameof(CustomFileListColorSettings.Background) => target.Background,
+        nameof(CustomFileListColorSettings.NormalFile) => target.NormalFile,
+        nameof(CustomFileListColorSettings.Directory) => target.Directory,
+        nameof(CustomFileListColorSettings.ReadOnly) => target.ReadOnly,
+        nameof(CustomFileListColorSettings.Hidden) => target.Hidden,
+        nameof(CustomFileListColorSettings.System) => target.System,
+        nameof(CustomFileListColorSettings.Marked) => target.Marked,
+        nameof(CustomFileListColorSettings.SelectedBackground) => target.SelectedBackground,
+        nameof(CustomFileListColorSettings.SelectedForeground) => target.SelectedForeground,
+        nameof(CustomFileListColorSettings.StatusNormal) => target.StatusNormal,
+        nameof(CustomFileListColorSettings.StatusResult) => target.StatusResult,
+        nameof(CustomFileListColorSettings.StatusError) => target.StatusError,
+        _ => null
+    };
+
     private void UpdatePreview()
     {
         if (_suppressColorUiEvents || _fileListColorPreviewPanel == null || _colorThemeCombo == null)
@@ -4976,24 +6342,44 @@ public class SettingsForm : Form
         AppSettings dummySettings = BuildColorTabPreviewSettings();
 
         var resolved = FileListColorResolver.ResolveColors(dummySettings);
-        _fileListColorPreviewPanel.BackColor = resolved.Background;
+        var drawSettings = _settings.Clone();
+        drawSettings.Appearance.UseCustomFileListColors = _fileListCustomColorsEnabledForSave;
+        drawSettings.Appearance.EnableSemanticColorAssist = _enableColorAssistCheckBox.Checked;
+        drawSettings.Appearance.ColorTheme = FileListColorResolver.CanonicalizePresetKey(SelectedColorPresetKey);
+        _drawPreviewColors = FileListColorResolver.ResolveColors(drawSettings);
+        _functionPreviewPalette = ResolveFunctionPreviewPalette(dummySettings);
+        _fieldSwatchColors = BuildFieldSwatchColors(dummySettings);
+
+        if (_fileListColorPreviewPanel.BackColor != resolved.Background)
+        {
+            _fileListColorPreviewPanel.BackColor = resolved.Background;
+        }
         _fileListColorPreviewPanel.Invalidate();
+        _fileListColorFieldListBox?.Invalidate();
 
         if (_functionBarPreviewPanel != null)
         {
-            FunctionPreviewPalette palette = ResolveFunctionPreviewPalette();
-            _functionBarPreviewPanel.BackColor = palette.PanelBackColor;
+            FunctionPreviewPalette palette = _functionPreviewPalette;
+            if (_functionBarPreviewPanel.BackColor != palette.PanelBackColor)
+            {
+                _functionBarPreviewPanel.BackColor = palette.PanelBackColor;
+            }
             foreach (Control sample in _functionBarPreviewPanel.Controls)
             {
-                sample.BackColor = palette.ButtonBackColor;
-                sample.ForeColor = palette.ButtonForeColor;
-                if (sample is Button button)
+                if (sample.BackColor != palette.ButtonBackColor)
+                {
+                    sample.BackColor = palette.ButtonBackColor;
+                }
+                if (sample.ForeColor != palette.ButtonForeColor)
+                {
+                    sample.ForeColor = palette.ButtonForeColor;
+                }
+                if (sample is Button button && button.FlatAppearance.BorderColor != palette.ButtonBorderColor)
                 {
                     button.FlatAppearance.BorderColor = palette.ButtonBorderColor;
                 }
-                sample.Invalidate();
             }
-            _functionBarPreviewPanel.Invalidate();
+            _functionBarPreviewPanel.Invalidate(invalidateChildren: true);
         }
 
         UpdateWarningLabel(resolved);
@@ -5009,29 +6395,35 @@ public class SettingsForm : Form
 
         if (normalContrast < 2.0)
         {
-            warningText = "警告：通常文字色と背景のコントラストが極端に低く、文字が見えません。";
+            warningText = LocalizeSettingsText("警告：通常文字色と背景のコントラストが極端に低く、文字が見えません。");
             warningColor = Color.Firebrick;
         }
         else if (dirContrast < 1.8)
         {
-            warningText = "警告：ディレクトリ色と背景のコントラストが低く、視認性が悪いです。";
+            warningText = LocalizeSettingsText("警告：ディレクトリ色と背景のコントラストが低く、視認性が悪いです。");
             warningColor = Color.DarkOrange;
         }
         else if (_enableColorAssistCheckBox.Checked)
         {
-            warningText = "自動補正が有効です。背景と同化する文字色は自動で補正されます。";
+            warningText = LocalizeSettingsText("自動補正が有効です。背景と同化する文字色は自動で補正されます。");
             warningColor = Color.DarkGreen;
         }
         else
         {
-            warningText = "コントラスト警告はありません。良好な視認性です。";
+            warningText = LocalizeSettingsText("コントラスト警告はありません。良好な視認性です。");
             warningColor = Color.DarkGreen;
         }
 
         if (_fileListColorWarningLabel != null)
         {
-            _fileListColorWarningLabel.Text = warningText;
-            _fileListColorWarningLabel.ForeColor = warningColor;
+            if (_fileListColorWarningLabel.Text != warningText)
+            {
+                _fileListColorWarningLabel.Text = warningText;
+            }
+            if (_fileListColorWarningLabel.ForeColor != warningColor)
+            {
+                _fileListColorWarningLabel.ForeColor = warningColor;
+            }
         }
     }
 
@@ -5040,12 +6432,8 @@ public class SettingsForm : Form
         var item = e.Item;
         if (item == null) return;
 
-        var dummySettings = _settings.Clone();
-        dummySettings.Appearance.UseCustomFileListColors = _fileListCustomColorsEnabledForSave;
-        dummySettings.Appearance.EnableSemanticColorAssist = _enableColorAssistCheckBox.Checked;
-        dummySettings.Appearance.ColorTheme = FileListColorResolver.CanonicalizePresetKey(_colorThemeCombo.Text);
-
-        var resolved = FileListColorResolver.ResolveColors(dummySettings);
+        var resolved = _drawPreviewColors;
+        if (resolved == null) return;
 
         Color backColor = resolved.Background;
         Color foreColor = resolved.NormalFile;
@@ -5109,22 +6497,18 @@ public class SettingsForm : Form
         private readonly TextBox _txtNewName;
         private readonly ComboBox _comboUserPresets;
 
+        private sealed record UserPresetChoice(string Name, string DisplayName)
+        {
+            public override string ToString() => DisplayName;
+        }
+
         public bool IsNewPreset => _rbNew.Checked;
         public string NewPresetName => _txtNewName.Text.Trim();
         public string SelectedPresetName
         {
             get
             {
-                if (_comboUserPresets.SelectedItem is string item)
-                {
-                    const string prefix = "ユーザー: ";
-                    if (item.StartsWith(prefix))
-                    {
-                        return item.Substring(prefix.Length);
-                    }
-                    return item;
-                }
-                return "";
+                return (_comboUserPresets.SelectedItem as UserPresetChoice)?.Name ?? string.Empty;
             }
         }
 
@@ -5168,12 +6552,15 @@ public class SettingsForm : Form
             {
                 Location = new Point(36, 102),
                 Size = new Size(380, 23),
-                DropDownStyle = ComboBoxStyle.DropDownList
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                DisplayMember = nameof(UserPresetChoice.DisplayName)
             };
 
             foreach (var name in userPresetNames)
             {
-                _comboUserPresets.Items.Add($"ユーザー: {name}");
+                _comboUserPresets.Items.Add(new UserPresetChoice(
+                    name,
+                    LocalizeSettingsText("ユーザー: ") + name));
             }
 
             grp.Controls.Add(_rbNew);
@@ -5191,7 +6578,14 @@ public class SettingsForm : Form
             {
                 _rbNew.Checked = false;
                 _rbOverwrite.Checked = true;
-                int idx = _comboUserPresets.FindStringExact($"ユーザー: {initialPresetName}");
+                int idx = _comboUserPresets.Items.Cast<object>()
+                    .Select((item, index) => (item, index))
+                    .Where(pair => pair.item is UserPresetChoice)
+                    .Select(pair => ((UserPresetChoice)pair.item, pair.index))
+                    .Where(pair => string.Equals(pair.Item1.Name, initialPresetName, StringComparison.Ordinal))
+                    .Select(pair => pair.index)
+                    .DefaultIfEmpty(-1)
+                    .First();
                 if (idx >= 0)
                 {
                     _comboUserPresets.SelectedIndex = idx;
@@ -5234,18 +6628,19 @@ public class SettingsForm : Form
             CancelButton = btnCancel;
 
             UpdateEnabledStates();
+            LocalizeSettingsControls(this);
 
             btnOk.Click += (s, e) =>
             {
                 if (IsNewPreset && string.IsNullOrWhiteSpace(NewPresetName))
                 {
-                    MessageBox.Show(this, "名前を入力してください。", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, LocalizeSettingsText("名前を入力してください。"), LocalizeSettingsText("エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     DialogResult = DialogResult.None;
                     return;
                 }
                 if (!IsNewPreset && string.IsNullOrEmpty(SelectedPresetName))
                 {
-                    MessageBox.Show(this, "上書きするプリセットを選択してください。", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, LocalizeSettingsText("上書きするプリセットを選択してください。"), LocalizeSettingsText("エラー"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     DialogResult = DialogResult.None;
                     return;
                 }
@@ -5259,7 +6654,10 @@ public class SettingsForm : Form
         }
     }
 
-    private sealed record ColorFieldItem(string DisplayName, string PropertyName, bool IsFunctionColor = false);
+    private sealed record ColorFieldItem(string SourceDisplayName, string PropertyName, bool IsFunctionColor = false)
+    {
+        public string DisplayName => LocalizeSettingsText(SourceDisplayName);
+    }
     private static readonly ColorFieldItem[] ColorFieldItems = new[]
     {
         new ColorFieldItem("背景色", nameof(CustomFileListColorSettings.Background)),

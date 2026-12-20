@@ -24,6 +24,7 @@ public partial class MainForm
     private HtmlDocument? _markdownBrowserEventDocument;
     private HtmlElementEventHandler? _markdownBrowserContextMenuHandler;
     private ContextMenuStrip? _markdownBrowserContextMenu;
+    private ContextMenuStrip? _viewerTextContextMenu;
     private MarkdownBrowserContext _markdownBrowserContext;
 
     private PreviewKind GetCurrentSelectionPreviewKind()
@@ -64,24 +65,28 @@ public partial class MainForm
     private ContextMenuStrip CreateMarkdownBrowserContextMenu(WebBrowser browser)
     {
         var menu = new ContextMenuStrip();
-        var copySelection = new ToolStripMenuItem("選択範囲をコピー", null, (_, _) =>
+        var copySelection = new ToolStripMenuItem(UiText.Get("viewer.markdown.menu.copySelection"), null, (_, _) =>
             _ = DispatchTextViewerCopy(
                 "Markdown.ContextMenu.RenderedSelection",
                 TextViewerCopyOrigin.EmbeddedViewer,
                 renderedSelection: true));
-        var copySelectedMarkdown = new ToolStripMenuItem("選択部分を含むMarkdownをコピー", null, (_, _) =>
+        var copySelectedMarkdown = new ToolStripMenuItem(UiText.Get("viewer.markdown.menu.copySelectionAsMarkdown"), null, (_, _) =>
             _ = DispatchMarkdownSourceCopy(GetMarkdownBrowserSelectionSourceText(browser)));
-        var copySource = new ToolStripMenuItem("このブロックのMarkdownをコピー", null, (_, _) =>
+        var copySource = new ToolStripMenuItem(UiText.Get("viewer.markdown.menu.copyBlockMarkdown"), null, (_, _) =>
             _ = DispatchMarkdownSourceCopy(_markdownBrowserContext.SourceText));
-        var copyLink = new ToolStripMenuItem("リンク先をコピー", null, (_, _) =>
+        var copyLink = new ToolStripMenuItem(UiText.Get("viewer.markdown.menu.copyLinkTarget"), null, (_, _) =>
             _ = DispatchMarkdownSourceCopy(_markdownBrowserContext.LinkTarget));
-        var copyImage = new ToolStripMenuItem("画像のパスをコピー", null, (_, _) =>
+        var copyImage = new ToolStripMenuItem(UiText.Get("viewer.markdown.menu.copyImagePath"), null, (_, _) =>
             _ = DispatchMarkdownSourceCopy(_markdownBrowserContext.ImageTarget));
-        var selectAll = new ToolStripMenuItem("すべて選択", null, (_, _) => browser.Document?.ExecCommand("SelectAll", false, string.Empty));
+        var selectAll = new ToolStripMenuItem(UiText.Get("common.selectAll"), null, (_, _) => browser.Document?.ExecCommand("SelectAll", false, string.Empty));
+        var chooseEncoding = new ToolStripMenuItem(UiText.Get("dialog.viewer_encoding.title"), null, (_, _) => TryChooseViewerEncoding());
         var separator = new ToolStripSeparator();
-        menu.Items.AddRange([copySelection, copySelectedMarkdown, copySource, copyLink, copyImage, separator, selectAll]);
+        var encodingSeparator = new ToolStripSeparator();
+        menu.Items.AddRange([copySelection, copySelectedMarkdown, copySource, copyLink, copyImage, separator, selectAll, encodingSeparator, chooseEncoding]);
         menu.Opening += (_, _) =>
         {
+            chooseEncoding.Enabled = _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer
+                && _viewerApplicationCoordinator.CurrentKind == PreviewKind.Markdown;
             bool hasSelection = HasMarkdownBrowserSelection(browser);
             if (hasSelection)
             {
@@ -101,10 +106,10 @@ public partial class MainForm
             copySource.Visible = !string.IsNullOrEmpty(_markdownBrowserContext.SourceText);
             copySource.Enabled = copySource.Visible;
             copySource.Text = !string.IsNullOrEmpty(_markdownBrowserContext.LinkTarget)
-                ? "このリンクのMarkdownをコピー"
+                ? UiText.Get("viewer.markdown.menu.copyLinkMarkdown")
                 : !string.IsNullOrEmpty(_markdownBrowserContext.ImageTarget)
-                    ? "この画像のMarkdownをコピー"
-                    : "このブロックのMarkdownをコピー";
+                    ? UiText.Get("viewer.markdown.menu.copyImageMarkdown")
+                    : UiText.Get("viewer.markdown.menu.copyBlockMarkdown");
             copyLink.Visible = !string.IsNullOrEmpty(_markdownBrowserContext.LinkTarget);
             copyImage.Visible = !string.IsNullOrEmpty(_markdownBrowserContext.ImageTarget);
             separator.Visible = copySource.Visible || copyLink.Visible || copyImage.Visible;
@@ -228,7 +233,9 @@ public partial class MainForm
             return;
         }
 
-        ShowStatusMessage("Markdown Previewではこのリンクを開けません。");
+        ShowLocalizedStatusMessage(
+            UiText.Get("viewer.markdown.linkOpenUnavailable"),
+            "Markdown Previewではこのリンクを開けません。");
     }
 
     private void ConfirmAndLaunchMarkdownExternalUrl(Uri targetUri)
@@ -241,11 +248,11 @@ public partial class MainForm
         _markdownExternalNavigationPending = true;
         try
         {
-            string message = $"外部リンクを標準ブラウザで開きますか？\n\n{targetUri.AbsoluteUri}";
+            string message = UiText.Format("viewer.markdown.externalLinkConfirm", targetUri.AbsoluteUri);
             if (MessageBox.Show(
                     this,
                     message,
-                    "外部リンク",
+                    UiText.Get("viewer.markdown.externalLinkTitle"),
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question,
                     MessageBoxDefaultButton.Button2) != DialogResult.Yes)
@@ -258,13 +265,15 @@ public partial class MainForm
                 "TextViewer.Markdown.ExternalLink");
             TextPreviewInteractionHelper.ReportExternalUrlLaunchResult(
                 launchResult,
-                ShowStatusMessage,
+                ShowMarkdownExternalLinkLaunchStatus,
                 this,
                 showErrorDialog: false);
         }
         catch (Exception ex)
         {
-            ShowStatusMessage($"外部リンクを開けませんでした: {ex.Message}");
+            ShowLocalizedStatusMessage(
+                UiText.Format("viewer.markdown.externalLinkOpenFailed", ex.Message),
+                $"外部リンクを開けませんでした: {ex.Message}");
         }
         finally
         {
@@ -319,8 +328,27 @@ public partial class MainForm
             EnableHeadersVisualStyles = false
         };
         ApplyDelimitedGridTheme(grid);
+        EnsureViewerTextContextMenu(grid);
         viewerPanel.Controls.Add(grid);
         return grid;
+    }
+
+    private void EnsureViewerTextContextMenu(DataGridView grid)
+    {
+        if (grid.ContextMenuStrip != null)
+        {
+            return;
+        }
+
+        var menu = new ContextMenuStrip();
+        var chooseEncoding = new ToolStripMenuItem(UiText.Get("dialog.viewer_encoding.title"), null, (_, _) => TryChooseViewerEncoding());
+        menu.Items.Add(chooseEncoding);
+        menu.Opening += (_, _) =>
+        {
+            chooseEncoding.Enabled = _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer
+                && _viewerApplicationCoordinator.CurrentKind == PreviewKind.CsvTsv;
+        };
+        grid.ContextMenuStrip = menu;
     }
 
     private void ApplyDelimitedGridTheme(DataGridView grid)
@@ -354,6 +382,7 @@ public partial class MainForm
     }
     private void ApplyViewerChromeState()
     {
+        EnsureViewerTextContextMenu();
         if (_markdownBrowser != null) _markdownBrowser.Visible = _viewerApplicationCoordinator.CurrentKind == PreviewKind.Markdown && !IsMarkdownViewerRawMode;
         if (_delimitedGrid != null) _delimitedGrid.Visible = _viewerApplicationCoordinator.CurrentKind == PreviewKind.CsvTsv;
         bool compactViewer = _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer
@@ -376,6 +405,55 @@ public partial class MainForm
         UpdateViewerEditorStatus();
     }
 
+    private void EnsureViewerTextContextMenu()
+    {
+        if (_viewerTextContextMenu == null)
+        {
+            _viewerTextContextMenu = new ContextMenuStrip();
+            components?.Add(_viewerTextContextMenu);
+            var copySelection = new ToolStripMenuItem(UiText.Get("viewer.markdown.menu.copySelection"), null, (_, _) =>
+                _ = DispatchTextViewerCopy(
+                    "Viewer.ContextMenu.CopySelection",
+                    TextViewerCopyOrigin.EmbeddedViewer,
+                    selectedText: viewerTextBox.SelectedText));
+            var selectAll = new ToolStripMenuItem(UiText.Get("common.selectAll"), null, (_, _) =>
+            {
+                if (_viewerApplicationCoordinator.CurrentKind == PreviewKind.LargeText)
+                {
+                    _largeFileControl.SelectAll();
+                }
+                else
+                {
+                    viewerTextBox.SelectAll();
+                }
+            });
+            var chooseEncoding = new ToolStripMenuItem(UiText.Get("dialog.viewer_encoding.title"), null, (_, _) => TryChooseViewerEncoding());
+            _viewerTextContextMenu.Items.AddRange([copySelection, selectAll, new ToolStripSeparator(), chooseEncoding]);
+            _viewerTextContextMenu.Opening += (_, _) =>
+            {
+                bool largeText = _viewerApplicationCoordinator.CurrentKind == PreviewKind.LargeText;
+                bool text = _viewerApplicationCoordinator.CurrentKind == PreviewKind.Text
+                    || (_viewerApplicationCoordinator.CurrentKind == PreviewKind.Markdown && IsMarkdownViewerRawMode);
+                copySelection.Enabled = largeText
+                    ? _largeFileControl.HasAnySelection
+                    : text && viewerTextBox.SelectionLength > 0;
+                selectAll.Enabled = largeText
+                    ? _largeFileControl.VisibleLineCount > 0
+                    : text && viewerTextBox.TextLength > 0;
+                chooseEncoding.Enabled = largeText || text || _viewerApplicationCoordinator.CurrentKind == PreviewKind.Markdown;
+            };
+        }
+
+        if (viewerTextBox.ContextMenuStrip != _viewerTextContextMenu)
+        {
+            viewerTextBox.ContextMenuStrip = _viewerTextContextMenu;
+        }
+        if (_largeFileControl.ContextMenuStrip != _viewerTextContextMenu)
+        {
+            _largeFileControl.ContextMenuStrip = _viewerTextContextMenu;
+        }
+    }
+
     private void UpdateViewerEditorStatus()
     {
         if (_viewerEditorStatusLabel == null) return;
@@ -385,7 +463,7 @@ public partial class MainForm
         string? displayedSource = _viewerApplicationCoordinator.DisplayedPreviewTarget;
         _viewerEditorStatusLabel.Visible = viewer && supported;
         _viewerEditorStatusLabel.Enabled = viewer && supported && !string.IsNullOrWhiteSpace(displayedSource);
-        _viewerEditorStatusLabel.ToolTipText = "E: 表示中のsource fileを外部Editorで開きます。";
+        _viewerEditorStatusLabel.ToolTipText = UiText.Get("viewer.editor.openSourceTooltip");
     }
     private bool IsMarkdownViewerRawMode => _viewerWorkflowApplicationCoordinator.IsMarkdownViewerRawMode;
 
@@ -482,7 +560,9 @@ public partial class MainForm
             : _viewerApplicationCoordinator.SearchKeyword;
         if (string.IsNullOrWhiteSpace(currentQuery))
         {
-            ShowStatusMessage("検索キーワードが未設定です。新規検索ダイアログを開きます...");
+            ShowLocalizedStatusMessage(
+                UiText.Get("viewer.search.keywordMissing"),
+                "検索キーワードが未設定です。新規検索ダイアログを開きます...");
             ExecuteViewerFind();
             return;
         }
@@ -534,10 +614,14 @@ public partial class MainForm
         }
         _largeFileControl.SetActiveSearchHit(hitLine, hitColumn, hitLength);
         ApplyViewerStatusLine();
-        string wrapPrefix = isWrapAround
-            ? (backward ? "末尾から再検索しました。 " : "先頭から再検索しました。 ")
-            : string.Empty;
-        ShowStatusMessage($"{wrapPrefix}{query}: {hitLine + 1:N0} 行目");
+        ShowLocalizedStatusMessage(
+            UiText.Format(
+                isWrapAround
+                    ? backward ? "viewer.search.foundAfterWrapFromEnd" : "viewer.search.foundAfterWrapFromStart"
+                    : "viewer.search.found",
+                query,
+                hitLine + 1),
+            $"{(isWrapAround ? backward ? "末尾から再検索しました。 " : "先頭から再検索しました。 " : string.Empty)}{query}: {hitLine + 1:N0} 行目");
     }
     private void ClearLargeFileSearchHit(LargeFilePreviewState state)
     {
@@ -554,12 +638,45 @@ public partial class MainForm
         => !IsDisposed && !Disposing && IsLatestPreviewRequest(requestId, path, token);
 
     TextPreviewEncodingOverride IViewerPreviewUiPort.GetTextPreviewEncodingOverride()
-        => _viewerApplicationCoordinator.EncodingPreference switch
+    {
+        if (_pendingUnifiedSearchHit is { } pending
+            && pending.EncodingOverride is { } searchOverride
+            && (pending.RequestId == -1 || pending.RequestId == _viewerApplicationCoordinator.ActiveRequestId)
+            && string.Equals(pending.FullPath, _viewerApplicationCoordinator.LastRequestedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return searchOverride;
+        }
+
+        return _viewerApplicationCoordinator.EncodingPreference switch
         {
             ViewerEncodingPreference.Utf8 => TextPreviewEncodingOverride.Utf8,
             ViewerEncodingPreference.ShiftJis => TextPreviewEncodingOverride.ShiftJis,
+            ViewerEncodingPreference.Utf16Le => TextPreviewEncodingOverride.Utf16Le,
+            ViewerEncodingPreference.Utf16Be => TextPreviewEncodingOverride.Utf16Be,
+            ViewerEncodingPreference.Windows1252 => TextPreviewEncodingOverride.Windows1252,
+            ViewerEncodingPreference.Windows1251 => TextPreviewEncodingOverride.Windows1251,
+            ViewerEncodingPreference.Gbk => TextPreviewEncodingOverride.Gbk,
+            ViewerEncodingPreference.Gb18030 => TextPreviewEncodingOverride.Gb18030,
+            ViewerEncodingPreference.Big5 => TextPreviewEncodingOverride.Big5,
+            ViewerEncodingPreference.Cp949 => TextPreviewEncodingOverride.Cp949,
             _ => TextPreviewEncodingOverride.Auto
         };
+    }
+
+    internal bool TryChooseViewerEncoding()
+    {
+        if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Viewer
+            || !ViewerEncodingChoiceDialog.TryChoose(
+                this,
+                _viewerApplicationCoordinator.EncodingPreference,
+                out ViewerEncodingPreference selected))
+        {
+            return false;
+        }
+
+        _viewerModeApplicationCoordinator.SetEncodingAndRefresh(selected, this);
+        return true;
+    }
 
     void IViewerPreviewUiPort.ClearPreview(string message, int requestId)
         => ClearPreview(message, requestId);
@@ -571,7 +688,76 @@ public partial class MainForm
         => ApplyViewerStatusLine(reason);
 
     void IViewerPreviewUiPort.ShowStatusMessage(string message)
-        => ShowStatusMessage(message);
+        => ShowViewerApplicationStatusMessage(message);
+
+    private void ShowViewerApplicationStatusMessage(string sourceMessage)
+    {
+        if (string.Equals(
+                sourceMessage,
+                "動画はMidPlayerで再生します。ZはWindowsの関連付けで開きます。",
+                StringComparison.Ordinal))
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("viewer.status.videoFallbackOpenHint"),
+                sourceMessage);
+            return;
+        }
+
+        const string binaryLikeMessage = "LargeText対象外: binary-like file を検出しました。";
+        if (string.Equals(sourceMessage, binaryLikeMessage, StringComparison.Ordinal))
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("viewer.status.largeTextBinaryLike"),
+                sourceMessage);
+            return;
+        }
+
+        const string unsupportedEncodingPrefix = "LargeText未対応: ";
+        if (sourceMessage.StartsWith(unsupportedEncodingPrefix, StringComparison.Ordinal))
+        {
+            string encodingLabel = sourceMessage[unsupportedEncodingPrefix.Length..];
+            ShowLocalizedStatusMessage(
+                UiText.Format("viewer.status.largeTextUnsupportedEncoding", encodingLabel),
+                sourceMessage);
+            return;
+        }
+
+        ShowStatusMessage(sourceMessage);
+    }
+
+    private void ShowMarkdownExternalLinkLaunchStatus(string sourceMessage)
+    {
+        if (string.Equals(
+                sourceMessage,
+                "無効または安全ではないスキームのリンクのため起動をブロックしました。",
+                StringComparison.Ordinal))
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("viewer.markdown.externalLinkBlocked"),
+                sourceMessage);
+            return;
+        }
+
+        const string failedPrefix = "リンクを開けませんでした: ";
+        if (sourceMessage.StartsWith(failedPrefix, StringComparison.Ordinal))
+        {
+            string detail = sourceMessage[failedPrefix.Length..];
+            ShowLocalizedStatusMessage(
+                UiText.Format("viewer.markdown.externalLinkFailedStatus", detail),
+                sourceMessage);
+            return;
+        }
+
+        if (string.Equals(sourceMessage, "リンクを開けませんでした。", StringComparison.Ordinal))
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("viewer.markdown.externalLinkUnavailableStatus"),
+                sourceMessage);
+            return;
+        }
+
+        ShowStatusMessage(sourceMessage);
+    }
 
     void IViewerPreviewUiPort.ReturnToBrowserForVideo()
     {
@@ -587,7 +773,7 @@ public partial class MainForm
     void IViewerPreviewUiPort.ApplyImagePreview(string path)
     {
         ApplyViewerChromeState();
-        viewerMessageLabel.Text = "画像は専用画像ビューアで表示します。\nV / Enter で開きます。";
+        viewerMessageLabel.Text = UiText.Get("viewer.preview.imageUsesDedicatedViewer");
         viewerMessageLabel.Visible = true;
         viewerTextBox.Visible = false;
         viewerPictureBox.Image?.Dispose();
@@ -602,7 +788,7 @@ public partial class MainForm
 
     void IViewerPreviewUiPort.ApplyVideoPreview(string path)
     {
-        ClearPreview("内蔵MidPlayerで動画を再生します。", -1);
+        ClearPreview(UiText.Get("viewer.preview.videoUsesHostedPlayer"), -1);
         OpenImageViewerCore(path, PreviewKind.Video);
     }
 
@@ -719,7 +905,7 @@ public partial class MainForm
         ApplyViewerChromeState();
         viewerPictureBox.Visible = false;
         viewerTextBox.Visible = false;
-        viewerMessageLabel.Text = "LargeText 読み込み中...";
+        viewerMessageLabel.Text = UiText.Get("viewer.preview.largeTextLoading");
         viewerMessageLabel.Visible = true;
         _largeFileControl.ResetFirstContentPaintMarker();
         _largeTextEntryStopwatch.Restart();

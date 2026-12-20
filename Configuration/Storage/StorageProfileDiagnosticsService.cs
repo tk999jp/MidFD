@@ -36,7 +36,8 @@ public static class StorageProfileDiagnosticsService
         AppStoragePaths portablePaths = StorageProfileProviderFactory.CreatePortable().GetPaths();
         AppStoragePaths activePaths = StorageProfileProviderFactory.CreateForActivation(activation).GetPaths();
         string markerPath = GetInstalledMigrationMarkerPath(activePaths);
-        string? migrationResult = TryReadMigrationResult(markerPath);
+        string userDataDbPath = InstalledSettingsMigrationService.GetUserDataDatabasePath(activePaths);
+        string? migrationResult = TryReadMigrationResult(userDataDbPath, markerPath);
 
         return new StorageProfileDiagnosticsReport(
             SelectedProfile: activation.Kind,
@@ -129,14 +130,19 @@ public static class StorageProfileDiagnosticsService
         return Path.Combine(settingsDirectory, InstalledSettingsMigrationService.MarkerFileName);
     }
 
-    private static string? TryReadMigrationResult(string markerPath)
+    private static string? TryReadMigrationResult(string databasePath, string markerPath)
     {
         try
         {
-            if (!File.Exists(markerPath))
+            if (File.Exists(databasePath))
             {
-                return null;
+                if (!InstalledSettingsMigrationService.TryLoadMarker(databasePath, out bool found,
+                        out InstalledSettingsMigrationService.InstalledSettingsMigrationMarker? marker, out string? databaseError))
+                    return "unreadable";
+                if (found) return marker!.Result;
             }
+
+            if (!File.Exists(markerPath)) return null;
 
             using JsonDocument document = JsonDocument.Parse(File.ReadAllText(markerPath));
             return document.RootElement.TryGetProperty("Result", out JsonElement resultElement)

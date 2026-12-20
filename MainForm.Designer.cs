@@ -56,9 +56,10 @@ partial class MainForm
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && (components != null))
+        if (disposing)
         {
-            components.Dispose();
+            DisposeBrowserMenuResources();
+            components?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -250,7 +251,7 @@ partial class MainForm
         viewerMessageLabel.Name = "viewerMessageLabel";
         viewerMessageLabel.Size = new Size(782, 453);
         viewerMessageLabel.TabIndex = 2;
-        viewerMessageLabel.Text = "No Preview Available";
+        viewerMessageLabel.Text = "";
         viewerMessageLabel.TextAlign = ContentAlignment.MiddleCenter;
         viewerMessageLabel.Visible = false;
         // 
@@ -600,7 +601,7 @@ partial class MainForm
         statusLabel.Font = new Font("Consolas", 10F);
         statusLabel.Name = "statusLabel";
         statusLabel.Size = new Size(63, 20);
-        statusLabel.Text = "Ready.";
+        statusLabel.Text = "";
         // messageTimer
         //
         messageTimer.Interval = 10000;

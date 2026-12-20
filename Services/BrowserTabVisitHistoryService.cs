@@ -116,6 +116,50 @@ public sealed class BrowserTabVisitHistoryService
     }
 
     /// <summary>
+    /// Same TabId のカテゴリ移管を履歴の全スタックへ反映する。
+    /// 移動自体は訪問ではないため、履歴順や件数は変えない。
+    /// </summary>
+    public int RetargetCategory(string sourceCategoryId, string destinationCategoryId, Guid tabId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceCategoryId)
+            || string.IsNullOrWhiteSpace(destinationCategoryId)
+            || tabId == Guid.Empty
+            || string.Equals(sourceCategoryId, destinationCategoryId, StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        int changed = 0;
+        for (int index = 0; index < _backStack.Count; index++)
+        {
+            if (Matches(_backStack[index], sourceCategoryId, tabId))
+            {
+                _backStack[index] = _backStack[index] with { CategoryId = destinationCategoryId };
+                changed++;
+            }
+        }
+        for (int index = 0; index < _forwardStack.Count; index++)
+        {
+            if (Matches(_forwardStack[index], sourceCategoryId, tabId))
+            {
+                _forwardStack[index] = _forwardStack[index] with { CategoryId = destinationCategoryId };
+                changed++;
+            }
+        }
+        if (_current is { } current && Matches(current, sourceCategoryId, tabId))
+        {
+            _current = current with { CategoryId = destinationCategoryId };
+            changed++;
+        }
+
+        return changed;
+    }
+
+    private static bool Matches(BrowserTabVisitLocation location, string categoryId, Guid tabId) =>
+        location.TabId == tabId
+        && string.Equals(location.CategoryId, categoryId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// 通常のタブ移動（Recordモード）を記録する。
     /// from != to のときのみ back に push し、forward をクリアする。
     /// </summary>

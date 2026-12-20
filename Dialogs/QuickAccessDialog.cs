@@ -6,8 +6,17 @@ namespace MidFD.Dialogs;
 
 public class QuickAccessDialog : Form
 {
-    private const string AllCategoriesFilterLabel = "すべて";
-    private const string UncategorizedFilterLabel = "未分類";
+    private enum CategoryFilterKind
+    {
+        AllCategories,
+        Uncategorized,
+        NamedCategory
+    }
+
+    private sealed record CategoryFilterOption(CategoryFilterKind Kind, string? CategoryName);
+
+    private static readonly CategoryFilterOption AllCategoriesFilterOption = new(CategoryFilterKind.AllCategories, null);
+    private static readonly CategoryFilterOption UncategorizedFilterOption = new(CategoryFilterKind.Uncategorized, null);
 
     private readonly TabControl _tabControl;
     private readonly TextBox _queryTextBox;
@@ -31,6 +40,7 @@ public class QuickAccessDialog : Form
     private readonly IReadOnlyList<QuickAccessEntry> _historyEntries;
     private readonly Func<string, CommandExecutionContext, BrowserQuickAccessDraftMutationResult?> _executeDraftCommand;
     private readonly QuickAccessOpenDiagnostics? _diagnostics;
+    private readonly bool _destinationSelectionMode;
     private readonly Font _registeredHeaderFont;
     private readonly HashSet<string> _collapsedRegisteredCategories = new(StringComparer.OrdinalIgnoreCase);
     private bool _openCompletionLogged;
@@ -46,11 +56,13 @@ public class QuickAccessDialog : Form
         string currentPath,
         IReadOnlyList<QuickAccessEntry> historyEntries,
         Func<string, CommandExecutionContext, BrowserQuickAccessDraftMutationResult?> executeDraftCommand,
-        QuickAccessOpenDiagnostics? diagnostics = null)
+        QuickAccessOpenDiagnostics? diagnostics = null,
+        bool destinationSelectionMode = false)
     {
         const int sideMargin = 16;
         const int topMargin = 8;
         _diagnostics = diagnostics;
+        _destinationSelectionMode = destinationSelectionMode;
         _executeDraftCommand = executeDraftCommand ?? throw new ArgumentNullException(nameof(executeDraftCommand));
         _workingStore = _diagnostics?.MeasureStep(
             "QuickAccess.LoadConfig",
@@ -61,7 +73,7 @@ public class QuickAccessDialog : Form
         _currentPath = currentPath;
         _historyEntries = historyEntries;
 
-        Text = "QuickAccess";
+        Text = UiText.Get("dialog.quick_access.title");
         ClientSize = new Size(920, 690);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
@@ -93,13 +105,13 @@ public class QuickAccessDialog : Form
             Top = currentTop,
             Width = contentWidth,
             Height = 20,
-            Text = "絞り込み (Ctrl+F)",
+            Text = UiText.Get("dialog.quick_access.filter_label"),
             AutoSize = true
         };
         Controls.Add(queryLabel);
         currentTop = queryLabel.Bottom + 1;
 
-        int filterLabelWidth = 64;
+        int filterLabelWidth = 96;
         int filterGap = 8;
         int filterComboWidth = 190;
         int queryWidth = contentWidth - filterLabelWidth - filterGap - filterComboWidth - filterGap;
@@ -119,7 +131,7 @@ public class QuickAccessDialog : Form
             Top = currentTop + 4,
             Width = filterLabelWidth,
             Height = 20,
-            Text = "カテゴリ",
+            Text = UiText.Get("dialog.quick_access.category"),
             AutoSize = false
         };
         Controls.Add(categoryFilterLabel);
@@ -131,6 +143,14 @@ public class QuickAccessDialog : Form
             Width = filterComboWidth,
             Height = 24,
             DropDownStyle = ComboBoxStyle.DropDownList
+        };
+        _categoryFilterComboBox.FormattingEnabled = true;
+        _categoryFilterComboBox.Format += (_, e) =>
+        {
+            if (e.ListItem is CategoryFilterOption option)
+            {
+                e.Value = GetCategoryFilterDisplayLabel(option);
+            }
         };
         _categoryFilterComboBox.TabIndex = 1;
         Controls.Add(_categoryFilterComboBox);
@@ -145,9 +165,9 @@ public class QuickAccessDialog : Form
             TabIndex = 0,
             TabStop = false
         };
-        _tabControl.TabPages.Add("登録先");
-        _tabControl.TabPages.Add("最近");
-        _tabControl.TabPages.Add("履歴");
+        _tabControl.TabPages.Add(UiText.Get("dialog.quick_access.tab.registered"));
+        _tabControl.TabPages.Add(UiText.Get("dialog.quick_access.tab.recent"));
+        _tabControl.TabPages.Add(UiText.Get("dialog.quick_access.tab.history"));
         _tabControl.SelectedIndexChanged += (_, _) =>
         {
             EnsureSelection(GetActiveListView());
@@ -180,7 +200,7 @@ public class QuickAccessDialog : Form
 
         _addButton = new Button
         {
-            Text = "登録を追加...",
+            Text = UiText.Get("dialog.quick_access.add_entry"),
             Width = 120,
             Height = 30,
             Margin = new Padding(0, 0, 4, 0)
@@ -190,7 +210,7 @@ public class QuickAccessDialog : Form
 
         _editButton = new Button
         {
-            Text = "選択を編集",
+            Text = UiText.Get("dialog.quick_access.edit_selected"),
             Width = 104,
             Height = 30,
             Margin = new Padding(0, 0, 4, 0)
@@ -200,7 +220,7 @@ public class QuickAccessDialog : Form
 
         _deleteButton = new Button
         {
-            Text = "登録先を削除",
+            Text = UiText.Get("dialog.quick_access.delete_registered"),
             Width = 110,
             Height = 30,
             Margin = new Padding(0, 0, 4, 0)
@@ -210,8 +230,8 @@ public class QuickAccessDialog : Form
 
         _moveUpButton = new Button
         {
-            Text = "上へ",
-            Width = 70,
+            Text = UiText.Get("dialog.quick_access.move_up"),
+            Width = 100,
             Height = 30,
             Margin = new Padding(0, 0, 4, 0)
         };
@@ -220,8 +240,8 @@ public class QuickAccessDialog : Form
 
         _moveDownButton = new Button
         {
-            Text = "下へ",
-            Width = 70,
+            Text = UiText.Get("dialog.quick_access.move_down"),
+            Width = 100,
             Height = 30,
             Margin = new Padding(0, 0, 0, 0)
         };
@@ -244,7 +264,7 @@ public class QuickAccessDialog : Form
             Left = sideMargin,
             Top = currentTop,
             Width = contentWidth,
-            Height = 20,
+            Height = 40,
             ForeColor = SystemColors.GrayText,
             AutoEllipsis = true,
             TabStop = false
@@ -267,7 +287,7 @@ public class QuickAccessDialog : Form
 
         _okButton = new Button
         {
-            Text = "移動",
+            Text = UiText.Get("dialog.quick_access.move"),
             DialogResult = DialogResult.OK,
             MinimumSize = new Size(80, 30)
         };
@@ -276,7 +296,7 @@ public class QuickAccessDialog : Form
 
         _saveButton = new Button
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.quick_access.close"),
             DialogResult = DialogResult.OK,
             MinimumSize = new Size(80, 30)
         };
@@ -285,7 +305,7 @@ public class QuickAccessDialog : Form
 
         _cancelButton = new Button
         {
-            Text = "キャンセル",
+            Text = UiText.Get("dialog.quick_access.cancel"),
             DialogResult = DialogResult.Cancel,
             MinimumSize = new Size(80, 30)
         };
@@ -302,6 +322,18 @@ public class QuickAccessDialog : Form
             currentTop,
             buttonGap: 12,
             contentGap: 12);
+
+        if (_destinationSelectionMode)
+        {
+            Text = UiText.Get("dialog.quick_access.destination_title");
+            _saveButton.Visible = false;
+            _addButton.Visible = false;
+            _editButton.Visible = false;
+            _deleteButton.Visible = false;
+            _moveUpButton.Visible = false;
+            _moveDownButton.Visible = false;
+            _okButton.Text = UiText.Get("dialog.quick_access.select_destination");
+        }
 
         AcceptButton = _okButton;
         CancelButton = _cancelButton;
@@ -360,16 +392,16 @@ public class QuickAccessDialog : Form
             ForeColor = Color.Cyan,
             TabIndex = 0
         };
-        listView.Columns.Add("No", 52);
-        listView.Columns.Add("表示名", includeCategoryColumn ? 170 : 190);
+        listView.Columns.Add(UiText.Get("dialog.quick_access.column.number"), 52);
+        listView.Columns.Add(UiText.Get("dialog.quick_access.column.display_name"), includeCategoryColumn ? 170 : 190);
         if (includeCategoryColumn)
         {
-            listView.Columns.Add("カテゴリ", 120);
+            listView.Columns.Add(UiText.Get("dialog.quick_access.column.category"), 120);
         }
 
-        listView.Columns.Add("移動先", includeCategoryColumn ? 220 : 300);
-        listView.Columns.Add("区分", 80);
-        listView.Columns.Add("状態", 170);
+        listView.Columns.Add(UiText.Get("dialog.quick_access.column.destination"), includeCategoryColumn ? 220 : 300);
+        listView.Columns.Add(UiText.Get("dialog.quick_access.column.kind"), 80);
+        listView.Columns.Add(UiText.Get("dialog.quick_access.column.status"), 170);
         listView.DoubleClick += (_, _) =>
         {
             if (includeCategoryColumn && GetSelectedRegisteredHeaderCategory() != null)
@@ -408,6 +440,11 @@ public class QuickAccessDialog : Form
         }
 
         if (IsTextInputControlActive(ActiveControl))
+        {
+            return;
+        }
+
+        if (_destinationSelectionMode)
         {
             return;
         }
@@ -517,15 +554,23 @@ public class QuickAccessDialog : Form
             }
 
             bool collapsed = _collapsedRegisteredCategories.Contains(category);
+            string categoryDisplayName = GetCategoryHeaderDisplayLabel(category, categoryEntries);
             var headerItem = new ListViewItem(string.Empty)
             {
                 Tag = new RegisteredCategoryHeaderRow(category),
                 BackColor = Color.FromArgb(24, 48, 96),
                 ForeColor = Color.White,
                 Font = _registeredHeaderFont,
-                ToolTipText = $"{category} / {(collapsed ? "格納" : "展開")} / Enter, Space, ←, → で切り替え"
+                ToolTipText = UiText.Format(
+                    "dialog.quick_access.category_header_tooltip",
+                    categoryDisplayName,
+                    UiText.Get(collapsed ? "dialog.quick_access.collapsed" : "dialog.quick_access.expanded"))
             };
-            headerItem.SubItems.Add($"{(collapsed ? "▶" : "▼")} {category} ({categoryEntries.Count})");
+            headerItem.SubItems.Add(UiText.Format(
+                "dialog.quick_access.category_header",
+                collapsed ? "▶" : "▼",
+                categoryDisplayName,
+                categoryEntries.Count));
             headerItem.SubItems.Add(string.Empty);
             headerItem.SubItems.Add(string.Empty);
             headerItem.SubItems.Add(string.Empty);
@@ -541,21 +586,22 @@ public class QuickAccessDialog : Form
             foreach (QuickAccessEntry entry in categoryEntries)
             {
                 visibleOrdinal++;
-                string status = QuickAccessService.GetEntryStatusLabel(entry, _currentPath, _diagnostics);
-                string categoryLabel = QuickAccessService.GetEntryCategoryLabel(entry);
+                string rawStatus = QuickAccessService.GetEntryStatusLabel(entry, _currentPath, _diagnostics);
+                string status = GetLocalizedStatus(rawStatus);
+                string categoryLabel = GetLocalizedEntryCategoryLabel(entry);
                 var item = new ListViewItem(GetVisibleNumberText(visibleOrdinal));
                 item.SubItems.Add(entry.DisplayName);
                 item.SubItems.Add(categoryLabel);
                 item.SubItems.Add(QuickAccessService.GetEntryValueLabel(entry));
-                item.SubItems.Add(QuickAccessService.GetEntryKindLabel(entry));
+                item.SubItems.Add(GetEntryKindDisplayLabel(entry));
                 item.SubItems.Add(status);
-                item.ToolTipText = QuickAccessService.GetEntryTooltipText(entry, _currentPath, _diagnostics, status);
+                item.ToolTipText = GetEntryTooltipDisplayText(entry, categoryLabel, GetEntryKindDisplayLabel(entry), status);
                 item.Tag = entry;
-                if (status.StartsWith("見つからない", StringComparison.Ordinal))
+                if (rawStatus.StartsWith("見つからない", StringComparison.Ordinal))
                 {
                     item.ForeColor = Color.DarkSalmon;
                 }
-                else if (status.StartsWith("現在地", StringComparison.Ordinal))
+                else if (rawStatus.StartsWith("現在地", StringComparison.Ordinal))
                 {
                     item.ForeColor = Color.LightGreen;
                 }
@@ -576,19 +622,20 @@ public class QuickAccessDialog : Form
         foreach (QuickAccessEntry entry in entries)
         {
             visibleOrdinal++;
-            string status = QuickAccessService.GetEntryStatusLabel(entry, _currentPath, _diagnostics);
+            string rawStatus = QuickAccessService.GetEntryStatusLabel(entry, _currentPath, _diagnostics);
+            string status = GetLocalizedStatus(rawStatus);
             var item = new ListViewItem(GetVisibleNumberText(visibleOrdinal));
             item.SubItems.Add(entry.DisplayName);
             item.SubItems.Add(QuickAccessService.GetEntryValueLabel(entry));
-            item.SubItems.Add(QuickAccessService.GetEntryKindLabel(entry));
+            item.SubItems.Add(GetEntryKindDisplayLabel(entry));
             item.SubItems.Add(status);
-            item.ToolTipText = QuickAccessService.GetEntryTooltipText(entry, _currentPath, _diagnostics, status);
+            item.ToolTipText = GetEntryTooltipDisplayText(entry, GetLocalizedEntryCategoryLabel(entry), GetEntryKindDisplayLabel(entry), status);
             item.Tag = entry;
-            if (status.StartsWith("見つからない", StringComparison.Ordinal))
+            if (rawStatus.StartsWith("見つからない", StringComparison.Ordinal))
             {
                 item.ForeColor = Color.DarkSalmon;
             }
-            else if (status.StartsWith("現在地", StringComparison.Ordinal))
+            else if (rawStatus.StartsWith("現在地", StringComparison.Ordinal))
             {
                 item.ForeColor = Color.LightGreen;
             }
@@ -601,15 +648,21 @@ public class QuickAccessDialog : Form
 
     private IReadOnlyList<QuickAccessEntry> FilterRegisteredEntries(IReadOnlyList<QuickAccessEntry> entries, string query)
     {
-        string categoryFilter = GetSelectedCategoryFilterLabel();
+        CategoryFilterOption categoryFilter = GetSelectedCategoryFilter();
         IEnumerable<QuickAccessEntry> filtered = entries;
-        if (!string.Equals(categoryFilter, AllCategoriesFilterLabel, StringComparison.Ordinal))
+        if (categoryFilter.Kind == CategoryFilterKind.Uncategorized)
         {
             filtered = filtered.Where(entry =>
-            {
-                string category = QuickAccessService.GetEntryCategoryLabel(entry);
-                return string.Equals(category, categoryFilter, StringComparison.OrdinalIgnoreCase);
-            });
+                string.IsNullOrWhiteSpace(QuickAccessService.NormalizeCategoryName(entry.CategoryName)));
+        }
+        else if (categoryFilter.Kind == CategoryFilterKind.NamedCategory &&
+                 !string.IsNullOrWhiteSpace(categoryFilter.CategoryName))
+        {
+            filtered = filtered.Where(entry =>
+                string.Equals(
+                    QuickAccessService.NormalizeCategoryName(entry.CategoryName),
+                    categoryFilter.CategoryName,
+                    StringComparison.OrdinalIgnoreCase));
         }
 
         return QuickAccessService.FilterEntries(filtered, query, _diagnostics);
@@ -617,33 +670,74 @@ public class QuickAccessDialog : Form
 
     private void RefreshCategoryFilterOptions()
     {
-        string previous = GetSelectedCategoryFilterLabel();
+        CategoryFilterOption previous = GetSelectedCategoryFilter();
         var categories = QuickAccessService.GetKnownCategoryNames(_workingStore);
         _suppressCategoryFilterChanged = true;
         _categoryFilterComboBox.BeginUpdate();
         _categoryFilterComboBox.Items.Clear();
-        _categoryFilterComboBox.Items.Add(AllCategoriesFilterLabel);
-        _categoryFilterComboBox.Items.Add(UncategorizedFilterLabel);
+        _categoryFilterComboBox.Items.Add(AllCategoriesFilterOption);
+        _categoryFilterComboBox.Items.Add(UncategorizedFilterOption);
         foreach (string category in categories)
         {
-            _categoryFilterComboBox.Items.Add(category);
+            _categoryFilterComboBox.Items.Add(new CategoryFilterOption(CategoryFilterKind.NamedCategory, category));
         }
 
-        int index = _categoryFilterComboBox.FindStringExact(previous);
+        int index = _categoryFilterComboBox.Items.IndexOf(previous);
         _categoryFilterComboBox.SelectedIndex = index >= 0 ? index : 0;
         _categoryFilterComboBox.EndUpdate();
         _suppressCategoryFilterChanged = false;
     }
 
-    private string GetSelectedCategoryFilterLabel()
+    private CategoryFilterOption GetSelectedCategoryFilter()
+        => _categoryFilterComboBox.SelectedItem as CategoryFilterOption ?? AllCategoriesFilterOption;
+
+    private static string GetCategoryFilterDisplayLabel(CategoryFilterOption option)
+        => option.Kind switch
+        {
+            CategoryFilterKind.AllCategories => UiText.Get("dialog.quick_access.all_categories"),
+            CategoryFilterKind.Uncategorized => UiText.Get("dialog.quick_access.uncategorized"),
+            CategoryFilterKind.NamedCategory => option.CategoryName ?? string.Empty,
+            _ => string.Empty
+        };
+
+    private static string GetLocalizedEntryCategoryLabel(QuickAccessEntry entry)
+        => string.IsNullOrWhiteSpace(QuickAccessService.NormalizeCategoryName(entry.CategoryName))
+            ? UiText.Get("dialog.quick_access.uncategorized")
+            : QuickAccessService.NormalizeCategoryName(entry.CategoryName) ?? string.Empty;
+
+    private static string GetCategoryHeaderDisplayLabel(string category, IReadOnlyList<QuickAccessEntry> entries)
+        => entries.All(entry => string.IsNullOrWhiteSpace(QuickAccessService.NormalizeCategoryName(entry.CategoryName)))
+            ? UiText.Get("dialog.quick_access.uncategorized")
+            : category;
+
+    private static string GetLocalizedStatus(string status) => status switch
     {
-        return _categoryFilterComboBox.SelectedItem as string ?? AllCategoriesFilterLabel;
-    }
+        "現在地" => UiText.Get("dialog.quick_access.status.current_location"),
+        "戻る候補" => UiText.Get("dialog.quick_access.status.back_candidate"),
+        "進む候補" => UiText.Get("dialog.quick_access.status.forward_candidate"),
+        "移動可" => UiText.Get("dialog.quick_access.status.navigable"),
+        "見つからない" => UiText.Get("dialog.quick_access.status.not_found"),
+        _ => status
+    };
+
+    private static string GetEntryKindDisplayLabel(QuickAccessEntry entry) => entry.Kind switch
+    {
+        QuickAccessEntryKind.Bookmark => UiText.Get("dialog.quick_access.kind.bookmark"),
+        QuickAccessEntryKind.Alias => UiText.Get("dialog.quick_access.kind.alias"),
+        QuickAccessEntryKind.Recent => UiText.Get("dialog.quick_access.kind.recent"),
+        QuickAccessEntryKind.History => UiText.Get(entry.DisplayName.StartsWith("進む:", StringComparison.Ordinal)
+            ? "dialog.quick_access.kind.forward_history"
+            : "dialog.quick_access.kind.back_history"),
+        _ => string.Empty
+    };
+
+    private static string GetEntryTooltipDisplayText(QuickAccessEntry entry, string category, string kind, string status)
+        => UiText.Format("dialog.quick_access.entry_tooltip", entry.DisplayName, category, entry.Path, kind, status);
 
     private bool HasActiveRegisteredFilter()
     {
         return !string.IsNullOrWhiteSpace(_queryTextBox.Text) ||
-               !string.Equals(GetSelectedCategoryFilterLabel(), AllCategoriesFilterLabel, StringComparison.Ordinal);
+               GetSelectedCategoryFilter().Kind != CategoryFilterKind.AllCategories;
     }
 
     private ListView GetActiveListView()
@@ -694,6 +788,47 @@ public class QuickAccessDialog : Form
     private bool HandleQuickAccessTabNavigation(bool reverse)
     {
         Control? active = ActiveControl;
+        if (_destinationSelectionMode)
+        {
+            if (ReferenceEquals(active, _queryTextBox))
+            {
+                if (reverse) FocusActiveListView();
+                else _categoryFilterComboBox.Focus();
+                return true;
+            }
+
+            if (ReferenceEquals(active, _categoryFilterComboBox))
+            {
+                if (reverse) _queryTextBox.Focus();
+                else FocusActiveListView();
+                return true;
+            }
+
+            if (active is ListView)
+            {
+                if (reverse) _categoryFilterComboBox.Focus();
+                else _queryTextBox.Focus();
+                return true;
+            }
+
+            if (ReferenceEquals(active, _okButton))
+            {
+                if (reverse) FocusActiveListView();
+                else _cancelButton.Focus();
+                return true;
+            }
+
+            if (ReferenceEquals(active, _cancelButton))
+            {
+                if (reverse) _okButton.Focus();
+                else _queryTextBox.Focus();
+                return true;
+            }
+
+            FocusActiveListView();
+            return true;
+        }
+
         if (ReferenceEquals(active, _queryTextBox))
         {
             if (reverse)
@@ -1160,8 +1295,8 @@ public class QuickAccessDialog : Form
         _moveDownButton.Enabled = canReorderCategory
             ? QuickAccessService.CanMoveRegisteredCategory(_workingStore, selectedHeaderCategory!, moveUp: false)
             : canReorderItems && QuickAccessService.CanMoveManagedEntry(_workingStore, entry!, moveUp: false);
-        _okButton.Text = "移動";
-        _addButton.Text = _tabControl.SelectedIndex == 0 ? "登録を追加..." : "選択を登録...";
+        _okButton.Text = _destinationSelectionMode ? UiText.Get("dialog.quick_access.select_destination") : UiText.Get("dialog.quick_access.move");
+        _addButton.Text = _tabControl.SelectedIndex == 0 ? UiText.Get("dialog.quick_access.add_entry") : UiText.Get("dialog.quick_access.register_selected");
         UpdateContextText();
         UpdateSummaryText();
     }
@@ -1171,9 +1306,9 @@ public class QuickAccessDialog : Form
         _hintLabel.Text = GetBottomHintText();
         _tabDescriptionLabel.Text = _tabControl.SelectedIndex switch
         {
-            1 => "最近: Ctrl+Fで検索欄へ移れます。",
-            2 => "履歴: Ctrl+Fで検索欄へ移れます。",
-            _ => "登録先: Ctrl+Fで検索、Space/←/→でカテゴリ開閉できます。"
+            1 => UiText.Get("dialog.quick_access.recent_tab_help"),
+            2 => UiText.Get("dialog.quick_access.history_tab_help"),
+            _ => UiText.Get("dialog.quick_access.registered_tab_help")
         };
     }
 
@@ -1183,38 +1318,52 @@ public class QuickAccessDialog : Form
         int visibleCount = listView.Items.Count;
         string tabName = _tabControl.SelectedIndex switch
         {
-            1 => "最近",
-            2 => "履歴",
-            _ => "登録先"
+            1 => UiText.Get("dialog.quick_access.tab.recent"),
+            2 => UiText.Get("dialog.quick_access.tab.history"),
+            _ => UiText.Get("dialog.quick_access.tab.registered")
         };
         string stateGuide = _tabControl.SelectedIndex == 2
-            ? "戻る候補・進む候補・現在地・見つからない"
-            : "現在地・移動可・見つからない";
+            ? UiText.Get("dialog.quick_access.history_state_guide")
+            : UiText.Get("dialog.quick_access.registered_state_guide");
         string categoryGuide = _tabControl.SelectedIndex == 0
-            ? $" / {GetSelectedCategoryFilterLabel()}"
+            ? UiText.Format("dialog.quick_access.category_filter_suffix", GetCategoryFilterDisplayLabel(GetSelectedCategoryFilter()))
             : string.Empty;
-        string baseSummary = $"表示 {visibleCount} 件 / {tabName}{categoryGuide} / 状態: {stateGuide}";
+        string baseSummary = UiText.Format("dialog.quick_access.summary", visibleCount, tabName, categoryGuide, stateGuide);
         _summaryLabel.Text = baseSummary;
     }
 
     private string GetBottomHintText()
     {
-        string headerHint = _tabControl.SelectedIndex == 0 && !string.IsNullOrWhiteSpace(GetSelectedRegisteredHeaderCategory())
-            ? " / ヘッダー選択時: 上へ/下へ=カテゴリ移動"
-            : string.Empty;
+        if (_destinationSelectionMode)
+        {
+            return UiText.Get("dialog.quick_access.destination_shortcuts");
+        }
+
         return _tabControl.SelectedIndex switch
-            {
-            1 => "Enter=移動 / Ctrl+F=検索 / ↓=一覧 / Ctrl+Tab=切替 / No列1-9=直行",
-            2 => "Enter=移動 / Ctrl+F=検索 / ↓=一覧 / Ctrl+Tab=切替 / No列1-9=直行",
-            _ => $"Enter=移動 / Ctrl+F=検索 / Space・←→=開閉 / Ctrl+Tab=切替 / No列1-9=直行 / Insert,N=登録 / F4=編集 / Delete=削除{headerHint}"
+        {
+            1 => UiText.Get("dialog.quick_access.recent_shortcuts"),
+            2 => UiText.Get("dialog.quick_access.history_shortcuts"),
+            _ => GetRegisteredBottomHintText()
         };
+    }
+
+    private string GetRegisteredBottomHintText()
+    {
+        string shortcuts = UiText.Format("dialog.quick_access.registered_shortcuts", string.Empty);
+        if (string.IsNullOrWhiteSpace(GetSelectedRegisteredHeaderCategory()))
+        {
+            return shortcuts;
+        }
+
+        string categoryShortcuts = UiText.Get("dialog.quick_access.category_header_shortcuts").Trim(' ', '/');
+        return $"{categoryShortcuts} / {shortcuts}";
     }
 
     private void UpdateTabText(int registeredCount, int recentCount, int historyCount)
     {
-        _tabControl.TabPages[0].Text = $"登録先 ({registeredCount})";
-        _tabControl.TabPages[1].Text = $"最近 ({recentCount})";
-        _tabControl.TabPages[2].Text = $"履歴 ({historyCount})";
+        _tabControl.TabPages[0].Text = UiText.Format("dialog.quick_access.tab.registered_count", registeredCount);
+        _tabControl.TabPages[1].Text = UiText.Format("dialog.quick_access.tab.recent_count", recentCount);
+        _tabControl.TabPages[2].Text = UiText.Format("dialog.quick_access.tab.history_count", historyCount);
     }
 
     private QuickAccessEntry? GetSelectedEntry()
@@ -1243,7 +1392,7 @@ public class QuickAccessDialog : Form
 
         QuickAccessLocationDialogResult? dialogResult = QuickAccessLocationDialog.ShowEditor(
             this,
-            "QuickAccess 登録",
+            UiText.Get("dialog.quick_access.add_title"),
             _currentPath,
             initialPath,
             initialDisplayName,
@@ -1280,7 +1429,7 @@ public class QuickAccessDialog : Form
         {
             if (!string.IsNullOrWhiteSpace(mutation?.Message))
             {
-                MessageBox.Show(this, mutation.Message, "QuickAccess", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, mutation.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
     }
@@ -1295,13 +1444,13 @@ public class QuickAccessDialog : Form
 
         if (entry.Kind != QuickAccessEntryKind.Bookmark && entry.Kind != QuickAccessEntryKind.Alias)
         {
-            MessageBox.Show(this, "登録先タブの項目だけ編集できます。", "QuickAccess", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.quick_access.registered_only_editable"), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         QuickAccessLocationDialogResult? dialogResult = QuickAccessLocationDialog.ShowEditor(
             this,
-            "QuickAccess 編集",
+            UiText.Get("dialog.quick_access.edit_title"),
             _currentPath,
             entry.Path,
             entry.DisplayName,
@@ -1339,7 +1488,7 @@ public class QuickAccessDialog : Form
         {
             if (!string.IsNullOrWhiteSpace(mutation?.Message))
             {
-                MessageBox.Show(this, mutation.Message, "QuickAccess", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, mutation.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
     }
@@ -1354,7 +1503,7 @@ public class QuickAccessDialog : Form
 
         if (entry.Kind != QuickAccessEntryKind.Bookmark && entry.Kind != QuickAccessEntryKind.Alias)
         {
-            MessageBox.Show(this, "最近タブと履歴タブの項目は runtime 表示です。この画面では削除できません。", "QuickAccess", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.quick_access.runtime_entries_not_deletable"), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -1473,7 +1622,9 @@ public class QuickAccessDialog : Form
             return;
         }
 
-        CloseAction = QuickAccessDialogCloseAction.Navigate;
+        CloseAction = _destinationSelectionMode
+            ? QuickAccessDialogCloseAction.SelectDestination
+            : QuickAccessDialogCloseAction.Navigate;
         SelectedEntry = entry.Clone();
         SelectedPath = entry.Path;
         DialogResult = DialogResult.OK;
@@ -1482,6 +1633,11 @@ public class QuickAccessDialog : Form
 
     private void ConfirmSaveOnly()
     {
+        if (_destinationSelectionMode)
+        {
+            return;
+        }
+
         CloseAction = QuickAccessDialogCloseAction.SaveOnly;
         SelectedEntry = null;
         SelectedPath = null;
@@ -1517,6 +1673,26 @@ public class QuickAccessDialog : Form
         return new QuickAccessDialogResult(QuickAccessDialogCloseAction.Cancel, null, null);
     }
 
+    public static string? SelectDestination(
+        IWin32Window owner,
+        QuickAccessStore store,
+        string currentPath)
+    {
+        using var dialog = new QuickAccessDialog(
+            store,
+            currentPath,
+            Array.Empty<QuickAccessEntry>(),
+            static (_, _) => null,
+            destinationSelectionMode: true);
+        if (dialog.ShowDialog(owner) != DialogResult.OK
+            || dialog.CloseAction != QuickAccessDialogCloseAction.SelectDestination)
+        {
+            return null;
+        }
+
+        return dialog.SelectedPath;
+    }
+
     private string GetActiveTabName()
     {
         return _tabControl.SelectedIndex switch
@@ -1544,7 +1720,8 @@ public enum QuickAccessDialogCloseAction
 {
     Cancel,
     SaveOnly,
-    Navigate
+    Navigate,
+    SelectDestination
 }
 
 public sealed record QuickAccessDialogResult(

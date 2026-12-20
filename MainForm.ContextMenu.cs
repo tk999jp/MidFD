@@ -26,6 +26,13 @@ namespace MidFD;
 public partial class MainForm : Form
 {
     private SelectionResult? _browserContextMenuSelectionOverride;
+    private BrowserNativeContextMenuSession? _activeNativeContextMenuSession;
+    private Point _activeShellContextMenuScreenPoint;
+    private string? _activeShellContextMenuWorkingDirectory;
+    private readonly SendToMenuIconCache _sendToMenuIconCache = new();
+    private bool _browserMenuResourcesDisposed;
+
+    internal SendToMenuIconCache SendToMenuIconCache => _sendToMenuIconCache;
 
     private void ExecuteOpenCurrentPathInExplorer()
     {
@@ -42,7 +49,7 @@ public partial class MainForm : Form
         catch (Exception ex)
         {
             LogService.Error($"Explorer 起動失敗: {ex.Message}");
-            MessageBox.Show(this, $"エクスプローラーを開くことができませんでした。\n理由: {ex.Message}", "起動エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, Services.UiText.Format("context.error.explorerOpen", ex.Message), Services.UiText.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -61,8 +68,8 @@ public partial class MainForm : Form
         catch (Exception ex)
         {
             LogService.Error($"Explorer 選択起動失敗: {ex.Message}");
-            ShowStatusMessage("Explorer の起動に失敗しました。");
-            MessageBox.Show(this, $"エクスプローラーで項目を選択して開くことができませんでした。\n理由: {ex.Message}", "起動エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.explorerSelectFailed"), "Explorer の起動に失敗しました。");
+            MessageBox.Show(this, Services.UiText.Format("context.error.explorerSelect", ex.Message), Services.UiText.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -93,8 +100,18 @@ public partial class MainForm : Form
 
     private void ShowBrowserItemContextMenu(Point location, ListViewItem item, BrowserContextMenuTargetResolution targetResolution)
     {
+        using BrowserResponseDiagnostics.OperationScope response = BrowserResponseDiagnostics.Begin(
+            "browser-context-menu-item",
+            _browserApplicationCoordinator.CurrentPath,
+            $"itemPath={item.Tag as string} selectedCount={targetResolution.Selection.Count}");
         if (TryConsumeBrowserContextMenuSuppress())
         {
+            response.AddTag("result", "suppressed");
+            return;
+        }
+        if (TryPreventNativeContextMenuReentry())
+        {
+            response.AddTag("result", "reentry-blocked");
             return;
         }
         if (_browserItemContextMenu == null)
@@ -106,17 +123,32 @@ public partial class MainForm : Form
             _browserItemContextMenu.Close();
             ClearAndDisposeMenuItems(_browserItemContextMenu);
         }
-        BuildBrowserItemContextMenu(_browserItemContextMenu, item, targetResolution);
+        using (BrowserResponseDiagnostics.Measure("midfd-item-menu-build"))
+        {
+            BuildBrowserItemContextMenu(_browserItemContextMenu, item, targetResolution);
+        }
+        response.AddTag("midFdItemCount", _browserItemContextMenu.Items.Count.ToString());
         if (_browserItemContextMenu.Items.Count == 0)
         {
+            response.AddTag("result", "empty");
             return;
         }
-        _browserItemContextMenu.Show(browserPanel, location);
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+        {
+            _browserItemContextMenu.Show(browserPanel, location);
+            response.AddTag("result", "unc-server-root-toolstrip");
+            return;
+        }
+        ShowIntegratedNativeBrowserContextMenu(location, _browserItemContextMenu, isBlankTarget: false, targetResolution.Selection);
     }
 
     private void ShowBrowserBlankContextMenu(Point location)
     {
         if (TryConsumeBrowserContextMenuSuppress())
+        {
+            return;
+        }
+        if (TryPreventNativeContextMenuReentry())
         {
             return;
         }
@@ -134,7 +166,273 @@ public partial class MainForm : Form
         {
             return;
         }
-        _browserBlankContextMenu.Show(browserPanel, location);
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+        {
+            _browserBlankContextMenu.Show(browserPanel, location);
+            return;
+        }
+        ShowIntegratedNativeBrowserContextMenu(location, _browserBlankContextMenu, isBlankTarget: true, SelectionResult.Empty);
+    }
+
+    private void ShowIntegratedNativeBrowserContextMenu(
+        Point location,
+        ContextMenuStrip sourceMenu,
+        bool isBlankTarget,
+        SelectionResult selection)
+    {
+        DismissActiveNativeContextMenuSession();
+
+        BrowserTabState? activeTab = _browserApplicationCoordinator.Workspace.ActiveTabSnapshot;
+        Guid capturedTabId = activeTab?.Id ?? Guid.Empty;
+        string capturedCategoryId = _browserApplicationCoordinator.Workspace.ActiveCategoryId ?? BrowserTabSettings.DefaultCategoryId;
+        string capturedPath = _browserApplicationCoordinator.CurrentPath ?? string.Empty;
+        long capturedGeneration = _browserRefreshWorkflowApplicationCoordinator.DirectoryNavigationGeneration;
+
+        ShellContextAdmissionResult admission = ShellContextAdmissionPolicy.Evaluate(
+            _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser,
+            IsCurrentDirectoryBusy(),
+            IsActiveBrowserTabReadOnly(),
+            capturedPath,
+            isBlankTarget,
+            selection);
+
+        WindowsShellContextMenuPrepareResult? shellPrepare = null;
+        if (admission.Allowed)
+        {
+            shellPrepare = isBlankTarget
+                ? WindowsShellContextMenuService.PrepareForBlank(Handle, capturedPath)
+                : WindowsShellContextMenuService.PrepareForItems(Handle, admission.ValidatedPaths);
+        }
+
+        bool cascadeMidFdContextMenu = _settingsCoordinator.Value.FileOperations?.CascadeMidFdContextMenu ?? true;
+        BrowserNativeContextMenuSession? session = BrowserNativeContextMenuPresenter.BuildSession(
+            sourceMenu,
+            shellPrepare,
+            admission.DisabledReason,
+            cascadeMidFdContextMenu,
+            isBlankTarget,
+            capturedPath,
+            selection);
+        if (session == null)
+        {
+            BrowserResponseDiagnostics.CompleteCurrentBeforeBlockingCall("toolstrip-fallback");
+            shellPrepare?.Dispose();
+            sourceMenu.Show(browserPanel, location);
+            return;
+        }
+
+        Point screenPoint = browserPanel.PointToScreen(location);
+        _activeNativeContextMenuSession = session;
+        _activeShellContextMenuScreenPoint = screenPoint;
+        _activeShellContextMenuWorkingDirectory = capturedPath;
+
+        BrowserNativeMenuSelection picked;
+        try
+        {
+            BrowserResponseDiagnostics.CompleteCurrentBeforeBlockingCall("native-popup-ready");
+            picked = session.ShowPopup(Handle, screenPoint);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error($"Native context menu表示失敗: {ex.Message}");
+            ReleaseNativeContextMenuSession(session);
+            sourceMenu.Show(browserPanel, location);
+            return;
+        }
+
+        if (picked.Kind == BrowserNativeMenuSelectionKind.MidFdItem)
+        {
+            bool consumed = session.TryConsumeMidFdSelection(picked);
+            ReleaseNativeContextMenuSession(session);
+            if (consumed)
+            {
+                if (picked.IsMergedShellLeaf &&
+                    !IsNativeMergedShellContextValid(
+                        capturedTabId,
+                        capturedCategoryId,
+                        capturedPath,
+                        capturedGeneration,
+                        isBlankTarget,
+                        selection))
+                {
+                    ShowLocalizedStatusMessage(
+                        UiText.Get("mainForm.status.contextTargetChanged"),
+                        "選択対象または表示状態が変更されたため、操作を実行しませんでした。");
+                    return;
+                }
+
+                picked.MidFdItem?.PerformClick();
+            }
+            return;
+        }
+
+        if (picked.Kind == BrowserNativeMenuSelectionKind.ShellItem)
+        {
+            try
+            {
+                var invocation = new ShellContextInvocationCommandContext(
+                    session.SessionId,
+                    picked.ShellCommandOffset,
+                    capturedTabId,
+                    capturedCategoryId,
+                    capturedPath,
+                    capturedGeneration,
+                    isBlankTarget,
+                    selection);
+                ExecuteCommandFromUi(
+                    CommandIds.BrowserShellContextInvoke,
+                    new CommandExecutionContext
+                    {
+                        Scope = CommandScope.Browser,
+                        Source = isBlankTarget ? "Browser.ContextMenu.Blank.ShellInvoke" : "Browser.ContextMenu.Item.ShellInvoke",
+                        SelectionSnapshot = selection,
+                        ShellContextInvocation = invocation
+                    });
+            }
+            finally
+            {
+                ReleaseNativeContextMenuSession(session);
+            }
+            return;
+        }
+
+        ReleaseNativeContextMenuSession(session);
+    }
+
+    private bool IsNativeMergedShellContextValid(
+        Guid capturedTabId,
+        string capturedCategoryId,
+        string capturedPath,
+        long capturedGeneration,
+        bool isBlankTarget,
+        SelectionResult selection)
+    {
+        if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser)
+        {
+            return false;
+        }
+
+        BrowserTabState? currentTab = _browserApplicationCoordinator.Workspace.ActiveTabSnapshot;
+        string currentCategoryId = _browserApplicationCoordinator.Workspace.ActiveCategoryId ?? BrowserTabSettings.DefaultCategoryId;
+        string currentPath = _browserApplicationCoordinator.CurrentPath ?? string.Empty;
+        if (currentTab == null ||
+            currentTab.Id != capturedTabId ||
+            !string.Equals(currentCategoryId, capturedCategoryId, StringComparison.Ordinal) ||
+            !QuickAccessService.PathsEqual(currentPath, capturedPath) ||
+            _browserRefreshWorkflowApplicationCoordinator.DirectoryNavigationGeneration != capturedGeneration)
+        {
+            return false;
+        }
+
+        ShellContextAdmissionResult admission = ShellContextAdmissionPolicy.Evaluate(
+            isBrowserMode: true,
+            IsCurrentDirectoryBusy(),
+            IsActiveBrowserTabReadOnly(),
+            currentPath,
+            isBlankTarget,
+            selection);
+        return admission.Allowed;
+    }
+
+    private bool InvokeActiveShellContextMenu(ShellContextInvocationCommandContext? invocation)
+    {
+        BrowserNativeContextMenuSession? session = _activeNativeContextMenuSession;
+        if (invocation == null ||
+            session == null ||
+            session.SessionId != invocation.SessionId ||
+            !session.HasActiveShellMenu)
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("mainForm.status.shellSessionExpired"),
+                "Windows拡張メニューのセッションが失効しています。");
+            return false;
+        }
+
+        (bool succeeded, int hr, string? errorMessage) = session.InvokeShellCommand(
+            invocation.CommandOffset,
+            _activeShellContextMenuScreenPoint,
+            _activeShellContextMenuWorkingDirectory);
+        if (!succeeded)
+        {
+            LogService.Error($"Shellメニュー実行失敗: hr=0x{hr:X8}, {errorMessage}");
+            if (errorMessage is null)
+            {
+                ShowLocalizedStatusMessage(
+                    UiText.Get("mainForm.status.shellInvokeFailed"),
+                    "Windows拡張メニューの実行に失敗しました。");
+            }
+            else
+            {
+                ShowStatusMessage(errorMessage);
+            }
+            return false;
+        }
+
+        BrowserTabState? currentTab = _browserApplicationCoordinator.Workspace.ActiveTabSnapshot;
+        if (currentTab != null &&
+            currentTab.Id == invocation.CapturedTabId &&
+            QuickAccessService.PathsEqual(_browserApplicationCoordinator.CurrentPath, invocation.CapturedPath) &&
+            !NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+        {
+            ExecuteCommandFromUi(CommandIds.BrowserReload, CommandScope.Browser, "Browser.ContextMenu.ShellInvoke.Reload");
+        }
+
+        return true;
+    }
+
+    private bool TryHandleNativeContextMenuWindowMessage(ref Message m)
+    {
+        BrowserNativeContextMenuSession? session = _activeNativeContextMenuSession;
+        if (session == null)
+        {
+            return false;
+        }
+
+        if (session.TryHandleWindowMessage(m.Msg, m.WParam, m.LParam, out IntPtr result))
+        {
+            m.Result = result;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryPreventNativeContextMenuReentry()
+    {
+        BrowserNativeContextMenuSession? active = _activeNativeContextMenuSession;
+        if (active == null || (!active.IsShowingPopup && !active.IsInvoking))
+        {
+            return false;
+        }
+
+        active.DismissMenuLoop();
+        return true;
+    }
+
+    private void DismissActiveNativeContextMenuSession()
+    {
+        BrowserNativeContextMenuSession? current = _activeNativeContextMenuSession;
+        if (current == null)
+        {
+            return;
+        }
+
+        current.DismissMenuLoop();
+        if (current.CanDisposeImmediately)
+        {
+            ReleaseNativeContextMenuSession(current);
+        }
+    }
+
+    private void ReleaseNativeContextMenuSession(BrowserNativeContextMenuSession session)
+    {
+        if (ReferenceEquals(_activeNativeContextMenuSession, session))
+        {
+            _activeNativeContextMenuSession = null;
+            _activeShellContextMenuWorkingDirectory = null;
+        }
+
+        session.Dispose();
     }
 
     private void EnsureBrowserTabCategoryContextMenu()
@@ -145,20 +443,20 @@ public partial class MainForm : Form
         }
         _browserTabCategoryContextMenu = new ContextMenuStrip();
         _browserTabCategoryContextMenu.Closed += (_, _) => ClearBrowserTabCategoryContextState();
-        _addBrowserTabCategoryContextMenuItem = new ToolStripMenuItem("カテゴリ追加");
+        _addBrowserTabCategoryContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.category.add"));
         _addBrowserTabCategoryContextMenuItem.ShortcutKeyDisplayString = ResolveBrowserCommandShortcutHint(CommandIds.BrowserTabCategoryAdd);
         _addBrowserTabCategoryContextMenuItem.Click += (_, _) => ExecuteCommandFromUi(CommandIds.BrowserTabCategoryAdd, CommandScope.Browser, "BrowserTabCategoryContextMenu.Add");
-        _moveBrowserTabCategoryLeftContextMenuItem = new ToolStripMenuItem("左へ移動");
+        _moveBrowserTabCategoryLeftContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.category.moveLeft"));
         _moveBrowserTabCategoryLeftContextMenuItem.ShortcutKeyDisplayString = ResolveBrowserCommandShortcutHint(CommandIds.BrowserTabCategoryMoveLeft);
         _moveBrowserTabCategoryLeftContextMenuItem.Click += (_, _) => ExecuteCommandFromUi(CommandIds.BrowserTabCategoryMoveLeft, CommandScope.Browser, "BrowserTabCategoryContextMenu.MoveLeft", categoryId: _browserApplicationCoordinator.Workspace.ContextCategoryId);
-        _moveBrowserTabCategoryRightContextMenuItem = new ToolStripMenuItem("右へ移動");
+        _moveBrowserTabCategoryRightContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.category.moveRight"));
         _moveBrowserTabCategoryRightContextMenuItem.ShortcutKeyDisplayString = ResolveBrowserCommandShortcutHint(CommandIds.BrowserTabCategoryMoveRight);
         _moveBrowserTabCategoryRightContextMenuItem.Click += (_, _) => ExecuteCommandFromUi(CommandIds.BrowserTabCategoryMoveRight, CommandScope.Browser, "BrowserTabCategoryContextMenu.MoveRight", categoryId: _browserApplicationCoordinator.Workspace.ContextCategoryId);
-        _renameBrowserTabCategoryContextMenuItem = new ToolStripMenuItem("名前変更");
+        _renameBrowserTabCategoryContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.category.rename"));
         _renameBrowserTabCategoryContextMenuItem.Click += (_, _) => ExecuteCommandFromUi(CommandIds.BrowserTabCategoryRename, CommandScope.Browser, "BrowserTabCategoryContextMenu.Rename", categoryId: _browserApplicationCoordinator.Workspace.ContextCategoryId);
-        _deleteBrowserTabCategoryContextMenuItem = new ToolStripMenuItem("削除");
+        _deleteBrowserTabCategoryContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.category.delete"));
         _deleteBrowserTabCategoryContextMenuItem.Click += (_, _) => ExecuteCommandFromUi(CommandIds.BrowserTabCategoryDelete, CommandScope.Browser, "BrowserTabCategoryContextMenu.Delete", categoryId: _browserApplicationCoordinator.Workspace.ContextCategoryId);
-        _manageBrowserTabCategoriesContextMenuItem = new ToolStripMenuItem("カテゴリ管理...");
+        _manageBrowserTabCategoriesContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.category.manage"));
         _manageBrowserTabCategoriesContextMenuItem.Click += (_, _) => ExecuteCommandFromUi(CommandIds.BrowserTabCategoryManage, CommandScope.Browser, "BrowserTabCategoryContextMenu.Manage");
         _browserTabCategoryContextMenu.Items.AddRange(
         [
@@ -262,27 +560,27 @@ public partial class MainForm : Form
             }
             ExecuteBrowserTabContextCommand(CommandIds.BrowserTabReadOnlyToggle, "BrowserTabContextMenu.ReadOnly", contextTabIndex, contextTabId);
         };
-        _openBrowserTabFilterLockContextMenuItem = new ToolStripMenuItem("フィルタ...");
+        _openBrowserTabFilterLockContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.filter"));
         _openBrowserTabFilterLockContextMenuItem.Click += (_, _) =>
         {
             if (!TryActivateBrowserTabContextCommandTarget(out int contextTabIndex, out Guid contextTabId)) return;
             ExecuteBrowserTabContextCommand(CommandIds.BrowserFilter, "BrowserTabContextMenu.FilterFind", contextTabIndex, contextTabId);
         };
-        _clearBrowserTabFilterLockContextMenuItem = new ToolStripMenuItem("フィルタを解除");
+        _clearBrowserTabFilterLockContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.filter.clear"));
         _clearBrowserTabFilterLockContextMenuItem.Click += (_, _) =>
         {
             if (!TryActivateBrowserTabContextCommandTarget(out int contextTabIndex, out Guid contextTabId)) return;
             ExecuteBrowserTabContextCommand(CommandIds.BrowserFilterClear, "BrowserTabContextMenu.FilterClear", contextTabIndex, contextTabId);
         };
-        _createBrowserTabGroupContextMenuItem = new ToolStripMenuItem("グループを作成...");
+        _createBrowserTabGroupContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tabGroup.create"));
         _createBrowserTabGroupContextMenuItem.Click += (_, _) =>
         {
             ExecuteBrowserTabGroupContextCommand(
                 CommandIds.BrowserTabGroupCreate,
                 "BrowserTabContextMenu.GroupCreate");
         };
-        _addBrowserTabGroupContextMenuItem = new ToolStripMenuItem("グループへ移動");
-        _removeBrowserTabGroupContextMenuItem = new ToolStripMenuItem("グループから外す");
+        _addBrowserTabGroupContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tabGroup.moveTo"));
+        _removeBrowserTabGroupContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tabGroup.remove"));
         _removeBrowserTabGroupContextMenuItem.Click += (_, _) =>
         {
             ExecuteBrowserTabGroupContextCommand(
@@ -291,19 +589,19 @@ public partial class MainForm : Form
         };
         _saveCurrentWorkspaceSnapshotContextMenuItem = BrowserTabContextMenuPresenter.CreateWorkspaceSnapshotSaveItem(() =>
         {
-            if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, "Workspace Snapshot は設定で無効です。"))
+            if (GuardFeatureDisabled(FeatureId.WorkspaceSnapshot, UiText.Get("mainForm.status.workspaceSnapshotsDisabled"), "Workspace Snapshot は設定で無効です。"))
             {
                 return;
             }
             _ = SaveWorkspaceSnapshotFromDialog(this);
         });
-        _undoBrowserTabContextMenuItem = new ToolStripMenuItem("元に戻す");
+        _undoBrowserTabContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.undo"));
         _undoBrowserTabContextMenuItem.Click += (_, _) =>
             ExecuteCommandFromUi(CommandIds.EditUndo, CommandScope.Browser, "BrowserTabContextMenu.Undo");
-        _redoBrowserTabContextMenuItem = new ToolStripMenuItem("やり直し");
+        _redoBrowserTabContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.redo"));
         _redoBrowserTabContextMenuItem.Click += (_, _) =>
             ExecuteCommandFromUi(CommandIds.EditRedo, CommandScope.Browser, "BrowserTabContextMenu.Redo");
-        _closeBrowserTabContextMenuItem = new ToolStripMenuItem("このタブを閉じる");
+        _closeBrowserTabContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.close"));
         _closeBrowserTabContextMenuItem.Click += (_, _) =>
         {
             if (!TryActivateBrowserTabContextCommandTarget(out int contextTabIndex, out Guid contextTabId)) return;
@@ -313,7 +611,7 @@ public partial class MainForm : Form
                 contextTabIndex,
                 contextTabId);
         };
-        _closeRightBrowserTabsContextMenuItem = new ToolStripMenuItem("右側の全てのタブを閉じる");
+        _closeRightBrowserTabsContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.closeRight"));
         _closeRightBrowserTabsContextMenuItem.Click += (_, _) =>
         {
             if (!TryActivateBrowserTabContextCommandTarget(out int contextTabIndex, out Guid contextTabId)) return;
@@ -323,7 +621,7 @@ public partial class MainForm : Form
                 contextTabIndex,
                 contextTabId);
         };
-        _closeLeftBrowserTabsContextMenuItem = new ToolStripMenuItem("左側の全てのタブを閉じる");
+        _closeLeftBrowserTabsContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.closeLeft"));
         _closeLeftBrowserTabsContextMenuItem.Click += (_, _) =>
         {
             if (!TryActivateBrowserTabContextCommandTarget(out int contextTabIndex, out Guid contextTabId)) return;
@@ -333,7 +631,7 @@ public partial class MainForm : Form
                 contextTabIndex,
                 contextTabId);
         };
-        _closeOtherBrowserTabsContextMenuItem = new ToolStripMenuItem("このタブ以外を閉じる");
+        _closeOtherBrowserTabsContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tab.closeOthers"));
         _closeOtherBrowserTabsContextMenuItem.Click += (_, _) =>
         {
             if (!TryActivateBrowserTabContextCommandTarget(out int contextTabIndex, out Guid contextTabId)) return;
@@ -547,20 +845,49 @@ public partial class MainForm : Form
 
     private void BuildBrowserItemContextMenu(ContextMenuStrip menu, ListViewItem item, BrowserContextMenuTargetResolution targetResolution)
     {
+        using IDisposable buildTimer = BrowserResponseDiagnostics.Measure("context-item-build");
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out string serverRoot))
+        {
+            BuildUncServerRootItemContextMenu(menu, item, serverRoot);
+            return;
+        }
+
         var selection = targetResolution.Selection;
         bool isReadOnly = IsActiveBrowserTabReadOnly();
         bool isBusy = IsCurrentDirectoryBusy();
+        bool isUncServerRoot = NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _);
+        bool canQueueTransfer = _fileOperationApplicationCoordinator.CanAcceptTransferRequests;
         bool hasSelection = selection.Count > 0;
         string? itemPath = item.Tag as string;
         bool canUseItemPath = item.Text != ".." && !string.IsNullOrWhiteSpace(itemPath);
-        string? browserItemWorkingDirectory = canUseItemPath && itemPath != null ? GetBrowserItemWorkingDirectory(itemPath) : null;
-        IReadOnlyDictionary<string, bool> passivePathKinds = _browserApplicationCoordinator.GetPassivePathKinds(
-            canUseItemPath && itemPath != null ? new[] { itemPath } : null);
-        bool isDirectoryItem = canUseItemPath
-            && itemPath != null
-            && (passivePathKinds.TryGetValue(itemPath, out bool knownIsDirectory)
-                ? knownIsDirectory
-                : !selection.HasMarkedSelection && Directory.Exists(itemPath));
+        string? browserItemWorkingDirectory = null;
+        if (canUseItemPath && itemPath != null)
+        {
+            browserItemWorkingDirectory = GetBrowserItemWorkingDirectory(itemPath);
+        }
+        List<string>? passivePaths = null;
+        if (selection.Count > 0 || (canUseItemPath && itemPath != null))
+        {
+            passivePaths = new List<string>(selection.Count + 1);
+            passivePaths.AddRange(selection.FullPaths);
+            if (canUseItemPath && itemPath != null)
+            {
+                passivePaths.Add(itemPath);
+            }
+        }
+        IReadOnlyDictionary<string, bool> passivePathKinds = _browserApplicationCoordinator.GetPassivePathKinds(passivePaths);
+        bool isDirectoryItem = false;
+        if (canUseItemPath && itemPath != null)
+        {
+            if (passivePathKinds.TryGetValue(itemPath, out bool knownIsDirectory))
+            {
+                isDirectoryItem = knownIsDirectory;
+            }
+            else if (!isUncServerRoot && !selection.HasMarkedSelection)
+            {
+                isDirectoryItem = Directory.Exists(itemPath);
+            }
+        }
         BrowserOpenSelection openSelection = BrowserOpenSelectionResolver.Resolve(
             selection,
             item.Text,
@@ -583,20 +910,52 @@ public partial class MainForm : Form
             itemPath,
             passivePathKinds,
             allowFileSystemFallback: true);
-        var openItem = new ToolStripMenuItem("開く", null, (s, e) =>
+        var openItem = new ToolStripMenuItem(Services.UiText.Get("context.item.open"), null, (s, e) =>
             ExecuteCommandFromUi(CommandIds.BrowserExecute, CommandScope.Browser, "Browser.ContextMenu.Open", selection))
         {
             Enabled = !isBusy && BrowserOpenSelectionResolver.IsCommandEnabled(
                 CommandIds.BrowserExecute,
-                openSelection)
+                openSelection),
+            Tag = new BrowserContextMenuItemMetadata(
+                BrowserContextMenuItemRole.StandardMidFdOnly,
+                flatModeLabelOverride: Services.UiText.Get("context.flat.open"))
         };
         menu.Items.Add(openItem);
-        ViewerOpenRequest? playbackLockedRequest = canUseItemPath && !isDirectoryItem && itemPath != null
+        PlaylistMenuMode playlistMode = isUncServerRoot
+            ? PlaylistMenuMode.Hidden
+            : BrowserContextMenuCompositionPolicy.ClassifyPlaylistMenu(selection, passivePathKinds);
+        if (playlistMode == PlaylistMenuMode.DirectFilesOnly)
+        {
+            var addToPlaylistDirectItem = new ToolStripMenuItem(Services.UiText.Get("context.item.playlist.add"), null, (_, _) =>
+                RequestBrowserPlaylistAdd(selection, includeSubfolders: false))
+            {
+                Enabled = !isUncServerRoot && !isBusy && hasSelection && !isReadOnly
+            };
+            menu.Items.Add(addToPlaylistDirectItem);
+        }
+        else if (playlistMode == PlaylistMenuMode.WithFolderSubmenu)
+        {
+            var addToPlaylistItem = new ToolStripMenuItem(Services.UiText.Get("context.item.playlist.add"));
+            var addDirectItem = new ToolStripMenuItem(Services.UiText.Get("context.item.playlist.direct"), null, (_, _) =>
+                RequestBrowserPlaylistAdd(selection, includeSubfolders: false))
+            {
+                Enabled = !isUncServerRoot && !isBusy && hasSelection && !isReadOnly
+            };
+            var addRecursiveItem = new ToolStripMenuItem(Services.UiText.Get("context.item.playlist.recursive"), null, (_, _) =>
+                RequestBrowserPlaylistAdd(selection, includeSubfolders: true))
+            {
+                Enabled = !isUncServerRoot && !isBusy && hasSelection && !isReadOnly
+            };
+            addToPlaylistItem.DropDownItems.AddRange([addDirectItem, addRecursiveItem]);
+            addToPlaylistItem.Enabled = !isUncServerRoot && !isBusy && hasSelection && !isReadOnly;
+            menu.Items.Add(addToPlaylistItem);
+        }
+        ViewerOpenRequest? playbackLockedRequest = !isUncServerRoot && canUseItemPath && !isDirectoryItem && itemPath != null
             ? _viewerWorkflowApplicationCoordinator.CreatePlaybackLockedOpenRequest(itemPath)
             : null;
         if (playbackLockedRequest != null)
         {
-            var playbackLockedItem = new ToolStripMenuItem("再生モードで開く", null, (s, e) =>
+            var playbackLockedItem = new ToolStripMenuItem(Services.UiText.Get("context.item.openPlayback"), null, (s, e) =>
                 ExecuteCommandFromUi(
                     CommandIds.BrowserOpenPlaybackLocked,
                     CommandScope.Browser,
@@ -608,28 +967,52 @@ public partial class MainForm : Form
             };
             menu.Items.Add(playbackLockedItem);
         }
-        var openInNewTabItem = new ToolStripMenuItem("新しいタブで開く", null, (s, e) =>
-            ExecuteCommandFromUi(CommandIds.BrowserOpenInNewTab, CommandScope.Browser, "Browser.ContextMenu.OpenInNewTab", selection))
+        if (BrowserOpenSelectionResolver.IsCommandEnabled(CommandIds.BrowserOpenInNewTab, openSelection))
         {
-            Enabled = canOpenInNewTab
-        };
-        menu.Items.Add(openInNewTabItem);
-        var openDefaultItem = new ToolStripMenuItem("既定アプリで開く", null, (s, e) =>
-            ExecuteCommandFromUi(CommandIds.BrowserDefaultOpen, CommandScope.Browser, "Browser.ContextMenu.DefaultOpen", defaultOpenTarget))
+            var openInNewTabItem = new ToolStripMenuItem(Services.UiText.Get("context.item.openNewTab"), null, (s, e) =>
+                ExecuteCommandFromUi(CommandIds.BrowserOpenInNewTab, CommandScope.Browser, "Browser.ContextMenu.OpenInNewTab", selection))
+            {
+                Enabled = canOpenInNewTab
+            };
+            menu.Items.Add(openInNewTabItem);
+        }
+        bool isSingleNonMarkedItem = selection.Count == 1 && !selection.HasMarkedSelection;
+        if (!isUncServerRoot &&
+            canUseItemPath &&
+            BrowserOpenSelectionResolver.IsCommandEnabled(CommandIds.BrowserDefaultOpen, defaultOpenSelection))
         {
-            Enabled = !isBusy && BrowserOpenSelectionResolver.IsCommandEnabled(
-                CommandIds.BrowserDefaultOpen,
-                defaultOpenSelection)
-        };
-        menu.Items.Add(openDefaultItem);
-        var openWithItem = new ToolStripMenuItem("プログラムから開く...", null, (s, e) =>
-            ExecuteCommandFromUi(CommandIds.BrowserOpenWith, CommandScope.Browser, "Browser.ContextMenu.OpenWith", defaultOpenTarget))
+            var openDefaultItem = new ToolStripMenuItem(
+                Services.UiText.Get(isSingleNonMarkedItem ? "context.item.openDefault" : "context.item.openDefaultContextItem"),
+                null,
+                (s, e) => ExecuteCommandFromUi(CommandIds.BrowserDefaultOpen, CommandScope.Browser, "Browser.ContextMenu.DefaultOpen", defaultOpenTarget))
+            {
+                Enabled = !isBusy,
+                Tag = isSingleNonMarkedItem
+                    ? new BrowserContextMenuItemMetadata(
+                        BrowserContextMenuItemRole.ShellMergeCandidate,
+                        "open",
+                        flatModeLabelOverride: Services.UiText.Get("context.flat.openDefault"))
+                    : BrowserContextMenuItemMetadata.Default
+            };
+            menu.Items.Add(openDefaultItem);
+        }
+        if (!isUncServerRoot &&
+            canUseItemPath &&
+            BrowserOpenSelectionResolver.IsCommandEnabled(CommandIds.BrowserOpenWith, defaultOpenSelection))
         {
-            Enabled = !isBusy && BrowserOpenSelectionResolver.IsCommandEnabled(
-                CommandIds.BrowserOpenWith,
-                defaultOpenSelection)
-        };
-        menu.Items.Add(openWithItem);
+            var openWithItem = new ToolStripMenuItem(Services.UiText.Get("context.item.openWith"), null, (s, e) =>
+                ExecuteCommandFromUi(CommandIds.BrowserOpenWith, CommandScope.Browser, "Browser.ContextMenu.OpenWith", defaultOpenTarget))
+            {
+                Enabled = !isBusy,
+                Tag = isSingleNonMarkedItem
+                    ? new BrowserContextMenuItemMetadata(
+                        BrowserContextMenuItemRole.ShellMergeCandidate,
+                        "openas",
+                        flatModeLabelOverride: Services.UiText.Get("context.flat.openWith"))
+                    : BrowserContextMenuItemMetadata.Default
+            };
+            menu.Items.Add(openWithItem);
+        }
         IReadOnlyList<string> markedPaths = CaptureCurrentMarkedPathSnapshot();
         SelectionResult markedOpenTarget = markedPaths.Count > 0
             ? new SelectionResult(markedPaths, hasMarkedSelection: true)
@@ -638,162 +1021,295 @@ public partial class MainForm : Form
             markedOpenTarget,
             currentItemName: null,
             currentItemPath: null);
-        var openMarkedItem = new ToolStripMenuItem("マークしたファイルを既定アプリで開く", null, (s, e) =>
-            ExecuteBrowserItemContextCommand(
-                CommandIds.BrowserDefaultOpenMarked,
-                new CommandExecutionContext
-                {
-                    Scope = CommandScope.Browser,
-                    Source = "Browser.ContextMenu.DefaultOpenMarked",
-                    SelectionSnapshot = markedOpenTarget
-                }))
+        if (!isUncServerRoot &&
+            BrowserOpenSelectionResolver.IsCommandEnabled(CommandIds.BrowserDefaultOpenMarked, markedOpenSelection))
         {
-            Enabled = !isBusy && BrowserOpenSelectionResolver.IsCommandEnabled(
-                CommandIds.BrowserDefaultOpenMarked,
-                markedOpenSelection)
-        };
-        menu.Items.Add(openMarkedItem);
+            var openMarkedItem = new ToolStripMenuItem(Services.UiText.Get("context.item.openMarked"), null, (s, e) =>
+                ExecuteBrowserItemContextCommand(
+                    CommandIds.BrowserDefaultOpenMarked,
+                    new CommandExecutionContext
+                    {
+                        Scope = CommandScope.Browser,
+                        Source = "Browser.ContextMenu.DefaultOpenMarked",
+                        SelectionSnapshot = markedOpenTarget
+                    }))
+            {
+                Enabled = !isBusy
+            };
+            menu.Items.Add(openMarkedItem);
+        }
         menu.Items.Add(new ToolStripSeparator());
 
-        var sevenZipMenu = Create7ZipMenu(selection, passivePathKinds);
+        ToolStripMenuItem? sevenZipMenu = isUncServerRoot ? null : Create7ZipMenu(selection, passivePathKinds);
         if (sevenZipMenu != null)
         {
             menu.Items.Add(sevenZipMenu);
         }
 
-        var sendToMenu = new ToolStripMenuItem("送る(&N)");
-        PopulateSendToMenu(sendToMenu, selection);
+        var sendToMenu = new ToolStripMenuItem(Services.UiText.Get("context.item.sendTo"))
+        {
+            Tag = new BrowserContextMenuItemMetadata(
+                BrowserContextMenuItemRole.SendToContainer,
+                flatModeLabelOverride: Services.UiText.Get("context.flat.sendTo"))
+        };
+        if (!isUncServerRoot)
+        {
+            PopulateSendToMenu(sendToMenu, selection);
+        }
         if (sendToMenu.DropDownItems.Count == 0)
         {
             sendToMenu.Enabled = false;
-            sendToMenu.DropDownItems.Add(new ToolStripMenuItem("(項目なし)") { Enabled = false });
+            sendToMenu.DropDownItems.Add(new ToolStripMenuItem(Services.UiText.Get("context.sendTo.empty")) { Enabled = false });
         }
         menu.Items.Add(sendToMenu);
-        var explorerItem = new ToolStripMenuItem("エクスプローラーで表示", null, (s, e) =>
+        if (!isUncServerRoot && canUseItemPath)
         {
-            if (!canUseItemPath || itemPath == null)
+            var explorerItem = new ToolStripMenuItem(Services.UiText.Get("context.item.revealInExplorer"), null, (s, e) =>
             {
-                return;
-            }
-            ExecuteCommandFromUi(
-                CommandIds.BrowserRevealInExplorer,
-                CommandScope.Browser,
-                "BrowserContextMenu.Item.RevealInExplorer",
-                contextTargetPath: itemPath);
-        })
+                if (!canUseItemPath || itemPath == null)
+                {
+                    return;
+                }
+                ExecuteCommandFromUi(
+                    CommandIds.BrowserRevealInExplorer,
+                    CommandScope.Browser,
+                    "BrowserContextMenu.Item.RevealInExplorer",
+                    contextTargetPath: itemPath);
+            })
+            {
+                Enabled = !isBusy
+            };
+            menu.Items.Add(explorerItem);
+        }
+        if (!isUncServerRoot)
         {
-            Enabled = !isBusy && canUseItemPath
-        };
-        menu.Items.Add(explorerItem);
-        var shellItem = new ToolStripMenuItem("PowerShellをここで開く", null, (s, e) =>
-            ExecuteCommandFromUi(CommandIds.BrowserOpenShell, CommandScope.Browser, "BrowserContextMenu.Item.PowerShell"))
+            var shellItem = new ToolStripMenuItem(Services.UiText.Get("context.item.openPowerShellHere"), null, (s, e) =>
+                ExecuteCommandFromUi(CommandIds.BrowserOpenShell, CommandScope.Browser, "BrowserContextMenu.Item.PowerShell"))
+            {
+                Enabled = !isBusy
+            };
+            menu.Items.Add(shellItem);
+        }
+        if (!isUncServerRoot && !string.IsNullOrWhiteSpace(browserItemWorkingDirectory))
+        {
+            var commandPromptItem = new ToolStripMenuItem(Services.UiText.Get("context.item.openCommandPromptHere"), null, (s, e) =>
+            {
+                if (!canUseItemPath || itemPath == null)
+                {
+                    return;
+                }
+                string? workingDirectory = browserItemWorkingDirectory;
+                if (string.IsNullOrWhiteSpace(workingDirectory))
+                {
+                    return;
+                }
+                ExecuteCommandFromUi(
+                    CommandIds.BrowserOpenCommandPrompt,
+                    CommandScope.Browser,
+                    "BrowserContextMenu.Item.CommandPrompt",
+                    contextTargetPath: workingDirectory);
+            })
+            {
+                Enabled = !isBusy
+            };
+            menu.Items.Add(commandPromptItem);
+        }
+        if (hasSelection)
+        {
+            menu.Items.Add(new ToolStripSeparator());
+            var copyPathItem = new ToolStripMenuItem(Services.UiText.Get("context.item.copyPath"), null, (s, e) =>
+                RunWithBrowserContextMenuSelection(selection, () =>
+                    ExecuteCommandFromUi(CommandIds.BrowserCopyFullPath, CommandScope.Browser, "BrowserContextMenu.Item.CopyFullPath")))
+            {
+                Enabled = !isBusy && hasSelection
+            };
+            menu.Items.Add(copyPathItem);
+            if (!isUncServerRoot)
+            {
+                var cutItem = new ToolStripMenuItem(Services.UiText.Get("context.item.cut"), null, (s, e) =>
+                    ExecuteCommandFromUi(CommandIds.ClipboardCut, CommandScope.Browser, "BrowserContextMenu.Item.Cut", selection))
+                {
+                    Enabled = !isBusy && hasSelection && !isReadOnly,
+                    Tag = new BrowserContextMenuItemMetadata(
+                        BrowserContextMenuItemRole.ShellMergeCandidate,
+                        "cut",
+                        flatModeLabelOverride: Services.UiText.Get("context.flat.cut"))
+                };
+                menu.Items.Add(cutItem);
+                var copyItem = new ToolStripMenuItem(Services.UiText.Get("context.item.copyTo"), null, (s, e) =>
+                    RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileCopy, CommandScope.Browser, "BrowserContextMenu.Item.Copy", selection)))
+                {
+                    Enabled = (!isBusy || canQueueTransfer) && hasSelection
+                };
+                menu.Items.Add(copyItem);
+                var moveItem = new ToolStripMenuItem(Services.UiText.Get("context.item.moveTo"), null, (s, e) =>
+                    RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileMove, CommandScope.Browser, "BrowserContextMenu.Item.Move", selection)))
+                {
+                    Enabled = (!isBusy || canQueueTransfer) && hasSelection && !isReadOnly
+                };
+                menu.Items.Add(moveItem);
+                var registerTransferItem = new ToolStripMenuItem(Services.UiText.Get("context.item.transferQueue"), null, (s, e) =>
+                    RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileCopyRegister, CommandScope.Browser, "BrowserContextMenu.Item.TransferListAdd", selection)))
+                {
+                    Enabled = (!isBusy || canQueueTransfer) && hasSelection && !isReadOnly
+                };
+                menu.Items.Add(registerTransferItem);
+                var renameItem = new ToolStripMenuItem(Services.UiText.Get("context.item.rename"), null, (s, e) =>
+                    RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileRename, CommandScope.Browser, "BrowserContextMenu.Item.Rename", selection)))
+                {
+                    Enabled = !isBusy && hasSelection && !isReadOnly,
+                    Tag = new BrowserContextMenuItemMetadata(
+                        BrowserContextMenuItemRole.ShellMergeCandidate,
+                        "rename",
+                        flatModeLabelOverride: Services.UiText.Get("context.flat.rename"))
+                };
+                menu.Items.Add(renameItem);
+                var deleteItem = new ToolStripMenuItem(Services.UiText.Get("context.item.delete"), null, (s, e) =>
+                    RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileDelete, CommandScope.Browser, "BrowserContextMenu.Item.Delete", selection)))
+                {
+                    Enabled = !isBusy && hasSelection && !isReadOnly,
+                    Tag = new BrowserContextMenuItemMetadata(
+                        BrowserContextMenuItemRole.ShellMergeCandidate,
+                        "delete",
+                        flatModeLabelOverride: Services.UiText.Get("context.flat.delete"))
+                };
+                menu.Items.Add(deleteItem);
+                var attributeItem = new ToolStripMenuItem(Services.UiText.Get("context.item.attributes"), null, (s, e) =>
+                    ExecuteCommandFromUi(
+                        CommandIds.BrowserChangeAttributes,
+                        CommandScope.Browser,
+                        "BrowserContextMenu.Item.Attribute",
+                        selection))
+                {
+                    Enabled = !isBusy && hasSelection && !isReadOnly
+                };
+                menu.Items.Add(attributeItem);
+                if (canUseItemPath)
+                {
+                    var shortcutItem = new ToolStripMenuItem(Services.UiText.Get("context.item.createShortcut"), null, (s, e) =>
+                        RunWithBrowserContextMenuSelection(selection, () =>
+                            ExecuteCommandFromUi(CommandIds.BrowserCreateShortcut, CommandScope.Browser, "BrowserContextMenu.Item.CreateShortcut", selection)))
+                    {
+                        Enabled = !isBusy && hasSelection && !isReadOnly && canUseItemPath,
+                        Tag = new BrowserContextMenuItemMetadata(
+                            BrowserContextMenuItemRole.ShellMergeCandidate,
+                            "link",
+                            flatModeLabelOverride: Services.UiText.Get("context.flat.createShortcut"))
+                    };
+                    menu.Items.Add(shortcutItem);
+                }
+            }
+        }
+        if (!isUncServerRoot && isDirectoryItem)
+        {
+            var quickAccessItem = new ToolStripMenuItem(Services.UiText.Get("context.item.favorite.add"), null, (_, _) => AddSelectedBrowserItemToFavorites(canRegisterItem ? itemPath : null))
+            {
+                Enabled = canRegisterItem
+            };
+            menu.Items.Add(quickAccessItem);
+        }
+        if (!isUncServerRoot && selection.Count == 1)
+        {
+            menu.Items.Add(new ToolStripSeparator());
+            var propertiesItem = new ToolStripMenuItem(Services.UiText.Get("context.item.properties"), null, (s, e) => ExecuteCommandFromUi(CommandIds.BrowserProperties, CommandScope.Browser, "BrowserContextMenu.Item.Properties", selection))
+            {
+                Enabled = !isBusy && selection.Count == 1,
+                Tag = new BrowserContextMenuItemMetadata(
+                    BrowserContextMenuItemRole.ShellMergeCandidate,
+                    "properties",
+                    flatModeLabelOverride: Services.UiText.Get("context.flat.properties"))
+            };
+            menu.Items.Add(propertiesItem);
+        }
+    }
+
+    private void BuildUncServerRootItemContextMenu(ContextMenuStrip menu, ListViewItem item, string serverRoot)
+    {
+        bool isReadOnly = IsActiveBrowserTabReadOnly();
+        bool isBusy = IsCurrentDirectoryBusy();
+        string? itemPath = item.Tag as string;
+        bool hasShare = _browserApplicationCoordinator.TryResolveCurrentServerShareTarget(serverRoot, itemPath, out UncServerShareEntry share) &&
+            item.Text != "..";
+        SelectionResult shareSelection = hasShare
+            ? new SelectionResult([share.FullPath], hasMarkedSelection: false)
+            : SelectionResult.Empty;
+
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.item.open"), null, (_, _) =>
+            ExecuteCommandFromUi(CommandIds.BrowserExecute, CommandScope.Browser, "Browser.ContextMenu.Open", shareSelection))
+        {
+            Enabled = !isBusy && hasShare
+        });
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.item.openNewTab"), null, (_, _) =>
+            ExecuteCommandFromUi(CommandIds.BrowserOpenInNewTab, CommandScope.Browser, "Browser.ContextMenu.OpenInNewTab", shareSelection))
+        {
+            Enabled = !isBusy && hasShare
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.item.copyPath"), null, (_, _) =>
+            RunWithBrowserContextMenuSelection(shareSelection, () =>
+                ExecuteCommandFromUi(CommandIds.BrowserCopyFullPath, CommandScope.Browser, "BrowserContextMenu.Item.CopyFullPath", shareSelection)))
+        {
+            Enabled = !isBusy && hasShare
+        });
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.quickAccess"), null, (_, _) =>
+            AddSelectedBrowserItemToFavorites(hasShare ? share.FullPath : null))
+        {
+            Enabled = !isReadOnly && !isBusy && hasShare
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.reload"), null, (_, _) =>
+            ExecuteCommandFromUi(CommandIds.BrowserReload, CommandScope.Browser, "BrowserContextMenu.Item.Reload"))
         {
             Enabled = !isBusy
-        };
-        menu.Items.Add(shellItem);
-        var commandPromptItem = new ToolStripMenuItem("コマンドプロンプトで開く", null, (s, e) =>
-        {
-            if (!canUseItemPath || itemPath == null)
-            {
-                return;
-            }
-            string? workingDirectory = browserItemWorkingDirectory;
-            if (string.IsNullOrWhiteSpace(workingDirectory))
-            {
-                return;
-            }
-            ExecuteCommandFromUi(
-                CommandIds.BrowserOpenCommandPrompt,
-                CommandScope.Browser,
-                "BrowserContextMenu.Item.CommandPrompt",
-                contextTargetPath: workingDirectory);
-        })
-        {
-            Enabled = !isBusy && !string.IsNullOrWhiteSpace(browserItemWorkingDirectory)
-        };
-        menu.Items.Add(commandPromptItem);
-        menu.Items.Add(new ToolStripSeparator());
-        var copyPathItem = new ToolStripMenuItem("パスをコピー", null, (s, e) =>
-            RunWithBrowserContextMenuSelection(selection, () =>
-                ExecuteCommandFromUi(CommandIds.BrowserCopyFullPath, CommandScope.Browser, "BrowserContextMenu.Item.CopyFullPath")))
-        {
-            Enabled = !isBusy && hasSelection
-        };
-        menu.Items.Add(copyPathItem);
-        var cutItem = new ToolStripMenuItem("切り取り", null, (s, e) =>
-            ExecuteCommandFromUi(CommandIds.ClipboardCut, CommandScope.Browser, "BrowserContextMenu.Item.Cut", selection))
-        {
-            Enabled = !isBusy && hasSelection && !isReadOnly
-        };
-        menu.Items.Add(cutItem);
-        var copyItem = new ToolStripMenuItem("コピー", null, (s, e) =>
-            RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileCopy, CommandScope.Browser, "BrowserContextMenu.Item.Copy", selection)))
-        {
-            Enabled = !isBusy && hasSelection
-        };
-        menu.Items.Add(copyItem);
-        var moveItem = new ToolStripMenuItem("移動", null, (s, e) =>
-            RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileMove, CommandScope.Browser, "BrowserContextMenu.Item.Move", selection)))
-        {
-            Enabled = !isBusy && hasSelection && !isReadOnly
-        };
-        menu.Items.Add(moveItem);
-        var renameItem = new ToolStripMenuItem("リネーム", null, (s, e) =>
-            RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileRename, CommandScope.Browser, "BrowserContextMenu.Item.Rename", selection)))
-        {
-            Enabled = !isBusy && hasSelection && !isReadOnly
-        };
-        menu.Items.Add(renameItem);
-        var deleteItem = new ToolStripMenuItem("削除", null, (s, e) =>
-            RunWithBrowserContextMenuSelection(selection, () => ExecuteCommandFromUi(CommandIds.FileDelete, CommandScope.Browser, "BrowserContextMenu.Item.Delete", selection)))
-        {
-            Enabled = !isBusy && hasSelection && !isReadOnly
-        };
-        menu.Items.Add(deleteItem);
-        var attributeItem = new ToolStripMenuItem("属性/日時変更", null, (s, e) =>
-            ExecuteCommandFromUi(
-                CommandIds.BrowserChangeAttributes,
-                CommandScope.Browser,
-                "BrowserContextMenu.Item.Attribute",
-                selection))
-        {
-            Enabled = !isBusy && hasSelection && !isReadOnly
-        };
-        menu.Items.Add(attributeItem);
-        var quickAccessItem = new ToolStripMenuItem("QuickAccessへ登録", null, (_, _) => AddSelectedBrowserItemToFavorites(canRegisterItem ? itemPath : null))
-        {
-            Enabled = canRegisterItem
-        };
-        menu.Items.Add(quickAccessItem);
-        menu.Items.Add(new ToolStripSeparator());
-        var propertiesItem = new ToolStripMenuItem("プロパティ", null, (s, e) => ExecuteCommandFromUi(CommandIds.BrowserProperties, CommandScope.Browser, "BrowserContextMenu.Item.Properties", selection))
-        {
-            Enabled = !isBusy && selection.Count == 1
-        };
-        menu.Items.Add(propertiesItem);
+        });
     }
 
     private void BuildBrowserBlankContextMenu(ContextMenuStrip menu)
     {
         bool isReadOnly = IsActiveBrowserTabReadOnly();
         bool isBusy = IsCurrentDirectoryBusy();
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+        {
+            menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.favorite.add"), null, (_, _) => AddCurrentLocationToFavorites())
+            {
+                Enabled = !isReadOnly && !isBusy
+            });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.reload"), null, (_, _) =>
+                ExecuteCommandFromUi(CommandIds.BrowserReload, CommandScope.Browser, "BrowserContextMenu.Blank.Reload"))
+            {
+                Enabled = !isBusy
+            });
+            menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.copyPath"), null, (_, _) =>
+                ExecuteCommandFromUi(CommandIds.BrowserCopyCurrentPath, CommandScope.Browser, "BrowserContextMenu.Blank.CopyCurrentPath"))
+            {
+                Enabled = !isBusy
+            });
+            return;
+        }
+        bool isUncServerRoot = NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _);
         bool canCurrentPath = !string.IsNullOrWhiteSpace(_browserApplicationCoordinator.CurrentPath);
+        bool canFileOperations = canCurrentPath && !isUncServerRoot;
         bool canClipboardPaste = !isReadOnly && !isBusy && !_fileOperationApplicationCoordinator.IsClipboardBusy && (
-            canCurrentPath &&
+            canFileOperations &&
             (ShellClipboardService.HasFileDrop() ||
              ShellClipboardService.HasImage() ||
              ((_settingsCoordinator.Value.FileOperations?.ClipboardPasteTextAsFileEnabled ?? false) && ShellClipboardService.HasText())));
         bool canQuickAccess = !isReadOnly && !isBusy && canCurrentPath;
-        menu.Items.Add(new ToolStripMenuItem("貼り付け", null, (s, e) =>
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.paste"), null, (s, e) =>
             ExecuteCommandFromUi(CommandIds.ClipboardPaste, CommandScope.Browser, "BrowserContextMenu.Blank.Paste"))
         {
-            Enabled = canClipboardPaste
+            Enabled = canClipboardPaste,
+            Tag = new BrowserContextMenuItemMetadata(
+                BrowserContextMenuItemRole.ShellMergeCandidate,
+                "paste",
+                flatModeLabelOverride: Services.UiText.Get("context.flat.paste"))
         });
-        menu.Items.Add(new ToolStripMenuItem("新規フォルダ", null, (s, e) => ExecuteCommandFromUi(CommandIds.BrowserCreateDirectory, CommandScope.Browser, "BrowserContextMenu.Blank.CreateDirectory"))
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.newFolder"), null, (s, e) => ExecuteCommandFromUi(CommandIds.BrowserCreateDirectory, CommandScope.Browser, "BrowserContextMenu.Blank.CreateDirectory"))
         {
-            Enabled = canCurrentPath && !isReadOnly && !isBusy
+            Enabled = canFileOperations && !isReadOnly && !isBusy
         });
-        var createFileMenu = new ToolStripMenuItem("新規作成");
+        var createFileMenu = new ToolStripMenuItem(Services.UiText.Get("context.blank.new"));
         foreach (BrowserNewFileCreationMenuEntry entry in BrowserNewFileCreationMenuProjection.Build(
                      _settingsCoordinator.Value.FileOperations?.NewFileExtensions))
         {
@@ -805,13 +1321,13 @@ public partial class MainForm : Form
 
             if (entry.IsGenericFileNameEntry)
             {
-                createFileMenu.DropDownItems.Add(new ToolStripMenuItem(entry.Text, null, (s, e) =>
+                createFileMenu.DropDownItems.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.newFile"), null, (s, e) =>
                     ExecuteCommandFromUi(
                         CommandIds.BrowserCreateFile,
                         CommandScope.Browser,
                         "BrowserContextMenu.Blank.CreateFile.Generic"))
                 {
-                    Enabled = canCurrentPath && !isReadOnly && !isBusy
+                    Enabled = canFileOperations && !isReadOnly && !isBusy
                 });
                 continue;
             }
@@ -824,36 +1340,36 @@ public partial class MainForm : Form
                     $"BrowserContextMenu.Blank.CreateFile.Preset:{extension}",
                     fileExtension: extension))
             {
-                Enabled = canCurrentPath && !isReadOnly && !isBusy
+                Enabled = canFileOperations && !isReadOnly && !isBusy
             });
         }
         menu.Items.Add(createFileMenu);
-        menu.Items.Add(new ToolStripMenuItem("現在地をQuickAccessへ登録", null, (_, _) => AddCurrentLocationToFavorites())
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.favorite.add"), null, (_, _) => AddCurrentLocationToFavorites())
         {
             Enabled = canQuickAccess
         });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("再読込", null, (s, e) =>
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.reload"), null, (s, e) =>
             ExecuteCommandFromUi(CommandIds.BrowserReload, CommandScope.Browser, "BrowserContextMenu.Blank.Reload"))
         {
             Enabled = !isBusy
         });
-        menu.Items.Add(new ToolStripMenuItem("Explorerで開く", null, (s, e) =>
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.openExplorer"), null, (s, e) =>
             ExecuteCommandFromUi(CommandIds.BrowserOpenExplorer, CommandScope.Browser, "BrowserContextMenu.Blank.Explorer"))
         {
-            Enabled = canCurrentPath && !isBusy
+            Enabled = canFileOperations && !isBusy
         });
-        menu.Items.Add(new ToolStripMenuItem("PowerShellをここで開く", null, (s, e) =>
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.item.openPowerShellHere"), null, (s, e) =>
             ExecuteCommandFromUi(CommandIds.BrowserOpenShell, CommandScope.Browser, "BrowserContextMenu.Blank.PowerShell"))
         {
-            Enabled = canCurrentPath && !isBusy
+            Enabled = canFileOperations && !isBusy
         });
-        menu.Items.Add(new ToolStripMenuItem("コマンドプロンプトで開く", null, (s, e) =>
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.item.openCommandPromptHere"), null, (s, e) =>
             ExecuteCommandFromUi(CommandIds.BrowserOpenCommandPrompt, CommandScope.Browser, "BrowserContextMenu.Blank.CommandPrompt"))
         {
-            Enabled = canCurrentPath && !isBusy
+            Enabled = canFileOperations && !isBusy
         });
-        menu.Items.Add(new ToolStripMenuItem("現在のパスをコピー", null, (_, _) => ExecuteCommandFromUi(CommandIds.BrowserCopyCurrentPath, CommandScope.Browser, "BrowserContextMenu.Blank.CopyCurrentPath"))
+        menu.Items.Add(new ToolStripMenuItem(Services.UiText.Get("context.blank.copyPath"), null, (_, _) => ExecuteCommandFromUi(CommandIds.BrowserCopyCurrentPath, CommandScope.Browser, "BrowserContextMenu.Blank.CopyCurrentPath"))
         {
             Enabled = canCurrentPath && !isBusy
         });
@@ -861,43 +1377,148 @@ public partial class MainForm : Form
 
     private void PopulateSendToMenu(ToolStripMenuItem sendToMenu, SelectionResult selection)
     {
-        string sendToPath = Environment.GetFolderPath(Environment.SpecialFolder.SendTo);
-        if (!Directory.Exists(sendToPath)) return;
+        using BrowserResponseDiagnostics.OperationScope response = BrowserResponseDiagnostics.Begin(
+            "browser-sendto-populate",
+            "SendTo",
+            BrowserResponseDiagnostics.IsEnabled ? $"selectionCount={selection.Count}" : null);
+        _sendToMenuIconCache.RemoveExpiredEntries();
+        SendToMenuIconCacheStatistics initialCacheStatistics = _sendToMenuIconCache.Statistics;
+        string sendToPath;
+        using (BrowserResponseDiagnostics.Measure("sendto-resolve-folder"))
+        {
+            sendToPath = Environment.GetFolderPath(Environment.SpecialFolder.SendTo);
+        }
+        bool sendToDirectoryExists;
+        using (BrowserResponseDiagnostics.Measure("sendto-directory-exists"))
+        {
+            sendToDirectoryExists = Directory.Exists(sendToPath);
+        }
+        if (!sendToDirectoryExists)
+        {
+            _sendToMenuIconCache.Clear();
+            response.AddTag("result", "folder-missing");
+            return;
+        }
+
+        var displayedFiles = new List<string>();
+        int hiddenCount = 0;
+        int displayFilteredCount = 0;
+        int associatedIconCount = 0;
+        int bitmapCount = 0;
+        int menuImageCount = 0;
+        int iconFailureCount = 0;
         try
         {
-            var files = Directory.GetFiles(sendToPath);
+            string[] files;
+            using (BrowserResponseDiagnostics.Measure("sendto-enumerate"))
+            {
+                files = Directory.GetFiles(sendToPath);
+            }
             foreach (var file in files)
             {
-                var attr = File.GetAttributes(file);
-                if (attr.HasFlag(FileAttributes.Hidden)) continue;
-                string name = Path.GetFileNameWithoutExtension(file);
-                if (name.Contains("圧縮") || name.Contains("Pack"))
+                FileAttributes attr;
+                using (BrowserResponseDiagnostics.Measure("sendto-attributes"))
                 {
-                    // 標準の圧縮機能やサブメニューと混同・重複するのを防ぐため、送るメニューからは除外する
+                    attr = File.GetAttributes(file);
+                }
+                if (attr.HasFlag(FileAttributes.Hidden))
+                {
+                    hiddenCount++;
                     continue;
                 }
-                Image? iconImage = null;
+                string name;
+                bool displayFiltered;
+                using (BrowserResponseDiagnostics.Measure("sendto-display-filter"))
+                {
+                    name = Path.GetFileNameWithoutExtension(file);
+                    displayFiltered = name.Contains("圧縮") || name.Contains("Pack");
+                }
+                if (displayFiltered)
+                {
+                    // 標準の圧縮機能やサブメニューと混同・重複するのを防ぐため、送るメニューからは除外する
+                    displayFilteredCount++;
+                    continue;
+                }
+                displayedFiles.Add(file);
+                Bitmap? iconImage = null;
                 try
                 {
-                    using (var assocIcon = Icon.ExtractAssociatedIcon(file))
+                    iconImage = _sendToMenuIconCache.GetMenuImage(file, attr, () =>
                     {
-                        if (assocIcon != null)
+                        Icon? assocIcon;
+                        using (BrowserResponseDiagnostics.Measure("sendto-extract-associated-icon"))
                         {
-                            iconImage = assocIcon.ToBitmap();
+                            assocIcon = Icon.ExtractAssociatedIcon(file);
                         }
+                        using (assocIcon)
+                        {
+                            if (assocIcon is null)
+                            {
+                                return null;
+                            }
+
+                            associatedIconCount++;
+                            Bitmap bitmap;
+                            using (BrowserResponseDiagnostics.Measure("sendto-to-bitmap"))
+                            {
+                                bitmap = assocIcon.ToBitmap();
+                            }
+                            bitmapCount++;
+                            return bitmap;
+                        }
+                    });
+                    if (iconImage is not null)
+                    {
+                        menuImageCount++;
                     }
                 }
                 catch (Exception ex)
                 {
+                    iconFailureCount++;
                     LogService.Detail($"SendTo アイコン取得失敗 (安全に無視): {file}, {ex.Message}");
                 }
-                sendToMenu.DropDownItems.Add(CreateBrowserSendToMenuItem(name, iconImage, file, selection));
+
+                ToolStripMenuItem? menuItem = null;
+                try
+                {
+                    using (BrowserResponseDiagnostics.Measure("sendto-menu-item-build"))
+                    {
+                        menuItem = CreateBrowserSendToMenuItem(name, iconImage, file, selection);
+                        iconImage = null;
+                        sendToMenu.DropDownItems.Add(menuItem);
+                        menuItem = null;
+                    }
+                }
+                finally
+                {
+                    iconImage?.Dispose();
+                    menuItem?.Dispose();
+                }
+            }
+            _sendToMenuIconCache.RetainEntriesForDisplayedFiles(displayedFiles);
+            if (BrowserResponseDiagnostics.IsEnabled)
+            {
+                SendToMenuIconCacheStatistics finalCacheStatistics = _sendToMenuIconCache.Statistics;
+                response.AddTag("entryCount", files.Length.ToString());
+                response.AddTag("hiddenCount", hiddenCount.ToString());
+                response.AddTag("displayFilteredCount", displayFilteredCount.ToString());
+                response.AddTag("displayedCount", sendToMenu.DropDownItems.Count.ToString());
+                response.AddTag("associatedIconCount", associatedIconCount.ToString());
+                response.AddTag("bitmapCount", bitmapCount.ToString());
+                response.AddTag("menuImageCount", menuImageCount.ToString());
+                response.AddTag("iconFailureCount", iconFailureCount.ToString());
+                response.AddTag("cacheHits", (finalCacheStatistics.Hits - initialCacheStatistics.Hits).ToString());
+                response.AddTag("cacheMisses", (finalCacheStatistics.Misses - initialCacheStatistics.Misses).ToString());
+                response.AddTag(
+                    "cacheExtractionAttempts",
+                    (finalCacheStatistics.ExtractionAttempts - initialCacheStatistics.ExtractionAttempts).ToString());
             }
         }
         catch (Exception ex)
         {
+            response.AddTag("result", "enumeration-error");
             LogService.Error($"SendTo 列挙失敗: {ex.Message}");
-            var errorItem = new ToolStripMenuItem("(列挙失敗)");
+            var errorItem = new ToolStripMenuItem(Services.UiText.Get("context.sendTo.enumerationFailed"));
             errorItem.Enabled = false;
             sendToMenu.DropDownItems.Add(errorItem);
         }
@@ -908,7 +1529,62 @@ public partial class MainForm : Form
         Image? icon,
         string targetExeOrShortcut,
         SelectionResult selection) =>
-        new(name, icon, (_, _) => ExecuteSendTo(targetExeOrShortcut, selection));
+        new BrowserSendToMenuItem(name, icon, (_, _) => ExecuteSendTo(targetExeOrShortcut, selection));
+
+    private void DisposeBrowserMenuResources()
+    {
+        if (_browserMenuResourcesDisposed)
+        {
+            return;
+        }
+
+        _browserMenuResourcesDisposed = true;
+        if (_browserItemContextMenu != null)
+        {
+            _browserItemContextMenu.Close();
+            ClearAndDisposeMenuItems(_browserItemContextMenu);
+            _browserItemContextMenu.Dispose();
+            _browserItemContextMenu = null;
+        }
+        if (_browserBlankContextMenu != null)
+        {
+            _browserBlankContextMenu.Close();
+            ClearAndDisposeMenuItems(_browserBlankContextMenu);
+            _browserBlankContextMenu.Dispose();
+            _browserBlankContextMenu = null;
+        }
+
+        _sendToMenuIconCache.Dispose();
+    }
+
+    private sealed class BrowserSendToMenuItem : ToolStripMenuItem
+    {
+        private Image? _ownedImage;
+        private bool _imageDisposed;
+
+        internal BrowserSendToMenuItem(string text, Image? image, EventHandler onClick)
+            : base(text, image, onClick)
+        {
+            _ownedImage = image;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !_imageDisposed)
+            {
+                _imageDisposed = true;
+                Image? image = _ownedImage;
+                _ownedImage = null;
+                if (ReferenceEquals(Image, image))
+                {
+                    Image = null;
+                }
+                image?.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
 
     private void ExecuteSendTo(string targetExeOrShortcut, SelectionResult selection)
     {
@@ -926,6 +1602,19 @@ public partial class MainForm : Form
     {
         bool? overrideResult = _integrationSeam?.BrowserItemContextCommandOverride?.Invoke(commandId, context);
         return overrideResult ?? ExecuteCommandFromUi(commandId, context);
+    }
+
+    private void RequestBrowserPlaylistAdd(SelectionResult selection, bool includeSubfolders)
+    {
+        _ = ExecuteBrowserItemContextCommand(CommandIds.BrowserPlaylistAdd, new CommandExecutionContext
+        {
+            Scope = CommandScope.Browser,
+            Source = includeSubfolders
+                ? "Browser.ContextMenu.PlaylistAddRecursive"
+                : "Browser.ContextMenu.PlaylistAddDirect",
+            SelectionSnapshot = selection,
+            BrowserPlaylistAdd = new BrowserPlaylistAddCommandContext(selection, includeSubfolders)
+        });
     }
 
     private bool ApplySendTo(string? targetExeOrShortcut, SelectionResult? selection)
@@ -954,7 +1643,9 @@ public partial class MainForm : Form
         catch (Exception ex)
         {
             LogService.Error($"SendTo 実行失敗: {ex.Message}");
-            ShowStatusMessage($"送る操作に失敗しました: {ex.Message}");
+            ShowLocalizedStatusMessage(
+                UiText.Format("mainForm.status.sendToFailed", ex.Message),
+                $"送る操作に失敗しました: {ex.Message}");
             return false;
         }
     }
@@ -974,7 +1665,9 @@ public partial class MainForm : Form
             );
             if (result != DialogResult.Yes)
             {
-                ShowStatusMessage("外部ツールの起動をキャンセルしました。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("mainForm.status.externalToolLaunchCancelled"),
+                    "外部ツールの起動をキャンセルしました。");
                 return;
             }
         }
@@ -990,7 +1683,7 @@ public partial class MainForm : Form
     {
         using (var form = new Form())
         {
-            form.Text = "外部ツール起動確認";
+            form.Text = Services.UiText.Get("context.externalTool.confirm.title");
             form.FormBorderStyle = FormBorderStyle.FixedDialog;
             form.MaximizeBox = false;
             form.MinimizeBox = false;
@@ -1008,7 +1701,7 @@ public partial class MainForm : Form
 
             var btnYes = new Button
             {
-                Text = "はい(&Y)",
+                Text = Services.UiText.Get("common.yes") + "(&Y)",
                 DialogResult = DialogResult.Yes,
                 Location = new Point(210, 90),
                 Size = new Size(90, 30)
@@ -1016,7 +1709,7 @@ public partial class MainForm : Form
 
             var btnNo = new Button
             {
-                Text = "いいえ(&N)",
+                Text = Services.UiText.Get("common.no") + "(&N)",
                 DialogResult = DialogResult.No,
                 Location = new Point(310, 90),
                 Size = new Size(90, 30)

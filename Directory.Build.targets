@@ -1,0 +1,46 @@
+<Project>
+  <Target Name="ValidateMidFDGeneratedOutputLocations" BeforeTargets="PrepareForBuild;Publish">
+    <PropertyGroup>
+      <_MidFDRepositoryRoot>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)'))</_MidFDRepositoryRoot>
+      <_MidFDRepositoryRootWithSlash>$([MSBuild]::EnsureTrailingSlash('$(_MidFDRepositoryRoot)'))</_MidFDRepositoryRootWithSlash>
+      <_MidFDRepositoryRootUpper>$([System.String]::Copy('$(_MidFDRepositoryRootWithSlash)').ToUpperInvariant())</_MidFDRepositoryRootUpper>
+
+      <_MidFDOutDir Condition="'$(OutDir)' != ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(OutDir)'))</_MidFDOutDir>
+      <_MidFDOutDirWithSlash>$([MSBuild]::EnsureTrailingSlash('$(_MidFDOutDir)'))</_MidFDOutDirWithSlash>
+      <_MidFDOutDirUpper>$([System.String]::Copy('$(_MidFDOutDirWithSlash)').ToUpperInvariant())</_MidFDOutDirUpper>
+      <_MidFDOutDirStartsWithRepository>$([System.String]::Copy('$(_MidFDOutDirUpper)').StartsWith('$(_MidFDRepositoryRootUpper)'))</_MidFDOutDirStartsWithRepository>
+      <_MidFDOutDirHasBin>$([System.String]::Copy('$(_MidFDOutDirUpper)').Contains('\BIN\'))</_MidFDOutDirHasBin>
+      <_MidFDOutDirHasObj>$([System.String]::Copy('$(_MidFDOutDirUpper)').Contains('\OBJ\'))</_MidFDOutDirHasObj>
+      <_MidFDOutDirHasArtifacts>$([System.String]::Copy('$(_MidFDOutDirUpper)').Contains('\ARTIFACTS\'))</_MidFDOutDirHasArtifacts>
+      <_MidFDOutDirInRepository Condition="'$(_MidFDOutDirUpper)' == '$(_MidFDRepositoryRootUpper)' or '$(_MidFDOutDirStartsWithRepository)' == 'True'">true</_MidFDOutDirInRepository>
+      <_MidFDOutDirAllowed Condition="'$(_MidFDOutDirHasBin)' == 'True' or '$(_MidFDOutDirHasObj)' == 'True' or '$(_MidFDOutDirHasArtifacts)' == 'True'">true</_MidFDOutDirAllowed>
+
+      <_MidFDIntermediateDir Condition="'$(IntermediateOutputPath)' != ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)'))</_MidFDIntermediateDir>
+      <_MidFDIntermediateDirWithSlash>$([MSBuild]::EnsureTrailingSlash('$(_MidFDIntermediateDir)'))</_MidFDIntermediateDirWithSlash>
+      <_MidFDIntermediateDirUpper>$([System.String]::Copy('$(_MidFDIntermediateDirWithSlash)').ToUpperInvariant())</_MidFDIntermediateDirUpper>
+      <_MidFDIntermediateDirStartsWithRepository>$([System.String]::Copy('$(_MidFDIntermediateDirUpper)').StartsWith('$(_MidFDRepositoryRootUpper)'))</_MidFDIntermediateDirStartsWithRepository>
+      <_MidFDIntermediateDirHasBin>$([System.String]::Copy('$(_MidFDIntermediateDirUpper)').Contains('\BIN\'))</_MidFDIntermediateDirHasBin>
+      <_MidFDIntermediateDirHasObj>$([System.String]::Copy('$(_MidFDIntermediateDirUpper)').Contains('\OBJ\'))</_MidFDIntermediateDirHasObj>
+      <_MidFDIntermediateDirHasArtifacts>$([System.String]::Copy('$(_MidFDIntermediateDirUpper)').Contains('\ARTIFACTS\'))</_MidFDIntermediateDirHasArtifacts>
+      <_MidFDIntermediateDirInRepository Condition="'$(_MidFDIntermediateDirUpper)' == '$(_MidFDRepositoryRootUpper)' or '$(_MidFDIntermediateDirStartsWithRepository)' == 'True'">true</_MidFDIntermediateDirInRepository>
+      <_MidFDIntermediateDirAllowed Condition="'$(_MidFDIntermediateDirHasBin)' == 'True' or '$(_MidFDIntermediateDirHasObj)' == 'True' or '$(_MidFDIntermediateDirHasArtifacts)' == 'True'">true</_MidFDIntermediateDirAllowed>
+
+      <_MidFDPublishDir Condition="'$(PublishDir)' != ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)'))</_MidFDPublishDir>
+      <_MidFDPublishDirWithSlash>$([MSBuild]::EnsureTrailingSlash('$(_MidFDPublishDir)'))</_MidFDPublishDirWithSlash>
+      <_MidFDPublishDirUpper>$([System.String]::Copy('$(_MidFDPublishDirWithSlash)').ToUpperInvariant())</_MidFDPublishDirUpper>
+      <_MidFDPublishDirStartsWithRepository>$([System.String]::Copy('$(_MidFDPublishDirUpper)').StartsWith('$(_MidFDRepositoryRootUpper)'))</_MidFDPublishDirStartsWithRepository>
+      <_MidFDPublishDirHasBin>$([System.String]::Copy('$(_MidFDPublishDirUpper)').Contains('\BIN\'))</_MidFDPublishDirHasBin>
+      <_MidFDPublishDirHasObj>$([System.String]::Copy('$(_MidFDPublishDirUpper)').Contains('\OBJ\'))</_MidFDPublishDirHasObj>
+      <_MidFDPublishDirHasArtifacts>$([System.String]::Copy('$(_MidFDPublishDirUpper)').Contains('\ARTIFACTS\'))</_MidFDPublishDirHasArtifacts>
+      <_MidFDPublishDirInRepository Condition="'$(_MidFDPublishDirUpper)' == '$(_MidFDRepositoryRootUpper)' or '$(_MidFDPublishDirStartsWithRepository)' == 'True'">true</_MidFDPublishDirInRepository>
+      <_MidFDPublishDirAllowed Condition="'$(_MidFDPublishDirHasBin)' == 'True' or '$(_MidFDPublishDirHasObj)' == 'True' or '$(_MidFDPublishDirHasArtifacts)' == 'True'">true</_MidFDPublishDirAllowed>
+    </PropertyGroup>
+
+    <Error Condition="'$(_MidFDOutDirInRepository)' == 'true' and '$(_MidFDOutDirAllowed)' != 'true'"
+           Text="MidFD build output under the repository must be placed below bin, obj, or artifacts. Choose a safe output directory or one outside the repository. OutDir=$(OutDir)" />
+    <Error Condition="'$(_MidFDIntermediateDirInRepository)' == 'true' and '$(_MidFDIntermediateDirAllowed)' != 'true'"
+           Text="MidFD intermediate output under the repository must be placed below bin, obj, or artifacts. Choose a safe output directory or one outside the repository. IntermediateOutputPath=$(IntermediateOutputPath)" />
+    <Error Condition="'$(_MidFDPublishDirInRepository)' == 'true' and '$(_MidFDPublishDirAllowed)' != 'true'"
+           Text="MidFD publish output under the repository must be placed below bin, obj, or artifacts. Choose a safe output directory or one outside the repository. PublishDir=$(PublishDir)" />
+  </Target>
+</Project>

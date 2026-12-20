@@ -48,7 +48,7 @@ public sealed class SystemInformationDialog : Form
         var service = new SystemInformationService();
         _snapshot = service.CreateSnapshot();
 
-        Text = "情報";
+        Text = T("title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.Sizable;
         MinimizeBox = false;
@@ -84,7 +84,7 @@ public sealed class SystemInformationDialog : Form
 
         topPanel.Controls.Add(new Label
         {
-            Text = "ドライブ:",
+            Text = T("drive"),
             TextAlign = ContentAlignment.MiddleLeft,
             Dock = DockStyle.Fill
         }, 0, 0);
@@ -98,7 +98,7 @@ public sealed class SystemInformationDialog : Form
         _driveCombo.SelectedIndexChanged += (_, _) => UpdateDriveInformation();
         topPanel.Controls.Add(_driveCombo, 1, 0);
 
-        var summaryBox = CreateGroupBox("ドライブ概要");
+        var summaryBox = CreateGroupBox(T("drive_overview"));
         summaryBox.Margin = new Padding(0, 0, 0, 10);
         rootLayout.Controls.Add(summaryBox, 0, 1);
 
@@ -119,12 +119,12 @@ public sealed class SystemInformationDialog : Form
         summaryLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
         summaryBox.Controls.Add(summaryLayout);
 
-        _summaryDriveValueLabel = AddSummaryValue(summaryLayout, 0, "ドライブ");
-        _summaryCapacityValueLabel = AddSummaryValue(summaryLayout, 1, "容量");
-        _summaryUsedValueLabel = AddSummaryValue(summaryLayout, 2, "使用済み");
-        _summaryFreeValueLabel = AddSummaryValue(summaryLayout, 3, "空き");
-        _summaryUsageValueLabel = AddSummaryValue(summaryLayout, 4, "使用率");
-        _summaryMediaValueLabel = AddSummaryValue(summaryLayout, 5, "メディア");
+        _summaryDriveValueLabel = AddSummaryValue(summaryLayout, 0, T("drive"));
+        _summaryCapacityValueLabel = AddSummaryValue(summaryLayout, 1, T("capacity"));
+        _summaryUsedValueLabel = AddSummaryValue(summaryLayout, 2, T("used"));
+        _summaryFreeValueLabel = AddSummaryValue(summaryLayout, 3, T("free"));
+        _summaryUsageValueLabel = AddSummaryValue(summaryLayout, 4, T("usage"));
+        _summaryMediaValueLabel = AddSummaryValue(summaryLayout, 5, T("media"));
         var contentLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -181,18 +181,18 @@ public sealed class SystemInformationDialog : Form
          _memoryAvailableValueLabel,
          _memoryLoadValueLabel) = CreateInfoGroup(
             leftColumn,
-            "ハードウェア概要",
-            "CPU名",
-            "物理コア数",
-            "論理プロセッサ数",
-            "基準クロック",
+            T("hardware_overview"),
+            T("cpu_name"),
+            T("physical_cores"),
+            T("logical_processors"),
+            T("base_clock"),
             "GPU",
-            "GPUメモリ",
-            "GPUドライバ",
-            "メモリ総量",
-            "使用中メモリ",
-            "使用可能メモリ",
-            "メモリ使用率");
+            T("gpu_memory"),
+            T("gpu_driver"),
+            T("memory_total"),
+            T("memory_used"),
+            T("memory_available"),
+            T("memory_usage"));
 
         (_driveRootValueLabel,
          _volumeLabelValueLabel,
@@ -207,19 +207,19 @@ public sealed class SystemInformationDialog : Form
          _bytesPerSectorValueLabel,
          _bytesPerClusterValueLabel) = CreateInfoGroup(
             rightColumn,
-            "ドライブ詳細",
-            "ドライブルート",
-            "ボリュームラベル",
-            "種別",
-            "メディア",
-            "ファイルシステム",
-            "シリアル番号",
-            "全容量",
-            "使用容量",
-            "空き容量",
-            "使用率",
-            "セクタサイズ",
-            "クラスタサイズ");
+            T("drive_details"),
+            T("drive_root"),
+            T("volume_label"),
+            T("type"),
+            T("media"),
+            T("file_system"),
+            T("serial_number"),
+            T("total_capacity"),
+            T("used_capacity"),
+            T("free_capacity"),
+            T("usage"),
+            T("sector_size"),
+            T("cluster_size"));
 
         var bottomPanel = new TableLayoutPanel
         {
@@ -234,7 +234,7 @@ public sealed class SystemInformationDialog : Form
 
         var noteLabel = new Label
         {
-            Text = "一部情報とHDD/SSD判定は、この環境で安全に取得できる範囲のみ表示しています。",
+            Text = T("availability_note"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             AutoEllipsis = true
@@ -268,7 +268,7 @@ public sealed class SystemInformationDialog : Form
 
         if (_driveCombo.Items.Count == 0)
         {
-            _driveCombo.Items.Add(new DriveSelectionItem(string.Empty, "(ドライブなし)"));
+            _driveCombo.Items.Add(new DriveSelectionItem(string.Empty, T("no_drive")));
             _driveCombo.SelectedIndex = 0;
             UpdateDriveInformation();
             return;
@@ -319,7 +319,7 @@ public sealed class SystemInformationDialog : Form
         _memoryAvailableValueLabel.Text = FormatBytes(_snapshot.Memory.AvailablePhysicalBytes);
         _memoryLoadValueLabel.Text = _snapshot.Memory.MemoryLoadPercent.HasValue
             ? $"{_snapshot.Memory.MemoryLoadPercent.Value}%"
-            : "取得不可";
+            : T("unavailable");
     }
 
     private void UpdateDriveInformation()
@@ -355,8 +355,8 @@ public sealed class SystemInformationDialog : Form
         _usedCapacityValueLabel.Text = FormatBytes(drive.UsedBytes);
         _freeCapacityValueLabel.Text = FormatBytes(drive.FreeBytes);
         _usageRateValueLabel.Text = FormatUsagePercent(drive.UsedBytes, drive.TotalBytes);
-        _bytesPerSectorValueLabel.Text = drive.BytesPerSector.HasValue ? FormatBytes((ulong)drive.BytesPerSector.Value) : "取得不可";
-        _bytesPerClusterValueLabel.Text = drive.BytesPerCluster.HasValue ? FormatBytes((ulong)drive.BytesPerCluster.Value) : "取得不可";
+        _bytesPerSectorValueLabel.Text = drive.BytesPerSector.HasValue ? FormatBytes((ulong)drive.BytesPerSector.Value) : T("unavailable");
+        _bytesPerClusterValueLabel.Text = drive.BytesPerCluster.HasValue ? FormatBytes((ulong)drive.BytesPerCluster.Value) : T("unavailable");
 
     }
 
@@ -390,7 +390,7 @@ public sealed class SystemInformationDialog : Form
     {
         if (!value.HasValue)
         {
-            return "取得不可";
+            return T("unavailable");
         }
 
         return FormatBytes((ulong?)value.Value);
@@ -400,7 +400,7 @@ public sealed class SystemInformationDialog : Form
     {
         if (!value.HasValue)
         {
-            return "取得不可";
+            return T("unavailable");
         }
 
         return FormatHumanReadableBytes(value.Value);
@@ -430,7 +430,7 @@ public sealed class SystemInformationDialog : Form
     {
         if (!usedBytes.HasValue || !totalBytes.HasValue || totalBytes.Value <= 0)
         {
-            return "取得不可";
+            return T("unavailable");
         }
 
         double percent = usedBytes.Value * 100d / totalBytes.Value;
@@ -471,7 +471,7 @@ public sealed class SystemInformationDialog : Form
         int column,
         int row)
     {
-        GroupBox box = CreateGroupBox("システム概要");
+        GroupBox box = CreateGroupBox(T("system_overview"));
         box.Margin = new Padding(0, 0, 0, 8);
         box.AutoSize = true;
         box.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -496,21 +496,21 @@ public sealed class SystemInformationDialog : Form
         }
 
         // Row 0
-        AddInlineName(layout, "コンピュータ名", 0, 0);
+        AddInlineName(layout, T("computer_name"), 0, 0);
         Label computerName = AddInlineValue(layout, 1, 0);
-        AddInlineName(layout, "ユーザー名", 2, 0);
+        AddInlineName(layout, T("user_name"), 2, 0);
         Label userName = AddInlineValue(layout, 3, 0);
 
         // Row 1
-        AddInlineName(layout, "OS", 0, 1);
+        AddInlineName(layout, T("os"), 0, 1);
         Label windows = AddInlineValue(layout, 1, 1);
-        AddInlineName(layout, ".NETバージョン", 2, 1);
+        AddInlineName(layout, T("dotnet_version"), 2, 1);
         Label dotNetVersion = AddInlineValue(layout, 3, 1);
 
         // Row 2
-        AddInlineName(layout, "OSビット数", 0, 2);
+        AddInlineName(layout, T("os_architecture"), 0, 2);
         Label osArchitecture = AddInlineValue(layout, 1, 2);
-        AddInlineName(layout, "稼働時間", 2, 2);
+        AddInlineName(layout, T("uptime"), 2, 2);
         Label uptime = AddInlineValue(layout, 3, 2);
 
         box.Controls.Add(layout);
@@ -529,6 +529,8 @@ public sealed class SystemInformationDialog : Form
             Margin = new Padding(0, 1, 8, 1)
         }, column, row);
     }
+
+    private static string T(string key) => MidFD.Services.UiText.Get($"dialog.system_information.{key}");
 
     private static Label AddInlineValue(TableLayoutPanel parent, int column, int row)
     {

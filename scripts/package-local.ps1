@@ -7,6 +7,11 @@ param (
     [string]$Version = "dev-local",
 
     [switch]$SelfContained = $false,
+
+    [switch]$IncludeFull = $false,
+
+    [switch]$IncludeStandalone = $false,
+
     [string]$OutputDirectory = "artifacts/local-package"
 )
 
@@ -38,9 +43,12 @@ $null = New-Item -ItemType Directory -Path $tempRoot
 $null = New-Item -ItemType Directory -Path $outputRoot
 
 function Copy-PackageDocs {
-    param([string]$PublishDir)
+    param(
+        [string]$PublishDir,
+        [switch]$Standalone
+    )
 
-    foreach ($doc in @("README.md", "CHANGELOG.md", "LICENSE")) {
+    foreach ($doc in @("README.md", "documents.md", "documents_en.md", "CHANGELOG.md", "CHANGELOG_en.md", "LICENSE")) {
         $source = Join-Path $rootDir $doc
         if (Test-Path $source) {
             Copy-Item $source -Destination (Join-Path $PublishDir $doc) -Force
@@ -52,27 +60,30 @@ function Copy-PackageDocs {
         Copy-Item $userDocsSource -Destination (Join-Path $PublishDir "UserDocs") -Recurse -Force
     }
 
-    $readmeFirstSource = Join-Path $rootDir "packaging\runtime-guidance\README_FIRST.txt"
+    $readmeName = if ($Standalone) { "README_FIRST_MIDPLAYER.txt" } else { "README_FIRST.txt" }
+    $readmeFirstSource = Join-Path $rootDir "packaging\runtime-guidance\$readmeName"
     if (Test-Path $readmeFirstSource) {
-        Copy-Item $readmeFirstSource -Destination $PublishDir -Force
+        Copy-Item $readmeFirstSource -Destination (Join-Path $PublishDir "README_FIRST.txt") -Force
     }
 }
 
 foreach ($currentMode in $modes) {
     $modeLower = $currentMode.ToLowerInvariant()
     $publishDir = Join-Path $tempRoot $modeLower
+    $standalonePublishDir = Join-Path $tempRoot "standalone-$modeLower"
     $zipPath = Join-Path $outputRoot "MidFD-win-x64-$modeLower.zip"
 
     $selfContainedValue = if ($SelfContained) { "true" } else { "false" }
+    $includeFullValue = $IncludeFull.IsPresent.ToString().ToLowerInvariant()
 
     dotnet msbuild $csprojPath `
         -t:Restore `
         -m:1 `
-        -p:RestoreProjectReferences=false `
         -p:PlatformTarget=x64 `
         -p:RuntimeIdentifier=win-x64 `
         "-p:MidPlayerBuildRoot=$midPlayerBuildRoot" `
         "-p:MidFDBuildRoot=$midfdBuildRoot" `
+        "-p:MidPlayerIncludeFull=$includeFullValue" `
         -p:NuGetAudit=false
 
     if ($LASTEXITCODE -ne 0) {
@@ -92,6 +103,22 @@ foreach ($currentMode in $modes) {
         throw "Lite viewer restore failed for $currentMode package."
     }
 
+    if ($IncludeFull.IsPresent) {
+        foreach ($viewerProject in @((Join-Path $rootDir "src\MidPlayer\MidPlayer.Full.csproj"))) {
+            dotnet msbuild $viewerProject `
+                -t:Restore `
+                -m:1 `
+                -p:PlatformTarget=x64 `
+                -p:RuntimeIdentifier=win-x64 `
+                "-p:MidPlayerBuildRoot=$midPlayerBuildRoot" `
+                -p:MidPlayerIncludeFull=true `
+                -p:NuGetAudit=false
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "Full viewer restore failed for $currentMode package: $viewerProject"
+            }
+        }
+    }
 
     dotnet publish $csprojPath `
         -m:1 `
@@ -103,16 +130,16 @@ foreach ($currentMode in $modes) {
         -p:PlatformTarget=x64 `
         "-p:MidPlayerBuildRoot=$midPlayerBuildRoot" `
         "-p:MidFDBuildRoot=$midfdBuildRoot" `
+        "-p:MidPlayerIncludeFull=$includeFullValue" `
         /p:InformationalVersion=$Version
 
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet publish failed for $currentMode package."
     }
 
-
     Get-ChildItem $publishDir -Filter *.pdb -Recurse | Remove-Item -Force
     Copy-PackageDocs -PublishDir $publishDir
-    Assert-PackageContents -PackageRoot $publishDir
+    Assert-PackageContents -PackageRoot $publishDir -IncludeFull $IncludeFull.IsPresent
 
     $profileBootstrapPath = Join-Path $publishDir "storage-profile.json"
     if ($currentMode -eq "Installed") {
@@ -129,7 +156,7 @@ foreach ($currentMode in $modes) {
     $verifyRoot = Join-Path $tempRoot "verify-$modeLower"
     Expand-Archive -Path $zipPath -DestinationPath $verifyRoot
     Assert-RipgrepBundle -PackageRoot $verifyRoot
-    Assert-PackageContents -PackageRoot $verifyRoot
+    Assert-PackageContents -PackageRoot $verifyRoot -IncludeFull $IncludeFull.IsPresent
 
     if (-not (Test-Path (Join-Path $verifyRoot "MidFD.exe"))) {
         throw "Package verification failed for ${currentMode}: MidFD.exe is missing."
@@ -150,6 +177,54 @@ foreach ($currentMode in $modes) {
     }
 
     Write-Host "Created local $currentMode package: $zipPath"
+
+    if ($IncludeStandalone.IsPresent) {
+        foreach ($viewerProject in @(
+            (Join-Path $rootDir "src\MidPlayer\MidPlayer.Full.csproj"),
+            (Join-Path $rootDir "src\MidPlayer\MidPlayer.csproj")
+        )) {
+            dotnet msbuild $viewerProject `
+                -t:Restore `
+                -m:1 `
+                -p:RestoreProjectReferences=false `
+                -p:PlatformTarget=x64 `
+                -p:RuntimeIdentifier=win-x64 `
+                "-p:MidPlayerBuildRoot=$midPlayerBuildRoot" `
+                -p:MidPlayerIncludeFull=true `
+                -p:NuGetAudit=false
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "Standalone MidPlayer restore failed for $currentMode package: $viewerProject"
+            }
+        }
+
+        dotnet publish (Join-Path $rootDir "src\MidPlayer\MidPlayer.csproj") `
+            -m:1 `
+            -c $Configuration `
+            -r win-x64 `
+            --self-contained $selfContainedValue `
+            --no-restore `
+            -o $standalonePublishDir `
+            -p:PlatformTarget=x64 `
+            "-p:MidPlayerBuildRoot=$midPlayerBuildRoot" `
+            -p:MidPlayerIncludeFull=true `
+            /p:InformationalVersion=$Version
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "Standalone MidPlayer publish failed for $currentMode package."
+        }
+
+        Get-ChildItem $standalonePublishDir -Filter *.pdb -Recurse | Remove-Item -Force
+        Copy-PackageDocs -PublishDir $standalonePublishDir -Standalone
+        Assert-StandalonePackageContents -PackageRoot $standalonePublishDir
+
+        $standaloneZipPath = Join-Path $outputRoot "MidPlayer-win-x64-$modeLower.zip"
+        Compress-Archive -Path (Join-Path $standalonePublishDir "*") -DestinationPath $standaloneZipPath -Force
+        $verifyStandaloneRoot = Join-Path $tempRoot "verify-standalone-$modeLower"
+        Expand-Archive -Path $standaloneZipPath -DestinationPath $verifyStandaloneRoot
+        Assert-StandalonePackageContents -PackageRoot $verifyStandaloneRoot
+        Write-Host "Created local Standalone $currentMode package: $standaloneZipPath"
+    }
 }
 
 Write-Host "Local package generation completed. Output: $outputRoot"

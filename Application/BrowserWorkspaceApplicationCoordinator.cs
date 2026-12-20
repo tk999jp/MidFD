@@ -61,6 +61,83 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         return true;
     }
 
+    internal static Func<string, bool>? IsNetworkPathOverrideForTest { get; set; }
+    internal static Func<string, bool>? IsNetworkPathUnreachableOverrideForTest { get; set; }
+
+    private static bool IsKnownNetworkPath(string path) =>
+        IsNetworkPathOverrideForTest?.Invoke(path) ?? NetworkPathResolutionPolicy.IsNetworkPath(path);
+
+    private static bool IsUnreachableNetworkMark(string path)
+    {
+        if (!IsKnownNetworkPath(path))
+        {
+            return false;
+        }
+
+        if (IsNetworkPathUnreachableOverrideForTest is { } overrideProbe)
+        {
+            return overrideProbe(path);
+        }
+
+        ObjectProbeResult targetProbe = VerifiedFileSystemOperations.Probe(path);
+        if (targetProbe.Presence == ObjectPresence.Unknown)
+        {
+            return true;
+        }
+
+        if (NetworkPathResolutionPolicy.TryGetNetworkRoot(path, out string networkRoot) &&
+            !string.IsNullOrWhiteSpace(networkRoot))
+        {
+            ObjectProbeResult rootProbe = VerifiedFileSystemOperations.Probe(networkRoot);
+            if (rootProbe.Presence != ObjectPresence.Present)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool ActiveTabHasPendingOfflineMark(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        BrowserTabState? activeTab = Tabs.ActiveTab;
+        if (activeTab == null || activeTab.PendingOfflineMarkedPaths.Count == 0)
+        {
+            return false;
+        }
+
+        return activeTab.PendingOfflineMarkedPaths.Any(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool RemovePendingOfflineMarkFromActiveTab(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        BrowserTabState? activeTab = Tabs.ActiveTab;
+        if (activeTab == null)
+        {
+            return false;
+        }
+
+        int removedPending = activeTab.PendingOfflineMarkedPaths.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+        int removedValidated = activeTab.ValidatedMarkedPaths.RemoveAll(entry => string.Equals(entry.Path, path, StringComparison.OrdinalIgnoreCase));
+        int removedPendingValidation = activeTab.PendingMarkRestoreValidation.RemoveAll(entry => string.Equals(entry.Path, path, StringComparison.OrdinalIgnoreCase));
+        bool changed = removedPending > 0 || removedValidated > 0 || removedPendingValidation > 0;
+        if (changed)
+        {
+            activeTab.MarksDirty = true;
+        }
+        return changed;
+    }
+
     public int RemoveMarksFromTab(
         SessionSettings session,
         string categoryId,
@@ -77,9 +154,14 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         if (string.Equals(resolvedCategoryId, ActiveCategoryId, StringComparison.OrdinalIgnoreCase))
         {
             BrowserTabState? activeCategoryTab = Tabs.Tabs.FirstOrDefault(tab => tab.Id == tabId);
-            return activeCategoryTab == null
-                ? 0
-                : RemoveMarks(activeCategoryTab.MarkedPaths, pathSet);
+            if (activeCategoryTab == null)
+            {
+                return 0;
+            }
+            int removed = RemoveMarks(activeCategoryTab.MarkedPaths, pathSet);
+            removed += RemoveMarks(activeCategoryTab.PendingOfflineMarkedPaths, pathSet);
+            activeCategoryTab.ValidatedMarkedPaths.RemoveAll(entry => pathSet.Contains(entry.Path));
+            return removed;
         }
 
         BrowserTabRestoreCategoryState? categoryState = FindRestoreCategoryState(session, resolvedCategoryId);
@@ -152,6 +234,27 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         tabCount = categoryState?.OpenTabs?.Count ?? 0;
         return true;
     }
+
+    public bool IsTabIdLiveOutsideCategory(SessionSettings session, string categoryId, Guid tabId)
+    {
+        if (tabId == Guid.Empty || string.IsNullOrWhiteSpace(categoryId))
+        {
+            return false;
+        }
+
+        string normalizedCategoryId = NormalizeCategoryId(categoryId);
+        if (!string.Equals(ActiveCategoryId, normalizedCategoryId, StringComparison.OrdinalIgnoreCase)
+            && Tabs.Tabs.Any(tab => tab.Id == tabId))
+        {
+            return true;
+        }
+
+        BrowserTabRestoreSnapshot? snapshot = session.BrowserTabRestoreSnapshot;
+        return snapshot?.Categories?.Any(category =>
+            !string.Equals(category.Id, normalizedCategoryId, StringComparison.OrdinalIgnoreCase)
+            && category.OpenTabs?.Any(tab => tab.TabId == tabId) == true) == true;
+    }
+
     public int FindCategoryIndex(string? categoryId)
     {
         for (int index = 0; index < Categories.Categories.Count; index++)
@@ -171,6 +274,8 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     public bool RestoredBrowserTabsFromStore => _session.Workspace.RestoredBrowserTabsFromStore;
 
     public void SetQuickAccess(QuickAccessStore value) => _session.Workspace.QuickAccess = value.Clone();
+    public string? IsolatedQuickAccessFilePath => _session.Workspace.IsolatedQuickAccessFilePath;
+    public void SetIsolatedQuickAccessFilePath(string? value) => _session.Workspace.IsolatedQuickAccessFilePath = value;
     public void SetMarkSlots(MarkSlotStore value) => _session.Workspace.MarkSlots = value.Clone();
 
     public MarkSlotEntry GetMarkSlotSnapshot(int slotNumber)
@@ -224,7 +329,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     {
         if (_session.Workspace.SnapshotStorage == null)
         {
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -236,7 +341,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         if (_session.Workspace.SnapshotStorage == null)
         {
             state = null;
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -247,7 +352,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     {
         if (_session.Workspace.SnapshotStorage == null)
         {
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -264,7 +369,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         if (_session.Workspace.SnapshotStorage == null)
         {
             payloadJson = null;
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -287,7 +392,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             if (!WorkspaceSnapshotImportSafety.IsStringWithinBudget(metadata.Name) ||
                 !WorkspaceSnapshotImportSafety.IsStringWithinBudget(metadata.Summary))
             {
-                errorMessage = "エクスポートmetadataのNameまたはSummaryが上限（128 KiB）を超えています。";
+                errorMessage = UiText.Get("application.workspace.export_metadata_too_large");
                 return false;
             }
 
@@ -309,7 +414,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         WorkspaceSnapshotStorage? storage = _session.Workspace.SnapshotStorage;
         if (storage == null)
         {
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -351,7 +456,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         WorkspaceSnapshotStorage? storage = _session.Workspace.SnapshotStorage;
         if (storage == null)
         {
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -374,7 +479,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
                 {
                     if (!WorkspaceSnapshotImportSafety.TryDeserializeWorkspacePayload(payloadJson, out WorkspaceState? state, out string payloadError) || state == null)
                     {
-                        throw new InvalidDataException($"'{entry.Name}'のエクスポートに失敗しました: {payloadError}");
+                        throw new InvalidDataException(UiText.Format("application.workspace.export_item_failed", entry.Name, payloadError));
                     }
 
                     var exportFile = new WorkspaceSnapshotExportFile
@@ -396,7 +501,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
 
                 if (completedCount == 0)
                 {
-                    throw new InvalidOperationException("エクスポートするスナップショットがありません。");
+                    throw new InvalidOperationException(UiText.Get("application.workspace.no_snapshots_to_export"));
                 }
 
                 writer.WriteEndArray();
@@ -420,7 +525,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         WorkspaceSnapshotStorage? storage = _session.Workspace.SnapshotStorage;
         if (storage == null)
         {
-            errorMessage = "Workspace スナップショットの保存先を初期化できません。";
+            errorMessage = UiText.Get("application.workspace.snapshot_storage_unavailable");
             return false;
         }
 
@@ -906,10 +1011,10 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         }
 
         List<string> backHistory = (sessionTab.BackHistory ?? new List<string>())
-            .Where(static path => !string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
+            .Where(static path => NetworkPathResolutionPolicy.IsValidBrowserLocation(path) || NetworkPathResolutionPolicy.IsNetworkPath(path))
             .ToList();
         List<string> forwardHistory = (sessionTab.ForwardHistory ?? new List<string>())
-            .Where(static path => !string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
+            .Where(static path => NetworkPathResolutionPolicy.IsValidBrowserLocation(path) || NetworkPathResolutionPolicy.IsNetworkPath(path))
             .ToList();
         var lastVisitedByDrive = new Dictionary<char, string>();
         foreach ((string driveKey, string path) in sessionTab.LastVisitedPathByDrive ?? new Dictionary<string, string>())
@@ -921,7 +1026,10 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             lastVisitedByDrive[driveKey[0]] = path;
         }
 
-        List<MarkPathKind> validatedMarkedPaths = CreateValidatedMarkedPaths(sessionTab.MarkedPaths, out int skippedMarkCount);
+        List<MarkPathKind> validatedMarkedPaths = CreateValidatedMarkedPaths(
+            sessionTab.MarkedPaths,
+            out List<string> pendingOfflineMarks,
+            out int skippedMarkCount);
         List<string> markedPaths = validatedMarkedPaths.Select(static entry => entry.Path).ToList();
         var state = new BrowserTabState
         {
@@ -936,6 +1044,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             FilterUseRegex = sessionTab.FilterUseRegex,
             MarkedPaths = markedPaths,
             ValidatedMarkedPaths = validatedMarkedPaths,
+            PendingOfflineMarkedPaths = pendingOfflineMarks,
             PendingMarkRestoreValidation = new List<MarkPathKind>(validatedMarkedPaths),
             Navigation = new NavigationService.NavigationSnapshot
             {
@@ -956,9 +1065,16 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     private static List<MarkPathKind> CreateValidatedMarkedPaths(
         IEnumerable<string>? paths,
         out int skippedCount) =>
+        CreateValidatedMarkedPaths(paths, out _, out skippedCount);
+
+    private static List<MarkPathKind> CreateValidatedMarkedPaths(
+        IEnumerable<string>? paths,
+        out List<string> pendingOfflinePaths,
+        out int skippedCount) =>
         CreateValidatedMarkedPaths(
             paths,
             validationContext: null,
+            out pendingOfflinePaths,
             out skippedCount,
             out _,
             out _,
@@ -973,6 +1089,35 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     private static List<MarkPathKind> CreateValidatedMarkedPaths(
         IEnumerable<string>? paths,
         BrowserMarkRestoreValidationContext? validationContext,
+        out int skippedCount,
+        out int snapshotHitCount,
+        out int fallbackValidationCount,
+        out int fallbackFileProbeCount,
+        out int fallbackDirectoryProbeCount,
+        out int parentBatchGroupCount,
+        out int parentBatchPathCount,
+        out int parentBatchHitCount,
+        out int parentBatchMissCount,
+        out int parentBatchFailureCount) =>
+        CreateValidatedMarkedPaths(
+            paths,
+            validationContext,
+            out _,
+            out skippedCount,
+            out snapshotHitCount,
+            out fallbackValidationCount,
+            out fallbackFileProbeCount,
+            out fallbackDirectoryProbeCount,
+            out parentBatchGroupCount,
+            out parentBatchPathCount,
+            out parentBatchHitCount,
+            out parentBatchMissCount,
+            out parentBatchFailureCount);
+
+    private static List<MarkPathKind> CreateValidatedMarkedPaths(
+        IEnumerable<string>? paths,
+        BrowserMarkRestoreValidationContext? validationContext,
+        out List<string> pendingOfflinePaths,
         out int skippedCount,
         out int snapshotHitCount,
         out int fallbackValidationCount,
@@ -1004,11 +1149,19 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             }
         }
 
+        var forcedOfflinePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string? path in paths ?? Enumerable.Empty<string>())
         {
             if (string.IsNullOrWhiteSpace(path))
             {
                 skipped++;
+                continue;
+            }
+
+            if (IsNetworkPathUnreachableOverrideForTest != null && IsUnreachableNetworkMark(path))
+            {
+                forcedOfflinePaths.Add(path);
+                pendingPaths.Add(path);
                 continue;
             }
 
@@ -1024,15 +1177,35 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             pendingPaths.Add(path);
         }
 
+        List<string> pathsToValidate = forcedOfflinePaths.Count == 0
+            ? pendingPaths
+            : pendingPaths.Where(p => !forcedOfflinePaths.Contains(p)).ToList();
         MarkPathValidationResult validation = MarkPathValidationService.Validate(
-            pendingPaths,
+            pathsToValidate,
             validationContext?.ParentEnumeration);
+        var existingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (MarkPathKind markKind in validation.ExistingPaths)
         {
+            existingSet.Add(markKind.Path);
             AddValidatedPath(markKind.Path, markKind.IsDirectory, exists: true);
         }
 
-        skippedCount = skipped + validation.SkippedCount;
+        // Keep unreachable network marks separate from verified operational marks (never assume IsDirectory=false).
+        pendingOfflinePaths = new List<string>();
+        var pendingSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string pendingPath in pendingPaths)
+        {
+            if (existingSet.Contains(pendingPath))
+            {
+                continue;
+            }
+            if (IsUnreachableNetworkMark(pendingPath) && pendingSeen.Add(pendingPath))
+            {
+                pendingOfflinePaths.Add(pendingPath);
+            }
+        }
+
+        skippedCount = skipped + Math.Max(0, validation.SkippedCount - pendingOfflinePaths.Count);
         snapshotHitCount = snapshotHits;
         fallbackValidationCount = validation.Metrics.IndividualFallbackValidations;
         fallbackFileProbeCount = validation.Metrics.IndividualFileProbes;
@@ -1071,11 +1244,11 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         bool sortAscending)
     {
         string initialPath = currentPath ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(initialPath) || !Directory.Exists(initialPath))
+        if (!NetworkPathResolutionPolicy.IsValidBrowserLocation(initialPath))
         {
             initialPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         }
-        if (string.IsNullOrWhiteSpace(initialPath) || !Directory.Exists(initialPath))
+        if (!NetworkPathResolutionPolicy.IsValidBrowserLocation(initialPath))
         {
             initialPath = AppContext.BaseDirectory;
         }
@@ -1119,7 +1292,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         newState.FilterPattern = string.Empty;
         newState.FilterUseRegex = false;
         newState.MarkedPaths = new List<string>();
-        if (!string.IsNullOrWhiteSpace(initialPath) && Directory.Exists(initialPath))
+        if (NetworkPathResolutionPolicy.IsValidBrowserLocation(initialPath))
         {
             newState.CurrentPath = initialPath;
             newState.Navigation = new NavigationService.NavigationSnapshot
@@ -1376,6 +1549,207 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         return true;
     }
 
+    public BrowserTabCrossCategoryMoveTransition MoveTabAcrossCategories(
+        string sourceCategoryId,
+        string destinationCategoryId,
+        Guid tabId,
+        int destinationIndex,
+        SessionSettings session,
+        int maxTabCount,
+        BrowserTabState? sourceFallbackTab)
+    {
+        if (string.IsNullOrWhiteSpace(sourceCategoryId)
+            || string.IsNullOrWhiteSpace(destinationCategoryId)
+            || tabId == Guid.Empty
+            || string.Equals(sourceCategoryId, destinationCategoryId, StringComparison.OrdinalIgnoreCase)
+            || FindCategory(sourceCategoryId) is not { } sourceDefinition
+            || FindCategory(destinationCategoryId) is not { } destinationDefinition
+            || !string.Equals(sourceDefinition.Id, sourceCategoryId, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(destinationDefinition.Id, destinationCategoryId, StringComparison.OrdinalIgnoreCase))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_categories_missing"));
+        }
+
+        BrowserTabRestoreSnapshot snapshot = EnsureRestoreSnapshot(session);
+        string activeCategoryId = ActiveCategoryId;
+        bool sourceIsActive = string.Equals(sourceDefinition.Id, activeCategoryId, StringComparison.OrdinalIgnoreCase);
+        bool destinationIsActive = string.Equals(destinationDefinition.Id, activeCategoryId, StringComparison.OrdinalIgnoreCase);
+        BrowserTabRestoreCategoryState? sourceStored = sourceIsActive
+            ? null
+            : snapshot.Categories.SingleOrDefault(category =>
+                string.Equals(category.Id, sourceDefinition.Id, StringComparison.OrdinalIgnoreCase));
+        BrowserTabRestoreCategoryState? destinationStored = destinationIsActive
+            ? null
+            : snapshot.Categories.SingleOrDefault(category =>
+                string.Equals(category.Id, destinationDefinition.Id, StringComparison.OrdinalIgnoreCase));
+        if ((!sourceIsActive && sourceStored == null) || (!destinationIsActive && destinationStored == null))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_category_workspace_unavailable"));
+        }
+
+        List<BrowserTabState> activeTabs = Tabs.Tabs.ToList();
+        List<BrowserTabSessionState> sourceStoredTabs = sourceStored?.OpenTabs.Select(static tab => tab.Clone()).ToList() ?? [];
+        List<BrowserTabSessionState> destinationStoredTabs = destinationStored?.OpenTabs.Select(static tab => tab.Clone()).ToList() ?? [];
+        int sourceIndex = sourceIsActive
+            ? activeTabs.FindIndex(tab => tab.Id == tabId)
+            : sourceStoredTabs.FindIndex(tab => tab.TabId == tabId);
+        int sourceMatches = sourceIsActive
+            ? activeTabs.Count(tab => tab.Id == tabId)
+            : sourceStoredTabs.Count(tab => tab.TabId == tabId);
+        int destinationCount = destinationIsActive ? activeTabs.Count : destinationStoredTabs.Count;
+        if (sourceIndex < 0 || sourceMatches != 1)
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_tab_not_unique"));
+        }
+        if (destinationCount >= Math.Clamp(maxTabCount, 1, BrowserTabSettings.SafetyMaxTabsPerCategory))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_tab_limit_reached"));
+        }
+        if (destinationIndex < 0 || destinationIndex > destinationCount)
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_target_position_unavailable"));
+        }
+
+        int globalMatches = 0;
+        string? foundCategoryId = null;
+        foreach (BrowserTabCategoryDefinition category in Categories.Categories)
+        {
+            IEnumerable<Guid> ids = string.Equals(category.Id, activeCategoryId, StringComparison.OrdinalIgnoreCase)
+                ? activeTabs.Select(static tab => tab.Id)
+                : snapshot.Categories.FirstOrDefault(state =>
+                        string.Equals(state.Id, category.Id, StringComparison.OrdinalIgnoreCase))?
+                    .OpenTabs.Select(static tab => tab.TabId) ?? Enumerable.Empty<Guid>();
+            foreach (Guid id in ids)
+            {
+                if (id != tabId) continue;
+                globalMatches++;
+                foundCategoryId = category.Id;
+            }
+        }
+        if (globalMatches != 1 || !string.Equals(foundCategoryId, sourceDefinition.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_tab_id_not_unique"));
+        }
+
+        BrowserTabState? sourceActiveTab = sourceIsActive ? activeTabs[sourceIndex] : null;
+        BrowserTabSessionState movedSessionState = sourceIsActive
+            ? CreateSessionState(sourceActiveTab!.Clone())
+            : sourceStoredTabs[sourceIndex].Clone();
+        BrowserTabState? destinationRuntimeTab = null;
+        if (destinationIsActive)
+        {
+            BrowserTabRestoreResult restored = RestoreTab(movedSessionState);
+            if (!restored.Applied
+                || restored.State == null
+                || restored.State.Id != tabId
+                || !string.Equals(restored.State.CurrentPath, movedSessionState.CurrentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_tab_restore_unsafe"));
+            }
+            destinationRuntimeTab = restored.State;
+        }
+
+        Guid? activeSourceTabId = sourceIsActive ? Tabs.ActiveTab?.Id : null;
+        Guid? contextSourceTabId = sourceIsActive && Tabs.ContextTabIndex >= 0 && Tabs.ContextTabIndex < activeTabs.Count
+            ? activeTabs[Tabs.ContextTabIndex].Id
+            : null;
+        bool movingActiveTab = sourceIsActive && activeSourceTabId == tabId;
+        if (sourceIsActive)
+        {
+            if (movingActiveTab && activeTabs.Count == 1
+                && (sourceFallbackTab == null || sourceFallbackTab.Id == Guid.Empty || sourceFallbackTab.Id == tabId))
+            {
+                return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_initial_tab_unavailable"));
+            }
+            if (movingActiveTab && activeTabs.Count > 1
+                && (sourceFallbackTab == null || activeTabs.All(tab => tab.Id != sourceFallbackTab.Id) || sourceFallbackTab.Id == tabId))
+            {
+                return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_active_target_unavailable"));
+            }
+            if (!movingActiveTab && activeTabs.Count == 1)
+            {
+                return BrowserTabCrossCategoryMoveTransition.NotApplied(UiText.Get("application.workspace.move_source_view_unavailable"));
+            }
+        }
+
+        int sourceActiveIndexBefore = sourceStored?.ActiveTabIndex ?? 0;
+        Guid? storedSourceActiveTabId = sourceStored != null
+            && sourceActiveIndexBefore >= 0
+            && sourceActiveIndexBefore < sourceStoredTabs.Count
+                ? sourceStoredTabs[sourceActiveIndexBefore].TabId
+                : null;
+        Guid? storedDestinationActiveTabId = destinationStored != null
+            && destinationStored.ActiveTabIndex >= 0
+            && destinationStored.ActiveTabIndex < destinationStoredTabs.Count
+                ? destinationStoredTabs[destinationStored.ActiveTabIndex].TabId
+                : null;
+        Guid? activeDestinationTabId = destinationIsActive ? Tabs.ActiveTab?.Id : storedDestinationActiveTabId;
+        Guid? contextDestinationTabId = destinationIsActive && Tabs.ContextTabIndex >= 0 && Tabs.ContextTabIndex < activeTabs.Count
+            ? activeTabs[Tabs.ContextTabIndex].Id
+            : null;
+
+        if (sourceIsActive)
+        {
+            Tabs.RemoveAt(sourceIndex);
+            if (movingActiveTab && Tabs.Count == 0)
+            {
+                Tabs.Add(sourceFallbackTab!.Clone());
+            }
+            Guid? nextSourceActiveId = movingActiveTab ? sourceFallbackTab?.Id : activeSourceTabId;
+            int nextActiveIndex = nextSourceActiveId is { } sourceActiveId
+                ? Tabs.Tabs.ToList().FindIndex(tab => tab.Id == sourceActiveId)
+                : -1;
+            Tabs.ActiveTabIndex = nextActiveIndex >= 0 ? nextActiveIndex : Math.Clamp(sourceIndex - 1, 0, Math.Max(0, Tabs.Count - 1));
+            Tabs.ContextTabIndex = contextSourceTabId is { } contextId
+                ? Tabs.Tabs.ToList().FindIndex(tab => tab.Id == contextId)
+                : -1;
+        }
+        else
+        {
+            sourceStoredTabs.RemoveAt(sourceIndex);
+            sourceStored!.OpenTabs = sourceStoredTabs;
+            sourceStored.ActiveTabIndex = storedSourceActiveTabId is { } sourceStoredActiveId
+                && sourceStoredActiveId != tabId
+                    ? sourceStoredTabs.FindIndex(tab => tab.TabId == sourceStoredActiveId)
+                    : Math.Clamp(sourceIndex > 0 ? sourceIndex - 1 : 0, 0, Math.Max(0, sourceStoredTabs.Count - 1));
+            if (sourceStoredTabs.Count == 0) sourceStored.ActiveTabIndex = 0;
+            UpdateCategorySessionState(session, sourceStored);
+        }
+
+        if (destinationIsActive)
+        {
+            Tabs.Insert(destinationIndex, destinationRuntimeTab!);
+            int activeIndex = activeDestinationTabId is { } destinationActiveId
+                ? Tabs.Tabs.ToList().FindIndex(tab => tab.Id == destinationActiveId)
+                : -1;
+            Tabs.ActiveTabIndex = activeIndex >= 0 ? activeIndex : destinationIndex;
+            Tabs.ContextTabIndex = contextDestinationTabId is { } destinationContextId
+                ? Tabs.Tabs.ToList().FindIndex(tab => tab.Id == destinationContextId)
+                : -1;
+        }
+        else
+        {
+            destinationStoredTabs.Insert(destinationIndex, movedSessionState);
+            destinationStored!.OpenTabs = destinationStoredTabs;
+            destinationStored.ActiveTabIndex = storedDestinationActiveTabId is { } destinationStoredActiveId
+                ? destinationStoredTabs.FindIndex(tab => tab.TabId == destinationStoredActiveId)
+                : destinationIndex;
+            UpdateCategorySessionState(session, destinationStored);
+        }
+
+        return new BrowserTabCrossCategoryMoveTransition(
+            Applied: true,
+            FailureReason: string.Empty,
+            SourceCategoryId: sourceDefinition.Id,
+            DestinationCategoryId: destinationDefinition.Id,
+            TabId: tabId,
+            SourceWasActive: sourceIsActive,
+            DestinationWasActive: destinationIsActive,
+            MovedActiveTab: movingActiveTab,
+            ActiveTabIndex: Tabs.ActiveTabIndex,
+            FallbackTabId: movingActiveTab ? sourceFallbackTab?.Id : null);
+    }
+
     private static int ResolveTabInsertionIndex(int fromIndex, int anchorIndex, bool insertAfter)
     {
         int insertionIndex = anchorIndex + (insertAfter ? 1 : 0);
@@ -1552,11 +1926,16 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         int parentBatchHitCount = 0;
         int parentBatchMissCount = 0;
         int parentBatchFailureCount = 0;
+        List<string> candidateMarks = state.PendingOfflineMarkedPaths.Count == 0
+            ? state.MarkedPaths
+            : state.MarkedPaths.Concat(state.PendingOfflineMarkedPaths).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        List<string> remainingPendingOffline = state.PendingOfflineMarkedPaths.ToList();
         if (validationContext?.SnapshotPathKindsAreFresh == true)
         {
             restoredMarkKinds = CreateValidatedMarkedPaths(
-                state.MarkedPaths,
+                candidateMarks,
                 validationContext,
+                out remainingPendingOffline,
                 out skippedMarkCount,
                 out snapshotHitCount,
                 out fallbackValidationCount,
@@ -1576,8 +1955,9 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         else
         {
             restoredMarkKinds = CreateValidatedMarkedPaths(
-                state.MarkedPaths,
+                candidateMarks,
                 validationContext,
+                out remainingPendingOffline,
                 out skippedMarkCount,
                 out snapshotHitCount,
                 out fallbackValidationCount,
@@ -1593,6 +1973,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         _session.Selection.RestoreSelectionWithKnownKinds(restoredMarkKinds);
         state.MarkedPaths = restoredMarks;
         state.ValidatedMarkedPaths = restoredMarkKinds;
+        state.PendingOfflineMarkedPaths = remainingPendingOffline;
         state.PendingMarkRestoreValidation.Clear();
         return new BrowserTabActivationTransition(
             true,
@@ -1680,6 +2061,12 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         foreach (BrowserTabState tab in Tabs.Tabs)
         {
             clearedCount += ClearMarkPaths(tab.MarkedPaths, ref changed);
+            clearedCount += ClearMarkPaths(tab.PendingOfflineMarkedPaths, ref changed);
+            if (tab.ValidatedMarkedPaths.Count > 0)
+            {
+                tab.ValidatedMarkedPaths.Clear();
+                changed = true;
+            }
         }
 
         clearedCount += ClearCurrentSelection(ref changed);
@@ -1714,6 +2101,12 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         foreach (BrowserTabState tab in Tabs.Tabs)
         {
             clearedCount += ClearMarkPaths(tab.MarkedPaths, ref changed);
+            clearedCount += ClearMarkPaths(tab.PendingOfflineMarkedPaths, ref changed);
+            if (tab.ValidatedMarkedPaths.Count > 0)
+            {
+                tab.ValidatedMarkedPaths.Clear();
+                changed = true;
+            }
         }
 
         clearedCount += ClearCurrentSelection(ref changed);
@@ -1766,7 +2159,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         {
             if (string.IsNullOrWhiteSpace(state.StartupPath))
             {
-                string rawPath = !string.IsNullOrWhiteSpace(currentPath) && Directory.Exists(currentPath)
+                string rawPath = NetworkPathResolutionPolicy.IsValidBrowserLocation(currentPath)
                     ? currentPath
                     : state.CurrentPath;
                 state.StartupPath = NormalizeDestinationDirectory(rawPath);
@@ -2097,13 +2490,13 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         }
 
         string lockRootPath = state.StartupPath;
-        if (Directory.Exists(lockRootPath))
+        if (NetworkPathResolutionPolicy.IsValidBrowserLocation(lockRootPath))
         {
             return new BrowserLockedRootResolution(BrowserLockedRootResolutionKind.Resolved, lockRootPath);
         }
 
         string normalized = _session.NavigationState.Navigation.NormalizeDestinationDirectory(lockRootPath);
-        if (Directory.Exists(normalized))
+        if (NetworkPathResolutionPolicy.IsValidBrowserLocation(normalized))
         {
             state.StartupPath = normalized;
             return new BrowserLockedRootResolution(BrowserLockedRootResolutionKind.Resolved, normalized);
@@ -2117,6 +2510,10 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         if (string.IsNullOrWhiteSpace(path))
         {
             return string.Empty;
+        }
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(path, out string serverRoot))
+        {
+            return serverRoot;
         }
         try
         {
@@ -2134,7 +2531,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     private static bool IsPathUnderStartupPathCore(string targetPath, BrowserTabState state)
     {
         string startupPath = state.StartupPath;
-        if (string.IsNullOrWhiteSpace(startupPath) || !Directory.Exists(startupPath))
+        if (!NetworkPathResolutionPolicy.IsValidBrowserLocation(startupPath))
         {
             startupPath = state.CurrentPath;
         }
@@ -2144,8 +2541,14 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         }
         try
         {
-            string normalizedStartup = Path.GetFullPath(startupPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            string normalizedTarget = Path.GetFullPath(targetPath);
+            string normalizedStartupBase = NormalizeDestinationDirectory(startupPath);
+            string normalizedTarget = NormalizeDestinationDirectory(targetPath);
+            if (string.IsNullOrWhiteSpace(normalizedStartupBase) || string.IsNullOrWhiteSpace(normalizedTarget))
+            {
+                return false;
+            }
+
+            string normalizedStartup = normalizedStartupBase.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             return normalizedTarget.StartsWith(normalizedStartup, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(
                     normalizedTarget.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
@@ -2167,9 +2570,9 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
         statusMessage = null;
         string currentPath = sessionTab.CurrentPath ?? string.Empty;
         string startupPath = sessionTab.StartupPath ?? string.Empty;
-        if (sessionTab.IsLocked && !string.IsNullOrWhiteSpace(startupPath) && Directory.Exists(startupPath))
+        if (sessionTab.IsLocked && NetworkPathResolutionPolicy.IsValidBrowserLocation(startupPath))
         {
-            if (!string.IsNullOrWhiteSpace(currentPath) && Directory.Exists(currentPath) &&
+            if (NetworkPathResolutionPolicy.IsValidBrowserLocation(currentPath) &&
                 IsPathUnderStartupPathCore(currentPath, new BrowserTabState { StartupPath = startupPath }))
             {
                 restorePath = currentPath;
@@ -2181,20 +2584,35 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             return true;
         }
 
-        if (Directory.Exists(currentPath))
+        if (NetworkPathResolutionPolicy.IsValidBrowserLocation(currentPath))
         {
             restorePath = currentPath;
             if (sessionTab.IsLocked && !string.IsNullOrWhiteSpace(startupPath))
             {
-                statusMessage = "固定タブの起動元が見つからないため、最後の場所を開きました。";
+                statusMessage = UiText.Get("application.workspace.pinned_tab_source_missing_last_location");
             }
+            return true;
+        }
+
+        // Preserve offline network tabs (UNC / mapped network drive) instead of dropping them on SMB disconnect.
+        if (NetworkPathResolutionPolicy.IsNetworkPath(currentPath))
+        {
+            restorePath = currentPath;
+            statusMessage = "ネットワークパスに現在接続できません。保存済みタブを保持しました。";
+            return true;
+        }
+
+        if (sessionTab.IsLocked && NetworkPathResolutionPolicy.IsNetworkPath(startupPath))
+        {
+            restorePath = startupPath;
+            statusMessage = "ネットワークパスに現在接続できません。保存済みタブを保持しました。";
             return true;
         }
 
         if (sessionTab.IsLocked && TryFindExistingParentDirectory(startupPath, out string parentPath))
         {
             restorePath = parentPath;
-            statusMessage = "固定タブの起動元が見つからないため、親フォルダを開きました。";
+            statusMessage = UiText.Get("application.workspace.pinned_tab_source_missing_parent_folder");
             return true;
         }
 
@@ -2205,7 +2623,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             {
                 restorePath = AppContext.BaseDirectory;
             }
-            statusMessage = "固定タブの起動元が見つからないため、代替フォルダを開きました。";
+            statusMessage = UiText.Get("application.workspace.pinned_tab_source_missing_fallback_folder");
             return Directory.Exists(restorePath);
         }
         return false;
@@ -2365,13 +2783,38 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
     private static BrowserTabSessionState CreateSessionState(BrowserTabState tabState)
     {
         NavigationService.NavigationSnapshot navigation = tabState.Navigation ?? new NavigationService.NavigationSnapshot();
+        List<string> newlyPendingOffline = new();
         List<string> persistedMarks = tabState.MarksDirty
-            ? CreatePersistableMarkedPaths(tabState.MarkedPaths, out _)
+            ? CreatePersistableMarkedPaths(tabState.MarkedPaths, out newlyPendingOffline, out _)
             : tabState.MarkedPaths.ToList();
         if (tabState.MarksDirty)
         {
             tabState.MarkedPaths = persistedMarks;
             tabState.MarksDirty = false;
+        }
+        if (newlyPendingOffline.Count > 0 || tabState.PendingOfflineMarkedPaths.Count > 0)
+        {
+            var pendingMerged = new List<string>(tabState.PendingOfflineMarkedPaths);
+            var pendingSet = new HashSet<string>(pendingMerged, StringComparer.OrdinalIgnoreCase);
+            foreach (string pending in newlyPendingOffline)
+            {
+                if (!string.IsNullOrWhiteSpace(pending) && pendingSet.Add(pending))
+                {
+                    pendingMerged.Add(pending);
+                }
+            }
+            tabState.PendingOfflineMarkedPaths = pendingMerged;
+
+            var merged = new List<string>(persistedMarks);
+            var mergedSet = new HashSet<string>(merged, StringComparer.OrdinalIgnoreCase);
+            foreach (string pending in tabState.PendingOfflineMarkedPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(pending) && mergedSet.Add(pending))
+                {
+                    merged.Add(pending);
+                }
+            }
+            persistedMarks = merged;
         }
 
         return new BrowserTabSessionState
@@ -2401,22 +2844,42 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
 
     private static List<string> CreatePersistableMarkedPaths(
         IEnumerable<string>? paths,
+        out List<string> pendingOfflinePaths,
         out int skippedCount)
     {
         skippedCount = 0;
+        pendingOfflinePaths = new List<string>();
+        var pendingSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string? path in paths ?? Enumerable.Empty<string>())
         {
-            if (string.IsNullOrWhiteSpace(path) || (!File.Exists(path) && !Directory.Exists(path)))
+            if (string.IsNullOrWhiteSpace(path))
             {
                 skippedCount++;
                 continue;
             }
-            if (seen.Add(path))
+
+            bool unreachableOverride = IsNetworkPathUnreachableOverrideForTest != null && IsUnreachableNetworkMark(path);
+            if (!unreachableOverride && (File.Exists(path) || Directory.Exists(path)))
             {
-                result.Add(path);
+                if (seen.Add(path))
+                {
+                    result.Add(path);
+                }
+                continue;
             }
+
+            if (unreachableOverride || IsUnreachableNetworkMark(path))
+            {
+                if (pendingSeen.Add(path))
+                {
+                    pendingOfflinePaths.Add(path);
+                }
+                continue;
+            }
+
+            skippedCount++;
         }
         return result;
     }
@@ -2477,7 +2940,7 @@ internal sealed class BrowserWorkspaceApplicationCoordinator
             if (!_trackingItem) return;
             if (count > itemLimit - _itemBytes)
             {
-                throw new InvalidDataException($"個別スナップショットのエクスポートが上限サイズ（{itemLimit / (1024 * 1024)} MiB）を超えています。");
+                throw new InvalidDataException(UiText.Format("application.workspace.snapshot_item_too_large", itemLimit / (1024 * 1024)));
             }
             _itemBytes += count;
         }
@@ -2515,6 +2978,31 @@ internal sealed record BrowserWorkspaceRuntimeStateSnapshot(
     IReadOnlyList<BrowserTabCategoryDefinition> CategoryDefinitions,
     BrowserTabRestoreSnapshot RestoreSnapshot,
     string ActiveCategoryId);
+
+internal readonly record struct BrowserTabCrossCategoryMoveTransition(
+    bool Applied,
+    string FailureReason,
+    string SourceCategoryId,
+    string DestinationCategoryId,
+    Guid TabId,
+    bool SourceWasActive,
+    bool DestinationWasActive,
+    bool MovedActiveTab,
+    int ActiveTabIndex,
+    Guid? FallbackTabId)
+{
+    public static BrowserTabCrossCategoryMoveTransition NotApplied(string reason) => new(
+        false,
+        reason,
+        string.Empty,
+        string.Empty,
+        Guid.Empty,
+        false,
+        false,
+        false,
+        -1,
+        null);
+}
 
 internal readonly record struct BrowserTabSessionSerializationResult(
     IReadOnlyList<BrowserTabSessionState> Tabs,

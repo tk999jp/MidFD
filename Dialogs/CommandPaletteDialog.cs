@@ -23,6 +23,7 @@ public sealed class CommandPaletteDialog : Form
         public required string HeaderText { get; init; }
         public string? NumberText { get; init; }
         public string? SectionTitle { get; init; }
+        public string? SectionKey { get; init; }
         public CommandLauncherCommand? Command { get; init; }
         public bool IsExpanded { get; init; }
         public int VisibleCount { get; init; }
@@ -100,7 +101,7 @@ public sealed class CommandPaletteDialog : Form
         _usageState = usageState;
         _toggleFavorite = toggleFavorite;
 
-        Text = "Command Palette";
+        Text = UiText.Get("palette.title");
         Size = new Size(1080, 760);
         MinimumSize = new Size(900, 640);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -118,7 +119,7 @@ public sealed class CommandPaletteDialog : Form
         _searchBox = new TextBox
         {
             Dock = DockStyle.Top,
-            PlaceholderText = "コマンドを検索...",
+            PlaceholderText = UiText.Get("palette.search.placeholder"),
             Font = new Font(FontFamily.GenericSansSerif, 12)
         };
         _searchBox.TextChanged += (s, e) => FilterCommands();
@@ -210,7 +211,7 @@ public sealed class CommandPaletteDialog : Form
             CommandLauncherCommand selected = GetSelectedCommand()!;
             bool isFavorite = IsFavorite(selected.Id);
             _commandContextMenu.Items.Add(
-                isFavorite ? "お気に入りから削除" : "お気に入りに追加",
+                isFavorite ? UiText.Get("palette.favorite.remove") : UiText.Get("palette.favorite.add"),
                 null,
                 (_, _) => ToggleSelectedFavorite());
         };
@@ -225,16 +226,16 @@ public sealed class CommandPaletteDialog : Form
             Padding = new Padding(2, 0, 2, 0)
         };
 
-        _backLink = CreateNavigationLink("←戻る", (_, _) => NavigateBack());
-        _forwardLink = CreateNavigationLink("→進む", (_, _) => NavigateForward());
-        _upLink = CreateNavigationLink("↑上へ", (_, _) => NavigateUp());
+        _backLink = CreateNavigationLink(UiText.Get("palette.navigation.back"), (_, _) => NavigateBack());
+        _forwardLink = CreateNavigationLink(UiText.Get("palette.navigation.forward"), (_, _) => NavigateForward());
+        _upLink = CreateNavigationLink(UiText.Get("palette.navigation.up"), (_, _) => NavigateUp());
         _breadcrumbLabel = new Label
         {
             AutoSize = true,
             Dock = DockStyle.Fill,
             Padding = new Padding(8, 4, 0, 0),
             Font = new Font(FontFamily.GenericSansSerif, 10, FontStyle.Bold),
-            Text = "カテゴリ選択ホーム"
+            Text = UiText.Get("palette.navigation.home")
         };
         _navigationBar = new FlowLayoutPanel
         {
@@ -250,10 +251,10 @@ public sealed class CommandPaletteDialog : Form
         _navigationBar.Controls.Add(_forwardLink);
         _navigationBar.Controls.Add(_upLink);
         _navigationBar.Controls.Add(_breadcrumbLabel);
-        _toolTip.SetToolTip(_backLink, "検索階層の履歴を戻ります。");
-        _toolTip.SetToolTip(_forwardLink, "戻った階層へ進みます。");
-        _toolTip.SetToolTip(_upLink, "現在カテゴリの上階層へ戻ります。");
-        _toolTip.SetToolTip(_breadcrumbLabel, "現在地を表示します。");
+        _toolTip.SetToolTip(_backLink, UiText.Get("palette.navigation.back.tooltip"));
+        _toolTip.SetToolTip(_forwardLink, UiText.Get("palette.navigation.forward.tooltip"));
+        _toolTip.SetToolTip(_upLink, UiText.Get("palette.navigation.up.tooltip"));
+        _toolTip.SetToolTip(_breadcrumbLabel, UiText.Get("palette.navigation.home.tooltip"));
 
         _detailLayerLabel = CreateDetailLabel();
         _detailLayerLabel.Font = new Font(FontFamily.GenericSansSerif, 9.5F, FontStyle.Regular);
@@ -352,7 +353,7 @@ public sealed class CommandPaletteDialog : Form
             BackColor = Color.FromArgb(232, 240, 250),
             Padding = new Padding(6, 3, 6, 3),
             Margin = new Padding(0, 4, 0, 2),
-            Text = "種類",
+            Text = UiText.Get("palette.detail.kind"),
             Visible = false
         };
         _universalNameCaptionLabel = new Label
@@ -364,7 +365,7 @@ public sealed class CommandPaletteDialog : Form
             BackColor = Color.FromArgb(232, 240, 250),
             Padding = new Padding(6, 3, 6, 3),
             Margin = new Padding(0, 8, 0, 2),
-            Text = "名前",
+            Text = UiText.Get("palette.detail.name"),
             Visible = false
         };
         _universalEnterValueLabel = new Label
@@ -420,7 +421,7 @@ public sealed class CommandPaletteDialog : Form
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(10, 0, 10, 0),
             Margin = new Padding(0, 0, 0, 8),
-            Text = "詳細"
+            Text = UiText.Get("palette.detail.description")
         }, 0, 0);
         _detailStack.Controls.Add(_detailAttentionLabel, 0, 1);
         // Standard/Layered 既定配置
@@ -676,15 +677,15 @@ public sealed class CommandPaletteDialog : Form
         {
             return matched
                 .OrderByDescending(GetSearchBoost)
-                .ThenBy(c => GetCategoryOrder(c.Category))
-                .ThenBy(c => c.Category, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(c => GetCategoryOrder(GetCategoryIdentity(c)))
+                .ThenBy(GetCategoryIdentity, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(c => c.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
 
         return matched
-            .OrderBy(c => GetCategoryOrder(c.Category))
-            .ThenBy(c => c.Category, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(c => GetCategoryOrder(GetCategoryIdentity(c)))
+            .ThenBy(GetCategoryIdentity, StringComparer.OrdinalIgnoreCase)
             .ThenBy(c => c.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -693,12 +694,14 @@ public sealed class CommandPaletteDialog : Form
     {
         foreach (CommandPaletteSection section in _currentPresentation.Sections ?? Array.Empty<CommandPaletteSection>())
         {
+            string sectionTitle = ResolveSectionDisplayTitle(section);
             _commandListBox.Items.Add(new PaletteListItem
             {
                 IsHeader = false,
                 IsSectionHeader = true,
-                HeaderText = section.Title,
-                SectionTitle = section.Title,
+                HeaderText = sectionTitle,
+                SectionTitle = sectionTitle,
+                SectionKey = section.Key,
                 VisibleCount = section.Commands.Count,
                 TotalCount = section.TotalCount
             });
@@ -710,7 +713,8 @@ public sealed class CommandPaletteDialog : Form
                     IsHeader = false,
                     IsSectionHeader = false,
                     HeaderText = string.Empty,
-                    SectionTitle = section.Title,
+                    SectionTitle = sectionTitle,
+                    SectionKey = section.Key,
                     NumberText = null,
                     Command = command
                 });
@@ -724,13 +728,29 @@ public sealed class CommandPaletteDialog : Form
                     IsHeader = false,
                     IsSectionHeader = false,
                     IsMoreRow = true,
-                    HeaderText = $"残り{remaining}件を表示",
-                    SectionTitle = section.Title,
+                    HeaderText = UiText.Format("palette.section.showMore", remaining),
+                    SectionTitle = sectionTitle,
+                    SectionKey = section.Key,
                     NumberText = null,
-                    Command = null
+                    Command = null,
+                    VisibleCount = section.Commands.Count,
+                    TotalCount = section.TotalCount
                 });
             }
         }
+    }
+
+    private static string ResolveSectionDisplayTitle(CommandPaletteSection section)
+    {
+        return section.Key switch
+        {
+            "layer-candidates" => UiText.Get("palette.section.layerCandidates"),
+            "standard-search" => UiText.Get("palette.section.standardSearch"),
+            "functions" => UiText.Get("palette.section.functions"),
+            "settings" => UiText.Get("palette.section.settings"),
+            "management" => UiText.Get("palette.section.management"),
+            _ => section.Title
+        };
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -821,7 +841,7 @@ public sealed class CommandPaletteDialog : Form
             .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.OrdinalIgnoreCase);
 
         List<CommandLauncherCommand> favorites = GetFavoriteCommands(commandById);
-        AddCommandGroup("Favorite", "★ Favorite", favorites, favorites.Count);
+        AddCommandGroup("Favorite", UiText.Get("palette.category.favorite"), favorites, favorites.Count);
 
         HashSet<string> favoriteIds = favorites.Select(static command => command.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         List<CommandLauncherCommand> recent = _usageState.RecentCommands
@@ -831,7 +851,7 @@ public sealed class CommandPaletteDialog : Form
             .Cast<CommandLauncherCommand>()
             .Take(RecentVisibleCount)
             .ToList();
-        AddCommandGroup("Recent", "最近使ったコマンド", recent, recent.Count);
+        AddCommandGroup("Recent", UiText.Get("palette.category.recent"), recent, recent.Count);
     }
 
     private void AddCommandGroup(string key, string label, IReadOnlyList<CommandLauncherCommand> commands, int totalCount)
@@ -1050,8 +1070,8 @@ public sealed class CommandPaletteDialog : Form
         {
             MessageBox.Show(
                 this,
-                "お気に入りを保存できませんでした。ストレージを確認してください。",
-                "Command Palette",
+                UiText.Get("palette.dialog.favorite.saveFailed"),
+                UiText.Get("palette.title"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
@@ -1092,7 +1112,7 @@ public sealed class CommandPaletteDialog : Form
 
     private string BuildLayerFooterText()
     {
-        string rootHelp = _currentPresentation.StatusText ?? "Layer";
+        string rootHelp = _currentPresentation.StatusText ?? UiText.Get("palette.dialog.layer.defaultHelp");
 
         if (_commandListBox.SelectedItem is not PaletteListItem { IsHeader: false, Command: { } command })
         {
@@ -1104,9 +1124,9 @@ public sealed class CommandPaletteDialog : Form
         string selection = BuildLayerSelectionText(command);
         string footer = string.Join(" / ", new[]
         {
-            string.IsNullOrWhiteSpace(selection) ? null : $"選択中: {selection}",
-            string.IsNullOrWhiteSpace(action) ? null : $"Enter: {action}",
-            "Esc: 閉じる",
+            string.IsNullOrWhiteSpace(selection) ? null : UiText.Format("palette.dialog.footer.selected", selection),
+            string.IsNullOrWhiteSpace(action) ? null : UiText.Format("palette.dialog.footer.enterAction", action),
+            UiText.Get("palette.dialog.footer.escape"),
             string.IsNullOrWhiteSpace(shortRoot) ? rootHelp : shortRoot
         }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
@@ -1115,7 +1135,7 @@ public sealed class CommandPaletteDialog : Form
 
     private string BuildSectionedFooterText()
     {
-        string rootHelp = _currentPresentation.StatusText ?? "Layer";
+        string rootHelp = _currentPresentation.StatusText ?? UiText.Get("palette.dialog.layer.defaultHelp");
 
         if (_commandListBox.SelectedItem is not PaletteListItem selected)
         {
@@ -1124,18 +1144,18 @@ public sealed class CommandPaletteDialog : Form
 
         if (selected.IsSectionHeader)
         {
-            string sectionSummary = selected.HeaderText switch
+            string sectionSummary = selected.SectionKey switch
             {
-                "Layer候補" => "Layer候補: layer候補のみを表示",
-                "通常検索" => "通常検索: 通常コマンドを表示",
+                "layer-candidates" => UiText.Get("palette.dialog.section.layerSummary"),
+                "standard-search" => UiText.Get("palette.dialog.section.standardSummary"),
                 _ => selected.HeaderText
             };
 
             string footer = string.Join(" / ", new[]
             {
                 sectionSummary,
-                "Enter: 実行しません",
-                "Esc: 閉じる",
+                UiText.Get("palette.dialog.footer.executeDisabled"),
+                UiText.Get("palette.dialog.footer.escape"),
                 rootHelp
             }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
@@ -1147,20 +1167,20 @@ public sealed class CommandPaletteDialog : Form
             return string.IsNullOrWhiteSpace(rootHelp) ? " " : rootHelp;
         }
 
-        string sectionPrefix = string.IsNullOrWhiteSpace(selected.SectionTitle)
+        string sectionPrefix = string.IsNullOrWhiteSpace(selected.SectionKey)
             ? string.Empty
             : $"[{selected.SectionTitle}] ";
-        string selection = selected.SectionTitle == "Layer候補"
+        string selection = selected.SectionKey == "layer-candidates"
             ? BuildLayerSelectionText(command)
             : BuildStatusText(command);
-        string action = selected.SectionTitle == "Layer候補"
+        string action = selected.SectionKey == "layer-candidates"
             ? BuildLayerActionText(command)
-            : "Enter: 選択コマンドを実行";
+            : UiText.Get("palette.dialog.footer.executeSelected");
         string footerText = string.Join(" / ", new[]
         {
             string.IsNullOrWhiteSpace(selection) ? null : $"{sectionPrefix}{selection}",
             string.IsNullOrWhiteSpace(action) ? null : action,
-            "Esc: 閉じる",
+            UiText.Get("palette.dialog.footer.escape"),
             rootHelp
         }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
@@ -1171,18 +1191,18 @@ public sealed class CommandPaletteDialog : Form
     {
         if (_commandListBox.SelectedItem is PaletteListItem { IsMoreRow: true })
         {
-            return "クリックまたはEnterで残りの候補を表示します";
+            return UiText.Get("palette.dialog.footer.expandMore");
         }
 
-        string baseText = _currentPresentation.StatusText ?? "機能 / 設定 を検索できます。";
+        string baseText = _currentPresentation.StatusText ?? UiText.Get("palette.search.prompt");
         string selectionText = string.Empty;
 
         if (_commandListBox.SelectedItem is PaletteListItem selected)
         {
             selectionText = selected.IsSectionHeader
-                ? $"選択: {selected.HeaderText}"
+                ? UiText.Format("palette.dialog.footer.selectionHeader", selected.HeaderText)
                 : selected.Command is { } command
-                    ? $"{command.Group} / {command.Title}"
+                    ? $"{ResolveUniversalCategoryDisplay(command)} / {command.Title}"
                     : string.Empty;
         }
 
@@ -1190,8 +1210,8 @@ public sealed class CommandPaletteDialog : Form
         {
             baseText,
             selectionText,
-            "Enter: 実行",
-            "Esc: 閉じる"
+            UiText.Get("palette.dialog.footer.execute"),
+            UiText.Get("palette.dialog.footer.escape")
         }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
         return string.IsNullOrWhiteSpace(footer) ? " " : footer;
@@ -1234,34 +1254,34 @@ public sealed class CommandPaletteDialog : Form
     {
         if (command.SafetyLevel == CommandPaletteSafetyLevel.Confirm)
         {
-            return "Enter: 確認して実行";
+            return UiText.Get("palette.dialog.action.confirm");
         }
 
         if (command.SafetyLevel == CommandPaletteSafetyLevel.Unsupported)
         {
-            string reason = command.SafetyInfo.ReasonText ?? command.ResolveNonExecutableMessage() ?? "未対応";
-            return $"Enter: 実行できません / {reason}";
+            string reason = command.SafetyInfo.ReasonText ?? command.ResolveNonExecutableMessage() ?? UiText.Get("palette.dialog.action.unsupported");
+            return UiText.Format("palette.dialog.action.unavailableDescription", reason);
         }
 
         if (command.SafetyLevel == CommandPaletteSafetyLevel.Deferred)
         {
-            string reason = command.SafetyInfo.ReasonText ?? command.ResolveNonExecutableMessage() ?? "後続フェーズ対象";
-            return $"Enter: 実行できません / {reason}";
+            string reason = command.SafetyInfo.ReasonText ?? command.ResolveNonExecutableMessage() ?? UiText.Get("palette.layer.archive.testDeferred");
+            return UiText.Format("palette.dialog.action.unavailableDescription", reason);
         }
 
         if (!string.IsNullOrWhiteSpace(command.ResolveNonExecutableMessage()))
         {
-            return $"Enter: 実行できません / {command.ResolveNonExecutableMessage()}";
+            return UiText.Format("palette.dialog.action.unavailableDescription", command.ResolveNonExecutableMessage());
         }
 
         return command.ActionKind switch
         {
-            CommandPaletteActionKind.OpenSettings => "Enter: 設定を開く",
-            CommandPaletteActionKind.OpenDialog => "Enter: 画面を開く",
-            CommandPaletteActionKind.Copy => "Enter: クリップボードへコピー",
-            CommandPaletteActionKind.Navigate => "Enter: 移動する",
-            CommandPaletteActionKind.InsertQuery => "Enter: 検索語を入力する",
-            _ => "Enter: 実行"
+            CommandPaletteActionKind.OpenSettings => UiText.Get("palette.dialog.action.openSettings"),
+            CommandPaletteActionKind.OpenDialog => UiText.Get("palette.dialog.action.openDialog"),
+            CommandPaletteActionKind.Copy => UiText.Get("palette.dialog.action.copy"),
+            CommandPaletteActionKind.Navigate => UiText.Get("palette.dialog.action.navigate"),
+            CommandPaletteActionKind.InsertQuery => UiText.Get("palette.dialog.action.insertQuery"),
+            _ => UiText.Get("palette.dialog.action.executeShort")
         };
     }
 
@@ -1269,7 +1289,7 @@ public sealed class CommandPaletteDialog : Form
     {
         if (command.ClearsSearchText)
         {
-            return "対象: カテゴリ一覧";
+            return UiText.Get("palette.dialog.target.categoryList");
         }
 
         if (!string.IsNullOrWhiteSpace(command.QueryInsertText))
@@ -1279,12 +1299,12 @@ public sealed class CommandPaletteDialog : Form
                 : $"{BuildUniversalScopeDisplayLabel(command)} {command.SecondaryText}";
         }
 
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
-            "Tab" => string.IsNullOrWhiteSpace(command.SecondaryText) ? "開いているタブ" : command.SecondaryText,
-            "QuickAccess" => string.IsNullOrWhiteSpace(command.SecondaryText) ? "移動先" : command.SecondaryText,
-            "Command" => string.IsNullOrWhiteSpace(command.SecondaryText) ? command.Description ?? "機能" : command.SecondaryText,
-            "Setting" => string.IsNullOrWhiteSpace(command.SecondaryText) ? command.Description ?? "設定" : command.SecondaryText,
+            "Tab" => string.IsNullOrWhiteSpace(command.SecondaryText) ? UiText.Get("palette.dialog.scope.tabs") : command.SecondaryText,
+            "QuickAccess" => string.IsNullOrWhiteSpace(command.SecondaryText) ? UiText.Get("palette.dialog.scope.destinations") : command.SecondaryText,
+            "Command" => string.IsNullOrWhiteSpace(command.SecondaryText) ? command.Description ?? UiText.Get("palette.section.functions") : command.SecondaryText,
+            "Setting" => string.IsNullOrWhiteSpace(command.SecondaryText) ? command.Description ?? UiText.Get("palette.section.settings") : command.SecondaryText,
             _ => command.SecondaryText ?? command.Description ?? string.Empty
         };
     }
@@ -1301,9 +1321,9 @@ public sealed class CommandPaletteDialog : Form
         if (!string.IsNullOrWhiteSpace(command.SearchText) &&
             !command.ClearsSearchText &&
             string.IsNullOrWhiteSpace(command.QueryInsertText) &&
-            !string.Equals(command.Category, "Category", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(GetStableCategory(command), "Category", StringComparison.OrdinalIgnoreCase))
         {
-            lines.Add($"検索語: {TruncateLayerDetail(command.SearchText, 48)}");
+            lines.Add(UiText.Format("palette.dialog.searchTerms", TruncateLayerDetail(command.SearchText, 48)));
         }
 
         if (!string.IsNullOrWhiteSpace(command.ResolveNonExecutableMessage()))
@@ -1311,7 +1331,7 @@ public sealed class CommandPaletteDialog : Form
             lines.Add(BuildAttentionText(command));
         }
 
-        string safetyDetail = CommandPaletteSafetyTextHelper.BuildDetailText(command);
+        string safetyDetail = BuildDialogSafetyDetailText(command);
         if (!string.IsNullOrWhiteSpace(safetyDetail))
         {
             lines.Add(safetyDetail);
@@ -1319,26 +1339,26 @@ public sealed class CommandPaletteDialog : Form
 
         if (command.ClearsSearchText)
         {
-            lines.Add("カテゴリ一覧へ戻ります。");
-            lines.Add("クリックでも戻れます。");
+            lines.Add(UiText.Get("palette.dialog.universal.backToCategories"));
+            lines.Add(UiText.Get("palette.dialog.universal.clickToBack"));
         }
         else if (!string.IsNullOrWhiteSpace(command.QueryInsertText))
         {
-            lines.Add($"カテゴリ: {BuildUniversalScopeDisplayLabel(command)}");
+            lines.Add(UiText.Format("palette.dialog.universal.categoryLabel", BuildUniversalScopeDisplayLabel(command)));
             if (!string.IsNullOrWhiteSpace(command.SecondaryText))
             {
-                lines.Add($"件数: {command.SecondaryText}");
+                lines.Add(UiText.Format("palette.dialog.universal.count", command.SecondaryText));
             }
             if (!string.IsNullOrWhiteSpace(command.Description))
             {
                 lines.Add(command.Description);
             }
-            lines.Add("Enter: このカテゴリを開く");
-            lines.Add("追加ワードで絞り込めます。");
+            lines.Add(UiText.Get("palette.dialog.universal.openCategory"));
+            lines.Add(UiText.Get("palette.dialog.universal.narrowWithWords"));
         }
-        else if (string.Equals(command.Category, "Category", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(GetStableCategory(command), "Category", StringComparison.OrdinalIgnoreCase))
         {
-            lines.Add("番号キーまたはEnterでカテゴリを開けます。");
+            lines.Add(UiText.Get("palette.dialog.universal.numberOrEnterCategory"));
         }
 
         return string.Join(Environment.NewLine, lines.Where(text => !string.IsNullOrWhiteSpace(text)));
@@ -1352,28 +1372,28 @@ public sealed class CommandPaletteDialog : Form
         {
             string explicitLabel = explicitScope.Scope switch
             {
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Tabs => "開いているタブ",
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Destinations => "移動先",
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Functions => "機能",
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Settings => "設定",
-                _ => "カテゴリ"
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Tabs => UiText.Get("palette.dialog.scope.tabs"),
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Destinations => UiText.Get("palette.dialog.scope.destinations"),
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Functions => UiText.Get("palette.section.functions"),
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Settings => UiText.Get("palette.section.settings"),
+                _ => UiText.Get("palette.dialog.scope.category")
             };
 
             if (string.IsNullOrWhiteSpace(explicitScope.NormalizedTail))
             {
                 return string.Join(Environment.NewLine, new[]
                 {
-                    $"カテゴリ: {explicitLabel} >",
-                    "追加ワードで絞り込めます。",
-                    "戻る: カテゴリ一覧へ戻る"
+                    UiText.Format("palette.dialog.universal.categoryPrompt", explicitLabel),
+                    UiText.Get("palette.dialog.universal.narrowWithWords"),
+                    UiText.Get("palette.dialog.universal.backToCategoriesAction")
                 });
             }
 
             return string.Join(Environment.NewLine, new[]
             {
-                $"{explicitLabel} > {explicitScope.NormalizedTail}",
-                "Enter: 選択候補を実行",
-                "戻る: カテゴリ一覧へ戻る"
+                UiText.Format("palette.dialog.universal.scopeQuery", explicitLabel, explicitScope.NormalizedTail),
+                UiText.Get("palette.dialog.universal.executeSelected"),
+                UiText.Get("palette.dialog.universal.backToCategoriesAction")
             });
         }
 
@@ -1381,30 +1401,30 @@ public sealed class CommandPaletteDialog : Form
         {
             return string.Join(Environment.NewLine, new[]
             {
-                "カテゴリ選択ホーム",
-                "1. タブを探す / 2. 移動先を探す / 3. 機能を探す / 4. 設定を探す",
-                "Enter / 1-4 / クリック: カテゴリを開く",
-                "追加ワードだけ入力して絞り込めます。",
-                "例: png / MainForm / コピー / 設定"
+                UiText.Get("palette.navigation.home"),
+                UiText.Get("palette.dialog.universal.homeCategories"),
+                UiText.Get("palette.dialog.universal.openCategoryKeys"),
+                UiText.Get("palette.dialog.universal.narrowWithWords"),
+                UiText.Get("palette.dialog.universal.searchExamples")
             });
         }
 
-        string scopeLabel = _selectedUniversalSearchScopeLabel ?? "カテゴリ";
+        string scopeLabel = _selectedUniversalSearchScopeLabel ?? UiText.Get("palette.dialog.scope.category");
         if (string.IsNullOrWhiteSpace(filter))
         {
             return string.Join(Environment.NewLine, new[]
             {
-                $"カテゴリ: {scopeLabel} >",
-                "追加ワードで絞り込めます。",
-                "戻る: カテゴリ一覧へ戻る"
+                UiText.Format("palette.dialog.universal.categoryPrompt", scopeLabel),
+                UiText.Get("palette.dialog.universal.narrowWithWords"),
+                UiText.Get("palette.dialog.universal.backToCategoriesAction")
             });
         }
 
         return string.Join(Environment.NewLine, new[]
         {
-            $"{scopeLabel} > {filter}",
-            "Enter: 選択候補を実行",
-            "戻る: カテゴリ一覧へ戻る"
+            UiText.Format("palette.dialog.universal.scopeQuery", scopeLabel, filter),
+            UiText.Get("palette.dialog.universal.executeSelected"),
+            UiText.Get("palette.dialog.universal.backToCategoriesAction")
         });
     }
 
@@ -1412,7 +1432,18 @@ public sealed class CommandPaletteDialog : Form
     {
         if (command.ClearsSearchText)
         {
-            return "戻る";
+            return UiText.Get("palette.navigation.backAction");
+        }
+
+        if (!string.IsNullOrWhiteSpace(command.KindKey))
+        {
+            return command.KindKey switch
+            {
+                "functions" => UiText.Get("palette.section.functions"),
+                "settings" => UiText.Get("palette.section.settings"),
+                "management" => UiText.Get("palette.section.management"),
+                _ => command.LayerKind ?? command.KindKey
+            };
         }
 
         if (!string.IsNullOrWhiteSpace(command.LayerKind))
@@ -1422,16 +1453,18 @@ public sealed class CommandPaletteDialog : Form
 
         if (!string.IsNullOrWhiteSpace(command.QueryInsertText))
         {
-            return "カテゴリ";
+            return UiText.Get("palette.dialog.scope.category");
         }
 
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
-            "Tab" => "Tab",
-            "QuickAccess" => "QuickAccess",
-            "Command" => "Command",
-            "Setting" => "Setting",
-            _ => command.Category
+            "Tab" => UiText.Get("palette.dialog.scope.tabs"),
+            "QuickAccess" => UiText.Get("palette.dialog.scope.destinations"),
+            "Command" => UiText.Get("palette.section.functions"),
+            "Setting" => UiText.Get("palette.section.settings"),
+            "Management" => UiText.Get("palette.section.management"),
+            "Archive" => UiText.Get("palette.dialog.category.archive"),
+            _ => ResolveCategoryDisplay(command)
         };
     }
 
@@ -1444,21 +1477,58 @@ public sealed class CommandPaletteDialog : Form
 
         return command.QueryInsertText.Trim() switch
         {
-            "tab" => "開いているタブ",
-            "q" => "移動先",
-            "c" => "機能",
-            "s" => "設定",
+            "tab" => UiText.Get("palette.dialog.scope.tabs"),
+            "q" => UiText.Get("palette.dialog.scope.destinations"),
+            "c" => UiText.Get("palette.section.functions"),
+            "s" => UiText.Get("palette.section.settings"),
             _ => command.DisplayName
         };
     }
 
+    private static string GetStableCategory(CommandLauncherCommand command)
+    {
+        return command.CategoryKey?.ToLowerInvariant() switch
+        {
+            "archive" => "Archive",
+            "tabs" or "tab" => "Tab",
+            "destinations" or "quickaccess" or "quick-access" => "QuickAccess",
+            "functions" => "Command",
+            "settings" => "Setting",
+            "management" => "Management",
+            _ => command.Category
+        };
+    }
+
+    private static string GetCategoryIdentity(CommandLauncherCommand command)
+        => string.IsNullOrWhiteSpace(command.CategoryKey) ? command.Category : command.CategoryKey;
+
+    private static string ResolveCategoryDisplay(CommandLauncherCommand command)
+    {
+        string category = GetStableCategory(command);
+        return category switch
+        {
+            "Archive" => UiText.Get("palette.dialog.category.archive"),
+            "Tab" => UiText.Get("palette.dialog.scope.tabs"),
+            "QuickAccess" => UiText.Get("palette.dialog.scope.destinations"),
+            "Command" => UiText.Get("palette.section.functions"),
+            "Setting" => UiText.Get("palette.section.settings"),
+            "Management" => UiText.Get("palette.section.management"),
+            "Mark" => UiText.Get("palette.dialog.category.markSlot"),
+            _ when !string.IsNullOrWhiteSpace(command.Category) => UiText.Get($"command.category.{command.Category}"),
+            _ => string.Empty
+        };
+    }
+
+    private static string FormatDetailLabel(string labelKey, string value)
+        => UiText.Format("palette.dialog.detail.value", UiText.Get(labelKey), value);
+
     private static string BuildLayerRootLabel(CommandLauncherCommand command)
     {
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
-            "QuickAccess" => "Q: QuickAccess",
-            "Mark" => "M: MarkSlot",
-            "Archive" => "A: Archive",
+            "QuickAccess" => UiText.Get("palette.layer.quickAccess.root"),
+            "Mark" => UiText.Get("palette.layer.markSlot.root"),
+            "Archive" => UiText.Get("palette.layer.archive.root"),
             _ => string.Empty
         };
     }
@@ -1467,9 +1537,9 @@ public sealed class CommandPaletteDialog : Form
     {
         return category switch
         {
-            "QuickAccess" => "QuickAccess",
-            "Mark" => "MarkSlot",
-            "Archive" => "Archive",
+            "QuickAccess" => UiText.Get("palette.layer.quickAccess.category"),
+            "Mark" => UiText.Get("palette.dialog.category.markSlot"),
+            "Archive" => UiText.Get("palette.dialog.category.archive"),
             _ => category
         };
     }
@@ -1481,19 +1551,40 @@ public sealed class CommandPaletteDialog : Form
             return command.ResolveNonExecutableMessage()!;
         }
 
+        string category = GetStableCategory(command);
+        if (category == "QuickAccess" && !string.IsNullOrWhiteSpace(command.LayerKind))
+        {
+            return command.LayerKind;
+        }
+
+        if (category == "Mark")
+        {
+            string slotNumber = command.Id.Split('.').LastOrDefault() ?? string.Empty;
+            return UiText.Format("palette.dialog.layer.slotType", slotNumber);
+        }
+
+        if (category == "Archive")
+        {
+            if (string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase))
+            {
+                return UiText.Get("palette.layer.archive.listDescription");
+            }
+            if (string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase))
+            {
+                return UiText.Get("palette.layer.archive.testDeferred");
+            }
+            return UiText.Format("palette.dialog.layer.hashType", BuildArchiveAlgorithmLabel(command));
+        }
+
         if (!string.IsNullOrWhiteSpace(command.LayerKind))
         {
             return command.LayerKind;
         }
 
-        return command.Category switch
+        return category switch
         {
             "QuickAccess" => BuildQuickAccessTypeLabel(command),
-            "Mark" => "スロット復元",
-            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => "一覧表示",
-            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => "後続Phase対象",
-            "Archive" => $"ハッシュ確認 / {BuildArchiveAlgorithmLabel(command)}",
-            _ => "実行"
+            _ => UiText.Get("palette.dialog.action.executeShort")
         };
     }
 
@@ -1503,41 +1594,35 @@ public sealed class CommandPaletteDialog : Form
         if (!string.IsNullOrWhiteSpace(text))
         {
             return text.EndsWith("\\", StringComparison.Ordinal) || text.EndsWith("/", StringComparison.Ordinal)
-                ? "Folder"
-                : "Path";
+                ? UiText.Get("palette.dialog.layer.folder")
+                : UiText.Get("palette.dialog.layer.path");
         }
 
-        return "Bookmark / Alias / Recent / History";
+        return UiText.Get("palette.dialog.layer.quickAccessTypes");
     }
 
     private static string BuildArchiveAlgorithmLabel(CommandLauncherCommand command)
     {
-        if (command.LayerBadge is null)
-        {
-            return "SHA256";
-        }
-
-        if (command.LayerBadge.Contains("SHA256", StringComparison.OrdinalIgnoreCase)) return "SHA256";
-        if (command.LayerBadge.Contains("CRC32", StringComparison.OrdinalIgnoreCase)) return "CRC32";
-        if (command.LayerBadge.Contains("SHA1", StringComparison.OrdinalIgnoreCase)) return "SHA1";
-        if (command.LayerBadge.Contains("ALL", StringComparison.OrdinalIgnoreCase)) return "ALL";
+        if (string.Equals(command.Id, "layer.archive.hash.crc32", StringComparison.OrdinalIgnoreCase)) return "CRC32";
+        if (string.Equals(command.Id, "layer.archive.hash.sha1", StringComparison.OrdinalIgnoreCase)) return "SHA1";
+        if (string.Equals(command.Id, "layer.archive.hash.all", StringComparison.OrdinalIgnoreCase)) return "ALL";
         return "SHA256";
     }
 
     private static string BuildLayerTargetText(CommandLauncherCommand command)
     {
-        if (command.Category == "Archive" &&
+        if (GetStableCategory(command) == "Archive" &&
             string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase))
         {
-            return "後続Phase対象";
+            return UiText.Get("palette.layer.archive.testDeferred");
         }
 
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
-            "QuickAccess" => command.SecondaryText ?? "未設定",
-            "Mark" => command.SecondaryText ?? "未設定",
-            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => command.SecondaryText ?? "対象なし",
-            "Archive" => command.SecondaryText ?? "対象なし",
+            "QuickAccess" => command.SecondaryText ?? UiText.Get("palette.dialog.layer.destinationUnset"),
+            "Mark" => command.SecondaryText ?? UiText.Get("palette.dialog.layer.targetUnset"),
+            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => command.SecondaryText ?? UiText.Get("palette.dialog.layer.targetNone"),
+            "Archive" => command.SecondaryText ?? UiText.Get("palette.dialog.layer.targetNone"),
             _ => command.SecondaryText ?? command.Description ?? string.Empty
         };
     }
@@ -1546,24 +1631,24 @@ public sealed class CommandPaletteDialog : Form
     {
         string inputText = BuildLayerSelectionText(command);
         string actionLine = !string.IsNullOrWhiteSpace(command.ResolveNonExecutableMessage())
-            ? $"Enter: {command.ResolveNonExecutableMessage()}"
-            : command.Category switch
+            ? UiText.Format("palette.dialog.footer.enterAction", command.ResolveNonExecutableMessage())
+            : GetStableCategory(command) switch
         {
             "QuickAccess" => string.IsNullOrWhiteSpace(inputText)
-                ? "Enter: 選択した候補へ移動"
-                : $"Enter: {inputText} を実行して移動",
-            "Mark" => "Enter: 選択したスロットを復元",
-            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => "Enter: アーカイブ一覧を開く",
-            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => "Enter: 後続Phase対象",
-            "Archive" => "Enter: 選択ファイルのハッシュを確認",
-            _ => "Enter: 実行"
+                ? UiText.Get("palette.dialog.layer.moveSelected")
+                : UiText.Format("palette.dialog.layer.moveTarget", inputText),
+            "Mark" => UiText.Get("palette.dialog.layer.restoreSlot"),
+            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => UiText.Get("palette.dialog.layer.openArchiveList"),
+            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => UiText.Get("palette.layer.archive.testDeferred"),
+            "Archive" => UiText.Get("palette.dialog.layer.hashSelectedFiles"),
+            _ => UiText.Get("palette.dialog.action.executeShort")
         };
 
-        string notes = command.Category switch
+        string notes = GetStableCategory(command) switch
         {
-            "QuickAccess" => "Esc: 閉じる / Q 1 で候補を確定",
-            "Mark" => "Esc: 閉じる / 保存・削除・export/import は deferred",
-            "Archive" => "Esc: 閉じる / extract・compress・delete は deferred",
+            "QuickAccess" => UiText.Get("palette.dialog.layer.quickAccessNotes"),
+            "Mark" => UiText.Get("palette.dialog.layer.markSlotNotes"),
+            "Archive" => UiText.Get("palette.dialog.layer.archiveNotes"),
             _ => string.Empty
         };
 
@@ -1584,33 +1669,34 @@ public sealed class CommandPaletteDialog : Form
         {
             string explicitLabel = explicitScope.Scope switch
             {
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Tabs => "開いているタブ",
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Destinations => "移動先",
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Functions => "機能",
-                CommandPaletteUniversalSearchService.UniversalSearchScope.Settings => "設定",
-                _ => "カテゴリ"
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Tabs => UiText.Get("palette.dialog.scope.tabs"),
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Destinations => UiText.Get("palette.dialog.scope.destinations"),
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Functions => UiText.Get("palette.section.functions"),
+                CommandPaletteUniversalSearchService.UniversalSearchScope.Settings => UiText.Get("palette.section.settings"),
+                _ => UiText.Get("palette.dialog.scope.category")
             };
 
             if (string.IsNullOrWhiteSpace(explicitScope.NormalizedTail))
             {
                 return new[]
                 {
-                    "入力例",
-                    $"{explicitLabel} > 追加ワード",
-                    "png / MainForm / コピー / 設定"
+                    UiText.Get("palette.dialog.example.title"),
+                    UiText.Format("palette.dialog.example.scopeWithWords", explicitLabel),
+                    UiText.Get("palette.dialog.universal.searchExamples")
                 };
             }
 
             return new[]
             {
-                "入力例",
-                $"{explicitLabel} > {explicitScope.NormalizedTail}",
-                "Enter: 選択候補を実行",
-                "戻る: カテゴリ一覧へ戻る"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Format("palette.dialog.universal.scopeQuery", explicitLabel, explicitScope.NormalizedTail),
+                UiText.Get("palette.dialog.universal.executeSelected"),
+                UiText.Get("palette.dialog.universal.backToCategoriesAction")
             };
         }
 
-        string root = command?.Category switch
+        string category = command is null ? string.Empty : GetStableCategory(command);
+        string root = category switch
         {
             "QuickAccess" => "Q",
             "Mark" => "M",
@@ -1623,11 +1709,11 @@ public sealed class CommandPaletteDialog : Form
             string scopeLabel = BuildUniversalScopeDisplayLabel(command);
             string[] categoryLines =
             {
-                "入力例",
+                UiText.Get("palette.dialog.example.title"),
                 $"{scopeLabel}",
-                "追加ワードだけ入力して絞り込みます。",
+                UiText.Get("palette.dialog.universal.narrowWithWords"),
                 command.Description ?? string.Empty,
-                "1-4 / Enter / クリックでカテゴリを開く"
+                UiText.Get("palette.dialog.universal.openCategoryKeys")
             };
 
             return categoryLines;
@@ -1637,8 +1723,8 @@ public sealed class CommandPaletteDialog : Form
         {
             return new[]
             {
-                "入力例",
-                "Enter / クリック: カテゴリ一覧へ戻る"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Get("palette.dialog.universal.backToCategoriesAction")
             };
         }
 
@@ -1648,18 +1734,18 @@ public sealed class CommandPaletteDialog : Form
             {
                 return new[]
                 {
-                    "入力例",
-                    $"{_selectedUniversalSearchScopeLabel} > 追加ワード",
-                    "png / MainForm / コピー / 設定"
+                    UiText.Get("palette.dialog.example.title"),
+                    UiText.Format("palette.dialog.example.scopeWithWords", _selectedUniversalSearchScopeLabel),
+                    UiText.Get("palette.dialog.universal.searchExamples")
                 };
             }
 
             return new[]
             {
-                "入力例",
-                $"{_selectedUniversalSearchScopeLabel} > {filter}",
-                "Enter: 選択候補を実行",
-                "戻る: カテゴリ一覧へ戻る"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Format("palette.dialog.universal.scopeQuery", _selectedUniversalSearchScopeLabel, filter),
+                UiText.Get("palette.dialog.universal.executeSelected"),
+                UiText.Get("palette.dialog.universal.backToCategoriesAction")
             };
         }
 
@@ -1667,15 +1753,15 @@ public sealed class CommandPaletteDialog : Form
         {
             return new[]
             {
-                "入力例",
-                "Q : QuickAccess",
-                "M : MarkSlot",
-                "A : Archive",
-                "1-4 : ホームのカテゴリを開く",
-                "tab png / t MainForm",
-                "q mid / quick ymm4",
-                "c コピー / command 設定",
-                "s / setting / 設定"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Get("palette.dialog.example.quickAccessRoot"),
+                UiText.Get("palette.dialog.example.markRoot"),
+                UiText.Get("palette.dialog.example.archiveRoot"),
+                UiText.Get("palette.dialog.example.openHomeCategory"),
+                UiText.Get("palette.dialog.example.tabSearch"),
+                UiText.Get("palette.dialog.example.destinationSearch"),
+                UiText.Get("palette.dialog.example.functionSearch"),
+                UiText.Get("palette.dialog.example.settingsSearch")
             };
         }
 
@@ -1683,40 +1769,40 @@ public sealed class CommandPaletteDialog : Form
         {
             "Q" => new[]
             {
-                "入力例",
-                "Q : QuickAccess",
-                "Q 1 / Q1   : 1番候補へ移動",
-                "Q R / QR   : 最近へ移動",
-                "Q H / QH   : 履歴へ移動"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Get("palette.dialog.example.quickAccessRoot"),
+                UiText.Get("palette.dialog.example.quickAccessFirst"),
+                UiText.Get("palette.dialog.example.quickAccessRecent"),
+                UiText.Get("palette.dialog.example.quickAccessHistory")
             },
             "M" => new[]
             {
-                "入力例",
-                "M : MarkSlot",
-                "M 1 / M1   : Slot1を復元",
-                "M R 1 / MR1: スロット1を復元",
-                "M S 1 / MS1: 保存系候補"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Get("palette.dialog.example.markRoot"),
+                UiText.Get("palette.dialog.example.markRestore"),
+                UiText.Get("palette.dialog.example.markRestoreLong"),
+                UiText.Get("palette.dialog.example.markSave")
             },
             "A" => new[]
             {
-                "入力例",
-                "A : Archive",
-                "A L / AL   : 一覧を表示",
-                "A S / AS   : SHA候補を表示",
-                "A H SHA256 / AHSHA256: SHA256を表示",
-                "A H CRC32 / AHCRC32: CRC32を表示",
-                "A T / AT   : 後続Phase対象"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Get("palette.dialog.example.archiveRoot"),
+                UiText.Get("palette.dialog.example.archiveList"),
+                UiText.Get("palette.dialog.example.archiveHash"),
+                UiText.Get("palette.dialog.example.archiveSha256"),
+                UiText.Get("palette.dialog.example.archiveCrc32"),
+                UiText.Get("palette.dialog.example.archiveDeferred")
             },
             _ => new[]
             {
-                "入力例",
-                "Q : QuickAccess",
-                "M : MarkSlot",
-                "A : Archive",
-                "tab png / t MainForm",
-                "q mid / quick ymm4",
-                "c コピー / command 設定",
-                "s / setting / 設定"
+                UiText.Get("palette.dialog.example.title"),
+                UiText.Get("palette.dialog.example.quickAccessRoot"),
+                UiText.Get("palette.dialog.example.markRoot"),
+                UiText.Get("palette.dialog.example.archiveRoot"),
+                UiText.Get("palette.dialog.example.tabSearch"),
+                UiText.Get("palette.dialog.example.destinationSearch"),
+                UiText.Get("palette.dialog.example.functionSearch"),
+                UiText.Get("palette.dialog.example.settingsSearch")
             }
         };
     }
@@ -1724,39 +1810,39 @@ public sealed class CommandPaletteDialog : Form
     private static string BuildLayerShortDetailText(CommandLauncherCommand command)
     {
         string target = BuildLayerTargetText(command);
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
-            "QuickAccess" => $"移動先: {TruncateLayerPath(target, 36)}",
-            "Mark" => $"復元元: {TruncateLayerPath(target, 28)}",
-            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => $"対象: {TruncateLayerPath(target, 28)}",
-            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => "後続Phase対象",
-            "Archive" => $"対象: {TruncateLayerPath(target, 28)}",
+            "QuickAccess" => UiText.Format("palette.dialog.layer.destination", TruncateLayerPath(target, 36)),
+            "Mark" => UiText.Format("palette.dialog.layer.restoreSource", TruncateLayerPath(target, 28)),
+            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => FormatDetailLabel("palette.dialog.label.target", TruncateLayerPath(target, 28)),
+            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => UiText.Get("palette.layer.archive.testDeferred"),
+            "Archive" => FormatDetailLabel("palette.dialog.label.target", TruncateLayerPath(target, 28)),
             _ => target
         };
     }
 
-    private static string BuildUniversalSectionedDetailText(PaletteListItem item, CommandLauncherCommand command)
+    private static string BuildUniversalSectionedDetailText(CommandLauncherCommand command)
     {
         if (!string.IsNullOrWhiteSpace(command.ResolveNonExecutableMessage()))
         {
             return BuildAttentionText(command);
         }
 
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
             "Tab" => string.IsNullOrWhiteSpace(command.SecondaryText)
-                ? "切り替え"
-                : $"Path: {TruncateLayerPath(command.SecondaryText, 34)}",
+                ? UiText.Get("palette.dialog.action.switchTab")
+                : UiText.Format("palette.dialog.layer.pathDetail", TruncateLayerPath(command.SecondaryText, 34)),
             "QuickAccess" => string.IsNullOrWhiteSpace(command.SecondaryText)
-                ? "現在タブで開く"
-                : $"Path: {TruncateLayerPath(command.SecondaryText, 34)}",
+                ? UiText.Get("palette.dialog.action.openInCurrentTab")
+                : UiText.Format("palette.dialog.layer.pathDetail", TruncateLayerPath(command.SecondaryText, 34)),
             "Command" => string.IsNullOrWhiteSpace(command.Description)
-                ? "機能"
+                ? UiText.Get("palette.section.functions")
                 : TruncateLayerDetail(command.Description, 36),
             "Setting" => string.IsNullOrWhiteSpace(command.Description)
-                ? "設定"
+                ? UiText.Get("palette.section.settings")
                 : TruncateLayerDetail(command.Description, 36),
-            _ => item.SectionTitle ?? string.Empty
+            _ => ResolveCategoryDisplay(command)
         };
     }
 
@@ -1767,57 +1853,58 @@ public sealed class CommandPaletteDialog : Form
             return BuildAttentionText(command);
         }
 
-        return command.Category switch
+        return GetStableCategory(command) switch
         {
-            "QuickAccess" => "移動",
-            "Mark" => "復元",
-            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => "一覧",
-            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => "後続Phase対象",
-            "Archive" => "計算",
-            _ => "実行"
+            "QuickAccess" => UiText.Get("palette.layer.quickAccess.move"),
+            "Mark" => UiText.Get("palette.layer.markSlot.restore"),
+            "Archive" when string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase) => UiText.Get("palette.layer.archive.list"),
+            "Archive" when string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase) => UiText.Get("palette.layer.archive.testDeferred"),
+            "Archive" => UiText.Get("palette.dialog.layer.calculate"),
+            _ => UiText.Get("palette.dialog.action.executeShort")
         };
     }
 
     private static string BuildLayerDetailText(CommandLauncherCommand command)
     {
-        if (command.Category == "QuickAccess")
+        string category = GetStableCategory(command);
+        if (category == "QuickAccess")
         {
             if (!string.IsNullOrWhiteSpace(command.SecondaryText))
             {
-                return $"移動先: {command.SecondaryText}";
+                return UiText.Format("palette.dialog.layer.destination", command.SecondaryText);
             }
 
-            return "移動先: 未設定";
+            return UiText.Get("palette.dialog.layer.destinationUnset");
         }
 
-        if (command.Category == "Mark")
+        if (category == "Mark")
         {
             return string.IsNullOrWhiteSpace(command.SecondaryText)
-                ? "復元元: 未設定"
-                : $"復元元: {command.SecondaryText}";
+                ? UiText.Get("palette.dialog.layer.restoreSourceUnset")
+                : UiText.Format("palette.dialog.layer.restoreSource", command.SecondaryText);
         }
 
-        if (command.Category == "Archive")
+        if (category == "Archive")
         {
             if (string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase))
             {
                 return string.IsNullOrWhiteSpace(command.SecondaryText)
-                    ? "対象: 対象なし"
-                    : $"対象: {command.SecondaryText}";
+                    ? UiText.Get("palette.dialog.layer.targetNone")
+                    : FormatDetailLabel("palette.dialog.label.target", command.SecondaryText);
             }
 
             if (string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase))
             {
-                return "後続Phase対象";
+                return UiText.Get("palette.layer.archive.testDeferred");
             }
 
             return string.IsNullOrWhiteSpace(command.SecondaryText)
-                ? "対象: 対象なし"
-                : $"対象: {command.SecondaryText}";
+                ? UiText.Get("palette.dialog.layer.targetNone")
+                : FormatDetailLabel("palette.dialog.label.target", command.SecondaryText);
         }
 
         if (!string.IsNullOrWhiteSpace(command.Description) &&
-            !string.Equals(command.Description, BuildLayerActionText(command), StringComparison.OrdinalIgnoreCase))
+            command.Id.StartsWith("layer.", StringComparison.OrdinalIgnoreCase))
         {
             return command.Description;
         }
@@ -1832,49 +1919,51 @@ public sealed class CommandPaletteDialog : Form
 
     private static string BuildNonExecutableDetailText(CommandLauncherCommand command)
     {
-        bool isMarkSlotSave = command.Category == "Mark" &&
+        bool isMarkSlotSave = GetStableCategory(command) == "Mark" &&
             command.Id.StartsWith("layer.markslot.save.", StringComparison.OrdinalIgnoreCase);
-        bool isArchiveTest = command.Category == "Archive" &&
+        bool isArchiveTest = GetStableCategory(command) == "Archive" &&
             string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase);
-        bool isArchiveList = command.Category == "Archive" &&
+        bool isArchiveList = GetStableCategory(command) == "Archive" &&
             string.Equals(command.Id, "layer.archive.list", StringComparison.OrdinalIgnoreCase);
-        bool isArchiveHash = command.Category == "Archive" &&
+        bool isArchiveHash = GetStableCategory(command) == "Archive" &&
             command.Id.StartsWith("layer.archive.hash.", StringComparison.OrdinalIgnoreCase);
 
-        string title = isArchiveTest ? "⚠ 現在は実行できません" : "⚠ 実行できません";
+        string title = UiText.Get(isArchiveTest
+            ? "palette.dialog.attention.currentlyUnavailable"
+            : "palette.dialog.attention.cannotExecute");
         string reason = !string.IsNullOrWhiteSpace(command.ResolveNonExecutableMessage())
             ? command.ResolveNonExecutableMessage()!
-            : "現在は実行できません。";
+            : UiText.Get("palette.status.notExecutable");
         string action = isArchiveTest
-            ? "対処: 今回のPhaseでは実行できません。"
+            ? UiText.Get("palette.dialog.attention.deferredAction")
             : isMarkSlotSave
-                ? "対処: 今回のPhaseでは保存できません。"
+                ? UiText.Get("palette.dialog.attention.saveDeferredAction")
             : isArchiveList
-                ? "対処: ZIPなどのアーカイブファイルを選択してください。"
+                ? UiText.Get("palette.dialog.attention.chooseArchiveAction")
                 : isArchiveHash
-                    ? $"対処: ファイルを選択してから {command.LayerBadge ?? "A H"} を実行してください。"
-                    : "対処: 選択内容を確認してください。";
+                    ? UiText.Format("palette.dialog.attention.chooseFilesAction", command.LayerBadge ?? "A H")
+                    : UiText.Get("palette.dialog.attention.checkSelectionAction");
 
         return string.Join(Environment.NewLine, new[]
         {
             title,
-            $"理由: {reason}",
+            FormatDetailLabel("palette.dialog.label.reason", reason),
             action,
-            $"入力: {BuildLayerSelectionText(command)}"
+            FormatDetailLabel("palette.dialog.label.input", BuildLayerSelectionText(command))
         });
     }
 
     private void ShowNonExecutableFeedback(CommandLauncherCommand command)
     {
-        string message = command.ResolveNonExecutableMessage() ?? "現在は実行できません。";
-        string title = command.Category == "Archive" && string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase)
-            ? "現在は実行できません"
-            : "実行できません";
+        string message = command.ResolveNonExecutableMessage() ?? UiText.Get("palette.status.notExecutable");
+        string title = GetStableCategory(command) == "Archive" && string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase)
+            ? UiText.Get("palette.dialog.attention.currentlyUnavailable")
+            : UiText.Get("palette.dialog.attention.cannotExecute");
 
         string attention = BuildNonExecutableFeedback(command);
         _detailAttentionLabel.Visible = true;
         _detailAttentionLabel.Text = attention;
-        _detailActionLabel.Text = $"実行: {attention}";
+        _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", attention);
         _statusLabel.Text = attention;
 
         MessageBox.Show(this, message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1886,8 +1975,8 @@ public sealed class CommandPaletteDialog : Form
 
     private bool ShowCommandPaletteConfirm(CommandLauncherCommand command)
     {
-        string title = command.DisplayName ?? command.Title ?? "確認";
-        string body = CommandPaletteSafetyTextHelper.BuildDetailText(command, command.Description ?? command.Subtitle);
+        string title = command.DisplayName ?? command.Title ?? UiText.Get("palette.dialog.confirm.title");
+        string body = BuildDialogSafetyDetailText(command, command.Description ?? command.Subtitle);
         return CommandPaletteConfirmDialog.Show(this, title, body, command.SafetyInfo.IsDestructive);
     }
 
@@ -1895,11 +1984,13 @@ public sealed class CommandPaletteDialog : Form
     {
         string message = !string.IsNullOrWhiteSpace(command.ResolveNonExecutableMessage())
             ? command.ResolveNonExecutableMessage()!
-            : "現在は実行できません。";
+            : UiText.Get("palette.status.notExecutable");
 
-        return command.Category == "Archive" && string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase)
-            ? $"⚠ 現在は実行できません: {message}"
-            : $"⚠ 実行できません: {message}";
+        return UiText.Format(
+            GetStableCategory(command) == "Archive" && string.Equals(command.Id, "layer.archive.test", StringComparison.OrdinalIgnoreCase)
+                ? "palette.dialog.attention.currentlyUnavailableMessage"
+                : "palette.dialog.attention.cannotExecuteMessage",
+            message);
     }
 
     private static string BuildLayerSelectionText(CommandLauncherCommand command)
@@ -1908,6 +1999,95 @@ public sealed class CommandPaletteDialog : Form
         string title = command.DisplayName ?? string.Empty;
         return string.Join(" ", new[] { badge, title }.Where(text => !string.IsNullOrWhiteSpace(text)));
     }
+
+    private static string BuildDialogInlineSafetyText(CommandLauncherCommand command)
+    {
+        string classification = UiText.Format("palette.dialog.safety.classification", BuildSafetyLevelLabel(command.SafetyLevel));
+        string? target = BuildSafetyTargetSummary(command);
+        string? reason = command.SafetyInfo.ReasonText ?? command.ResolveNonExecutableMessage();
+
+        return command.SafetyLevel switch
+        {
+            CommandPaletteSafetyLevel.Safe => classification,
+            CommandPaletteSafetyLevel.Confirm => JoinAttentionText(classification, target),
+            CommandPaletteSafetyLevel.Unsupported or CommandPaletteSafetyLevel.Deferred => JoinAttentionText(classification, reason),
+            _ => JoinAttentionText(classification, reason)
+        };
+    }
+
+    private static string BuildDialogSafetyDetailText(CommandLauncherCommand command, string? baseDescription = null)
+    {
+        var lines = new List<string>();
+        if (!string.IsNullOrWhiteSpace(baseDescription))
+        {
+            lines.Add(baseDescription);
+        }
+
+        lines.Add(UiText.Format("palette.dialog.safety.classification", BuildSafetyLevelLabel(command.SafetyLevel)));
+        lines.Add(UiText.Format(
+            "palette.dialog.safety.confirmation",
+            UiText.Get(command.SafetyLevel == CommandPaletteSafetyLevel.Confirm
+                ? "palette.dialog.safety.yes"
+                : "palette.dialog.safety.no")));
+
+        if (!string.IsNullOrWhiteSpace(command.SafetyInfo.TargetKindText))
+        {
+            lines.Add(FormatDetailLabel("palette.dialog.safety.targetKind", command.SafetyInfo.TargetKindText));
+        }
+        if (!string.IsNullOrWhiteSpace(command.SafetyInfo.TargetCountText))
+        {
+            lines.Add(FormatDetailLabel("palette.dialog.safety.targetCount", command.SafetyInfo.TargetCountText));
+        }
+        if (!string.IsNullOrWhiteSpace(command.SafetyInfo.RepresentativePath))
+        {
+            lines.Add(FormatDetailLabel("palette.dialog.safety.representativePath", command.SafetyInfo.RepresentativePath));
+        }
+        if (!string.IsNullOrWhiteSpace(command.SafetyInfo.DestinationOrOutputText))
+        {
+            lines.Add(FormatDetailLabel("palette.dialog.safety.destination", command.SafetyInfo.DestinationOrOutputText));
+        }
+
+        lines.Add(FormatDetailLabel(
+            "palette.dialog.safety.destructive",
+            UiText.Get(command.SafetyInfo.IsDestructive ? "palette.dialog.safety.yes" : "palette.dialog.safety.no")));
+
+        if (!string.IsNullOrWhiteSpace(command.SafetyInfo.ImpactText))
+        {
+            lines.Add(FormatDetailLabel("palette.dialog.safety.impact", command.SafetyInfo.ImpactText));
+        }
+
+        string? reason = command.SafetyInfo.ReasonText ?? command.ResolveNonExecutableMessage();
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            lines.Add(FormatDetailLabel("palette.dialog.label.reason", reason));
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private static string BuildSafetyLevelLabel(CommandPaletteSafetyLevel safetyLevel)
+    {
+        return safetyLevel switch
+        {
+            CommandPaletteSafetyLevel.Safe => UiText.Get("palette.dialog.safety.level.safe"),
+            CommandPaletteSafetyLevel.Confirm => UiText.Get("palette.dialog.safety.level.confirm"),
+            CommandPaletteSafetyLevel.Unsupported => UiText.Get("palette.dialog.safety.level.unsupported"),
+            CommandPaletteSafetyLevel.Deferred => UiText.Get("palette.dialog.safety.level.deferred"),
+            _ => safetyLevel.ToString()
+        };
+    }
+
+    private static string? BuildSafetyTargetSummary(CommandLauncherCommand command)
+    {
+        string[] parts = new[] { command.SafetyInfo.TargetKindText, command.SafetyInfo.TargetCountText }
+            .Where(static text => !string.IsNullOrWhiteSpace(text))
+            .Select(static text => text!)
+            .ToArray();
+        return parts.Length == 0 ? null : string.Join(" ", parts);
+    }
+
+    private static string JoinAttentionText(params string?[] parts)
+        => string.Join(" / ", parts.Where(static text => !string.IsNullOrWhiteSpace(text)));
 
     private void UpdateDetailPane()
     {
@@ -1935,11 +2115,11 @@ public sealed class CommandPaletteDialog : Form
             SetLayerDetailExpanded(true);
             _detailAttentionLabel.Visible = false;
             _detailAttentionLabel.Text = string.Empty;
-            _detailLayerLabel.Text = "Layer: -";
-            _detailTypeLabel.Text = "種別: -";
-            _detailActionLabel.Text = "実行: -";
-            _detailTargetLabel.Text = "対象: -";
-            _detailInputLabel.Text = "入力: -";
+            _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.layer", "-");
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", "-");
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", "-");
+            _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", "-");
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", "-");
             _detailDescriptionBox.Text = string.Empty;
             _detailExampleBox.Text = BuildExampleText(null, _currentFilter);
             return;
@@ -1952,11 +2132,11 @@ public sealed class CommandPaletteDialog : Form
         }
 
         SetLayerDetailExpanded(true);
-        _detailLayerLabel.Text = $"Layer: {BuildLayerCategoryLabel(command.Category)}";
-        _detailTypeLabel.Text = $"種別: {BuildLayerEntryTypeLabel(command)}";
-        _detailActionLabel.Text = $"実行: {BuildLayerActionText(command)}";
-        _detailTargetLabel.Text = $"対象: {BuildLayerTargetText(command)}";
-        _detailInputLabel.Text = $"入力: {BuildLayerSelectionText(command)}";
+        _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.layer", BuildLayerCategoryLabel(GetStableCategory(command)));
+        _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", BuildLayerEntryTypeLabel(command));
+        _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", BuildLayerActionText(command));
+        _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", BuildLayerTargetText(command));
+        _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", BuildLayerSelectionText(command));
         _detailDescriptionBox.Text = BuildLayerDescriptionText(command);
         _detailExampleBox.Text = BuildExampleText(command, _currentFilter);
         _detailAttentionLabel.Visible = false;
@@ -1970,12 +2150,12 @@ public sealed class CommandPaletteDialog : Form
             SetLayerDetailExpanded(true);
             _detailAttentionLabel.Visible = false;
             _detailAttentionLabel.Text = string.Empty;
-            _detailLayerLabel.Text = "Section: Layer候補 / 通常検索";
-            _detailTypeLabel.Text = "種別: mixed mode";
-            _detailActionLabel.Text = "実行: Enterで選択コマンドを実行";
-            _detailTargetLabel.Text = "対象: layer候補と通常検索候補";
-            _detailInputLabel.Text = $"入力: {_currentFilter}";
-            _detailDescriptionBox.Text = "Layer候補と通常検索候補を同じ一覧で分けて表示します。";
+            _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.section", UiText.Get("palette.section.layerCandidates"));
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", UiText.Get("palette.dialog.detail.mixedMode"));
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", UiText.Get("palette.dialog.footer.executeSelected"));
+            _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", UiText.Get("palette.dialog.detail.mixedTarget"));
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", _currentFilter);
+            _detailDescriptionBox.Text = UiText.Get("palette.dialog.detail.mixedDescription");
             _detailExampleBox.Text = BuildExampleText(null, _currentFilterRaw);
             return;
         }
@@ -1985,18 +2165,18 @@ public sealed class CommandPaletteDialog : Form
             SetLayerDetailExpanded(true);
             _detailAttentionLabel.Visible = false;
             _detailAttentionLabel.Text = string.Empty;
-            _detailLayerLabel.Text = $"Section: {selected.HeaderText}";
-            _detailTypeLabel.Text = selected.HeaderText == "Layer候補"
-                ? "種別: layer候補の区切り"
-                : "種別: 通常検索の区切り";
-            _detailActionLabel.Text = "実行: Enterで実行されません";
-            _detailTargetLabel.Text = selected.HeaderText == "Layer候補"
-                ? "対象: layer候補"
-                : "対象: 通常検索候補";
-            _detailInputLabel.Text = $"入力: {_currentFilter}";
-            _detailDescriptionBox.Text = selected.HeaderText == "Layer候補"
-                ? "layer候補をまとめて表示しています。"
-                : "通常検索候補をまとめて表示しています。";
+            _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.section", selected.SectionTitle ?? selected.HeaderText);
+            _detailTypeLabel.Text = selected.SectionKey == "layer-candidates"
+                ? FormatDetailLabel("palette.dialog.label.type", UiText.Get("palette.dialog.detail.layerSection"))
+                : FormatDetailLabel("palette.dialog.label.type", UiText.Get("palette.dialog.detail.searchSection"));
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", UiText.Get("palette.dialog.footer.executeDisabled"));
+            _detailTargetLabel.Text = selected.SectionKey == "layer-candidates"
+                ? FormatDetailLabel("palette.dialog.label.target", UiText.Get("palette.dialog.detail.layerCandidates"))
+                : FormatDetailLabel("palette.dialog.label.target", UiText.Get("palette.dialog.detail.searchCandidates"));
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", _currentFilter);
+            _detailDescriptionBox.Text = selected.SectionKey == "layer-candidates"
+                ? UiText.Get("palette.dialog.detail.layerCandidatesDescription")
+                : UiText.Get("palette.dialog.detail.searchCandidatesDescription");
             _detailExampleBox.Text = BuildExampleText(null, _currentFilterRaw);
             return;
         }
@@ -2006,33 +2186,33 @@ public sealed class CommandPaletteDialog : Form
             SetLayerDetailExpanded(true);
             _detailAttentionLabel.Visible = false;
             _detailAttentionLabel.Text = string.Empty;
-            _detailLayerLabel.Text = "Section: -";
-            _detailTypeLabel.Text = "種別: -";
-            _detailActionLabel.Text = "実行: -";
-            _detailTargetLabel.Text = "対象: -";
-            _detailInputLabel.Text = $"入力: {_currentFilter}";
+            _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.section", "-");
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", "-");
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", "-");
+            _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", "-");
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", _currentFilter);
             _detailDescriptionBox.Text = string.Empty;
             _detailExampleBox.Text = BuildExampleText(null, _currentFilterRaw);
             return;
         }
 
         SetLayerDetailExpanded(true);
-        _detailLayerLabel.Text = $"Section: {selected.SectionTitle ?? "通常検索"}";
-        if (selected.SectionTitle == "Layer候補")
+        _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.section", selected.SectionTitle ?? UiText.Get("palette.section.standardSearch"));
+        if (selected.SectionKey == "layer-candidates")
         {
-            _detailTypeLabel.Text = $"種別: {BuildLayerEntryTypeLabel(command)}";
-            _detailActionLabel.Text = $"実行: {BuildLayerActionText(command)}";
-            _detailTargetLabel.Text = $"対象: {BuildLayerTargetText(command)}";
-            _detailInputLabel.Text = $"入力: {BuildLayerSelectionText(command)}";
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", BuildLayerEntryTypeLabel(command));
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", BuildLayerActionText(command));
+            _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", BuildLayerTargetText(command));
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", BuildLayerSelectionText(command));
             _detailDescriptionBox.Text = BuildLayerDescriptionText(command);
             _detailExampleBox.Text = BuildExampleText(command, _currentFilterRaw);
         }
         else
         {
-            _detailTypeLabel.Text = "種別: 通常検索";
-            _detailActionLabel.Text = "実行: Enterで選択コマンドを実行";
-            _detailTargetLabel.Text = $"対象: {command.Category}";
-            _detailInputLabel.Text = $"入力: {_currentFilter}";
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", UiText.Get("palette.section.standardSearch"));
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", UiText.Get("palette.dialog.footer.executeSelected"));
+            _detailTargetLabel.Text = UiText.Format("palette.detail.target", ResolveUniversalCategoryDisplay(command));
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", _currentFilter);
             _detailDescriptionBox.Text = BuildStandardCommandDetailText(command);
             _detailExampleBox.Text = BuildExampleText(null, _currentFilterRaw);
         }
@@ -2043,27 +2223,48 @@ public sealed class CommandPaletteDialog : Form
 
     private static string NormalizeUniversalKind(CommandLauncherCommand command)
     {
-        // command.Kind の内部値を日本語表示に正規化する
-        if (!string.IsNullOrWhiteSpace(command.Kind))
+        if (!string.IsNullOrWhiteSpace(command.KindKey))
         {
-            return command.Kind switch
+            return command.KindKey switch
             {
-                "Function" or "Command" or "機能" => "機能",
-                "Setting" or "設定" => "設定",
-                "Management" or "Admin" or "管理" => "管理",
-                _ => command.Kind
+                "functions" => UiText.Get("palette.section.functions"),
+                "settings" => UiText.Get("palette.section.settings"),
+                "management" => UiText.Get("palette.section.management"),
+                "tabs" or "tab" => UiText.Get("palette.dialog.scope.tabs"),
+                "destinations" or "quickaccess" or "quick-access" => UiText.Get("palette.dialog.scope.destinations"),
+                _ => command.Kind ?? command.KindKey
             };
         }
 
-        // Kind が未設定の場合は Category から推定
-        return command.Category switch
+        string categoryLabel = GetStableCategory(command) switch
         {
-            "Command" => "機能",
-            "Setting" => "設定",
-            "Tab" => "タブ",
-            "QuickAccess" => "移動先",
-            "Category" => "カテゴリ",
-            _ => command.Category ?? "機能"
+            "Command" => UiText.Get("palette.section.functions"),
+            "Setting" => UiText.Get("palette.section.settings"),
+            "Management" => UiText.Get("palette.section.management"),
+            "Tab" => UiText.Get("palette.dialog.scope.tabs"),
+            "QuickAccess" => UiText.Get("palette.dialog.scope.destinations"),
+            "Category" => UiText.Get("palette.dialog.scope.category"),
+            _ => string.Empty
+        };
+
+        return !string.IsNullOrWhiteSpace(categoryLabel)
+            ? categoryLabel
+            : !string.IsNullOrWhiteSpace(command.Kind)
+                ? command.Kind
+                : ResolveCategoryDisplay(command);
+    }
+
+    private static string ResolveUniversalCategoryDisplay(CommandLauncherCommand command)
+    {
+        return command.CategoryKey switch
+        {
+            "functions" => UiText.Get("palette.section.functions"),
+            "settings" => UiText.Get("palette.section.settings"),
+            "management" => UiText.Get("palette.section.management"),
+            "archive" => UiText.Get("palette.dialog.category.archive"),
+            "tabs" or "tab" => UiText.Get("palette.dialog.scope.tabs"),
+            "destinations" or "quickaccess" or "quick-access" => UiText.Get("palette.dialog.scope.destinations"),
+            _ => ResolveCategoryDisplay(command)
         };
     }
 
@@ -2082,16 +2283,17 @@ public sealed class CommandPaletteDialog : Form
         {
             SetUniversalSectionedDetailVisibility(showFullDetail: false);
             _detailTypeLabel.Text = selected.HeaderText;
-            _detailLayerLabel.Text = "グループ";
+            _detailLayerLabel.Text = UiText.Get("palette.dialog.detail.group");
             return;
         }
 
         if (selected.IsMoreRow)
         {
             SetUniversalSectionedDetailVisibility(showFullDetail: false);
-            _detailTypeLabel.Text = (selected.HeaderText ?? string.Empty).Replace("残り", "さらに");
-            _detailLayerLabel.Text = "表示";
-            _detailDescriptionBox.Text = "クリックまたはEnterで残りのすべての候補を展開します。";
+            int remaining = Math.Max(0, selected.TotalCount - selected.VisibleCount);
+            _detailTypeLabel.Text = UiText.Format("palette.section.showMore", remaining);
+            _detailLayerLabel.Text = UiText.Get("palette.dialog.detail.view");
+            _detailDescriptionBox.Text = UiText.Get("palette.dialog.footer.expandMore");
             _detailDescriptionBox.Visible = true;
             _detailStack.RowStyles[4] = new RowStyle(SizeType.AutoSize);
             return;
@@ -2126,7 +2328,7 @@ public sealed class CommandPaletteDialog : Form
         _detailTypeLabel.Padding = new Padding(4, 2, 4, 2);
         _detailTypeLabel.Margin = new Padding(0, 2, 0, 2);
 
-        string inlineStatusText = CommandPaletteSafetyTextHelper.BuildInlineStatusText(command);
+        string inlineStatusText = BuildDialogInlineSafetyText(command);
         _detailAttentionLabel.Text = inlineStatusText;
         _detailAttentionLabel.Visible = !string.IsNullOrWhiteSpace(inlineStatusText) &&
             command.SafetyLevel != CommandPaletteSafetyLevel.Safe;
@@ -2149,7 +2351,7 @@ public sealed class CommandPaletteDialog : Form
             _detailStack.RowStyles[6] = new RowStyle(SizeType.Absolute, 0);
         }
 
-        string safetyDetailText = CommandPaletteSafetyTextHelper.BuildDetailText(command);
+        string safetyDetailText = BuildDialogSafetyDetailText(command);
         if (!string.IsNullOrWhiteSpace(safetyDetailText))
         {
             if (_detailDescriptionBox.Visible && !string.IsNullOrWhiteSpace(_detailDescriptionBox.Text))
@@ -2170,12 +2372,7 @@ public sealed class CommandPaletteDialog : Form
 
         // [Enter] caption は _detailActionLabel
         // Enter値: _universalEnterValueLabel（PopulateActionGuides不使用）
-        string actionText = BuildUniversalActionText(command);
-        if (actionText.StartsWith("Enter: ", StringComparison.OrdinalIgnoreCase))
-        {
-            actionText = actionText["Enter: ".Length..];
-        }
-        _universalEnterValueLabel.Text = actionText;
+        _universalEnterValueLabel.Text = BuildUniversalActionText(command);
 
         if (command.SafetyLevel == CommandPaletteSafetyLevel.Safe)
         {
@@ -2199,11 +2396,11 @@ public sealed class CommandPaletteDialog : Form
             SetLayerDetailExpanded(true);
             _detailAttentionLabel.Visible = false;
             _detailAttentionLabel.Text = string.Empty;
-            _detailLayerLabel.Text = "Layer: Command Palette";
-            _detailTypeLabel.Text = "種別: 通常検索 / Layer入口";
-            _detailActionLabel.Text = "実行: Enterで選択コマンドを実行";
-            _detailTargetLabel.Text = "対象: コマンド検索";
-            _detailInputLabel.Text = "入力: Q / M / A で layer";
+            _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.layer", UiText.Get("palette.title"));
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", UiText.Get("palette.dialog.detail.standardAndLayer"));
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", UiText.Get("palette.dialog.footer.executeSelected"));
+            _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", UiText.Get("palette.dialog.detail.commandSearch"));
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", UiText.Get("palette.dialog.detail.layerShortcuts"));
             _detailDescriptionBox.Text = BuildStandardCommandDetailText(command);
         }
         else
@@ -2211,11 +2408,11 @@ public sealed class CommandPaletteDialog : Form
             SetLayerDetailExpanded(true);
             _detailAttentionLabel.Visible = false;
             _detailAttentionLabel.Text = string.Empty;
-            _detailLayerLabel.Text = "Layer: Command Palette";
-            _detailTypeLabel.Text = "種別: 使い方";
-            _detailActionLabel.Text = "実行: Enterで選択コマンドを実行";
-            _detailTargetLabel.Text = "対象: コマンド検索";
-            _detailInputLabel.Text = "入力: Q / M / A で layer";
+            _detailLayerLabel.Text = UiText.Format("palette.dialog.detail.layer", UiText.Get("palette.title"));
+            _detailTypeLabel.Text = FormatDetailLabel("palette.dialog.label.type", UiText.Get("palette.dialog.help.title"));
+            _detailActionLabel.Text = FormatDetailLabel("palette.dialog.label.action", UiText.Get("palette.dialog.footer.executeSelected"));
+            _detailTargetLabel.Text = FormatDetailLabel("palette.dialog.label.target", UiText.Get("palette.dialog.detail.commandSearch"));
+            _detailInputLabel.Text = FormatDetailLabel("palette.dialog.label.input", UiText.Get("palette.dialog.detail.layerShortcuts"));
             _detailDescriptionBox.Text = BuildStandardHelpText(_currentFilter);
         }
 
@@ -2300,7 +2497,7 @@ public sealed class CommandPaletteDialog : Form
         _detailStack.SetRow(_detailExampleBox, 13);
 
         // caption スタイルを専用ラベルに適用
-        _detailTargetLabel.Text = "キー";
+        _detailTargetLabel.Text = UiText.Get("palette.dialog.label.key");
         _detailTargetLabel.Font = new Font(FontFamily.GenericSansSerif, 9F, FontStyle.Bold);
         _detailTargetLabel.ForeColor = Color.FromArgb(30, 60, 90);
         _detailTargetLabel.BackColor = Color.FromArgb(232, 240, 250);
@@ -2366,7 +2563,7 @@ public sealed class CommandPaletteDialog : Form
         _detailKeyContainer.Controls.Clear();
         if (string.IsNullOrWhiteSpace(keyBindingText))
         {
-            _detailKeyContainer.Controls.Add(CreateKeyCapLabel("未割り当て", false));
+            _detailKeyContainer.Controls.Add(CreateKeyCapLabel(UiText.Get("palette.dialog.key.unassigned"), false));
             return;
         }
 
@@ -2438,7 +2635,7 @@ public sealed class CommandPaletteDialog : Form
         escPanel.Controls.Add(CreateKeyCapLabel("Esc", true));
         escPanel.Controls.Add(new Label
         {
-            Text = "閉じる",
+            Text = UiText.Get("palette.dialog.footer.close"),
             AutoSize = true,
             Font = new Font(FontFamily.GenericSansSerif, 9.5F, FontStyle.Regular),
             ForeColor = Color.FromArgb(70, 70, 70),
@@ -2453,16 +2650,16 @@ public sealed class CommandPaletteDialog : Form
         string[] lines = query.IsLayered
             ? new[]
             {
-                "使い方",
-                "文字入力 : コマンド検索",
-                "Enter : 選択コマンドを実行"
+                UiText.Get("palette.dialog.help.title"),
+                UiText.Get("palette.dialog.help.typeToSearch"),
+                UiText.Get("palette.dialog.help.enterExecute")
             }
             : new[]
             {
-                "使い方",
-                "文字入力 : コマンド検索",
-                "Enter : 選択コマンドを実行",
-                "Q / M / A : layer 入口"
+                UiText.Get("palette.dialog.help.title"),
+                UiText.Get("palette.dialog.help.typeToSearch"),
+                UiText.Get("palette.dialog.help.enterExecute"),
+                UiText.Get("palette.dialog.help.layerShortcut")
             };
 
         return string.Join(Environment.NewLine, lines);
@@ -2477,8 +2674,8 @@ public sealed class CommandPaletteDialog : Form
             lines.Add(status);
         }
 
-        lines.Add("Enter: 選択コマンドを実行");
-        lines.Add("Q / M / A で layer");
+        lines.Add(UiText.Get("palette.dialog.help.enterExecute"));
+        lines.Add(UiText.Get("palette.dialog.help.layerShortcut"));
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -2656,13 +2853,16 @@ public sealed class CommandPaletteDialog : Form
     {
         if (item.IsSectionHeader)
         {
-            return item.HeaderText switch
+            return item.SectionKey switch
             {
-                "カテゴリ選択ホーム" => "カテゴリ選択ホーム。番号キー、クリック、Enter でカテゴリを開けます。",
-                "開いているタブ" => "現在開いているタブの一覧です。",
-                "移動先" => "QuickAccess の登録先一覧です。",
-                "機能" => "安全な機能一覧です。",
-                "設定" => "設定画面や関連入口の一覧です。",
+                "home" => UiText.Get("palette.dialog.tooltip.home"),
+                "tabs" => UiText.Get("palette.dialog.tooltip.tabs"),
+                "destinations" => UiText.Get("palette.dialog.tooltip.destinations"),
+                "functions" => UiText.Get("palette.dialog.tooltip.functions"),
+                "settings" => UiText.Get("palette.dialog.tooltip.settings"),
+                "management" => UiText.Get("palette.dialog.tooltip.management"),
+                "layer-candidates" => UiText.Get("palette.dialog.tooltip.layerCandidates"),
+                "standard-search" => UiText.Get("palette.dialog.tooltip.standardSearch"),
                 _ => item.HeaderText
             };
         }
@@ -2675,7 +2875,7 @@ public sealed class CommandPaletteDialog : Form
         var lines = new List<string>();
         if (!string.IsNullOrWhiteSpace(item.NumberText))
         {
-            lines.Add($"No: {item.NumberText}");
+            lines.Add(UiText.Format("palette.dialog.tooltip.number", item.NumberText));
         }
 
         lines.Add(command.DisplayName);
@@ -2688,7 +2888,7 @@ public sealed class CommandPaletteDialog : Form
 
         if (!string.IsNullOrWhiteSpace(command.SecondaryText))
         {
-            lines.Add($"詳細: {command.SecondaryText}");
+            lines.Add(UiText.Format("palette.dialog.tooltip.details", command.SecondaryText));
         }
 
         return string.Join(Environment.NewLine, lines);
@@ -2711,11 +2911,14 @@ public sealed class CommandPaletteDialog : Form
 
         if (item.IsMoreRow)
         {
-            if (!string.IsNullOrEmpty(item.SectionTitle))
+            if (!string.IsNullOrEmpty(item.SectionKey))
             {
                 _pendingMoreRowRestoreIndex = _commandListBox.SelectedIndex;
                 _pendingMoreRowRestoreTopIndex = _commandListBox.TopIndex;
-                _expandedSections.Add(item.SectionTitle);
+                if (!string.IsNullOrEmpty(item.SectionKey))
+                {
+                    _expandedSections.Add(item.SectionKey);
+                }
                 FilterCommands();
             }
             return;
@@ -2971,10 +3174,10 @@ public sealed class CommandPaletteDialog : Form
     {
         if (string.IsNullOrWhiteSpace(_selectedUniversalSearchScopeLabel))
         {
-            return "カテゴリ選択ホーム";
+            return UiText.Get("palette.navigation.home");
         }
 
-        return $"カテゴリ選択ホーム > {_selectedUniversalSearchScopeLabel}";
+        return UiText.Format("palette.dialog.breadcrumb.scope", _selectedUniversalSearchScopeLabel);
     }
 
     private static string BuildScopePrefix(CommandPaletteUniversalSearchService.UniversalSearchScope scope)
@@ -2993,11 +3196,11 @@ public sealed class CommandPaletteDialog : Form
     {
         return scope switch
         {
-            CommandPaletteUniversalSearchService.UniversalSearchScope.Tabs => "開いているタブ",
-            CommandPaletteUniversalSearchService.UniversalSearchScope.Destinations => "移動先",
-            CommandPaletteUniversalSearchService.UniversalSearchScope.Functions => "機能",
-            CommandPaletteUniversalSearchService.UniversalSearchScope.Settings => "設定",
-            _ => "カテゴリ"
+            CommandPaletteUniversalSearchService.UniversalSearchScope.Tabs => UiText.Get("palette.dialog.scope.tabs"),
+            CommandPaletteUniversalSearchService.UniversalSearchScope.Destinations => UiText.Get("palette.dialog.scope.destinations"),
+            CommandPaletteUniversalSearchService.UniversalSearchScope.Functions => UiText.Get("palette.section.functions"),
+            CommandPaletteUniversalSearchService.UniversalSearchScope.Settings => UiText.Get("palette.section.settings"),
+            _ => UiText.Get("palette.dialog.scope.category")
         };
     }
 
@@ -3029,9 +3232,13 @@ public sealed class CommandPaletteDialog : Form
 
     private bool IsUniversalSearchHomePresentation()
     {
-        return _currentPresentation.Sections is { Count: > 0 } sections &&
-               sections.Count == 1 &&
-               string.Equals(sections[0].Title, "カテゴリ選択ホーム", StringComparison.OrdinalIgnoreCase);
+        if (_currentPresentation.Sections is not { Count: 1 } sections)
+        {
+            return false;
+        }
+
+        string?[] scopeTokens = sections[0].Commands.Select(static command => command.QueryInsertText).ToArray();
+        return scopeTokens.SequenceEqual(new string?[] { "tab", "q", "c", "s" }, StringComparer.OrdinalIgnoreCase);
     }
 
     private int GetUniversalSearchHomeCommandItemIndex(int shortcutIndex)
@@ -3115,8 +3322,8 @@ public sealed class CommandPaletteDialog : Form
             string indicator = item.IsExpanded ? "▼" : "▶";
             string headerText = item.HeaderText switch
             {
-                "Favorite" => "★ Favorite",
-                "Recent" => "最近使ったコマンド",
+                "Favorite" => UiText.Get("palette.category.favorite"),
+                "Recent" => UiText.Get("palette.category.recent"),
                 _ => item.HeaderText
             };
             string text = $"{indicator} {headerText}";
@@ -3148,7 +3355,7 @@ public sealed class CommandPaletteDialog : Form
         using var secondaryBrush = new SolidBrush(isSelected ? e.ForeColor : Color.DimGray);
 
         // Category (Right aligned)
-        string category = cmd.Category;
+        string category = ResolveCategoryDisplay(cmd);
         var categorySize = TextRenderer.MeasureText(category, e.Font!);
         int categoryX = rightEdge - categorySize.Width;
         e.Graphics.DrawString(category, e.Font!, categoryBrush, categoryX, e.Bounds.Y + 2);
@@ -3191,8 +3398,8 @@ public sealed class CommandPaletteDialog : Form
             string indicator = item.IsExpanded ? "▼" : "▶";
             string headerText = item.HeaderText switch
             {
-                "Favorite" => "★ Favorite",
-                "Recent" => "最近使ったコマンド",
+                "Favorite" => UiText.Get("palette.category.favorite"),
+                "Recent" => UiText.Get("palette.category.recent"),
                 _ => item.HeaderText
             };
             string text = $"{indicator} {headerText}";
@@ -3323,7 +3530,8 @@ public sealed class CommandPaletteDialog : Form
         using var textBrush = new SolidBrush(isSelected ? e.ForeColor : Color.FromArgb(20, 90, 180));
         using var boldFont = new Font(e.Font!, FontStyle.Bold);
 
-        string text = (item.HeaderText ?? string.Empty).Replace("残り", "さらに");
+        int remaining = Math.Max(0, item.TotalCount - item.VisibleCount);
+        string text = UiText.Format("palette.section.showMore", remaining);
 
         TextRenderer.DrawText(
             e.Graphics,

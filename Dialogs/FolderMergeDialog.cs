@@ -1,5 +1,6 @@
 ﻿using MidFD.Models;
 using MidFD.Helpers;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -14,12 +15,13 @@ public sealed class FolderMergeDialog : Form
     public FolderMergeDialog(string sourcePath, string destPath, string operationLabel = "コピー")
     {
         string folderName = Path.GetFileName(destPath);
-        string sourceLabelText = $"{operationLabel}元";
-        string destinationLabelText = $"{operationLabel}先";
-        string mergeActionText = operationLabel == "移動" ? "統合して移動" : "統合してコピー";
-        string skipActionText = operationLabel == "移動" ? "このフォルダは移動しない" : "このフォルダはコピーしない";
+        bool isMove = operationLabel == "移動";
+        string sourceLabelText = UiText.Get(isMove ? "dialog.folder_merge.source_move" : "dialog.folder_merge.source_copy");
+        string destinationLabelText = UiText.Get(isMove ? "dialog.folder_merge.destination_move" : "dialog.folder_merge.destination_copy");
+        string mergeActionText = UiText.Get(isMove ? "dialog.folder_merge.merge_move" : "dialog.folder_merge.merge_copy");
+        string skipActionText = UiText.Get(isMove ? "dialog.folder_merge.skip_move" : "dialog.folder_merge.skip_copy");
 
-        Text = "同名フォルダ衝突";
+        Text = UiText.Get("dialog.folder_merge.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -37,7 +39,7 @@ public sealed class FolderMergeDialog : Form
             BorderStyle = BorderStyle.FixedSingle,
             AutoEllipsis = true,
             TextAlign = ContentAlignment.MiddleLeft,
-            Text = $"{destinationLabelText}に '{folderName}' フォルダがあります"
+            Text = UiText.Format("dialog.folder_merge.folder_exists", destinationLabelText, folderName)
         };
 
         var sourceLabel = new Label
@@ -47,7 +49,7 @@ public sealed class FolderMergeDialog : Form
             Width = 528,
             Height = 22,
             AutoEllipsis = true,
-            Text = $"{sourceLabelText}: {sourcePath}"
+            Text = UiText.Format("dialog.folder_merge.path_label", sourceLabelText, sourcePath)
         };
 
         var destinationLabel = new Label
@@ -57,7 +59,7 @@ public sealed class FolderMergeDialog : Form
             Width = 528,
             Height = 22,
             AutoEllipsis = true,
-            Text = $"{destinationLabelText}: {destPath}"
+            Text = UiText.Format("dialog.folder_merge.path_label", destinationLabelText, destPath)
         };
 
         var policyGroupBox = new GroupBox
@@ -66,7 +68,7 @@ public sealed class FolderMergeDialog : Form
             Top = 116,
             Width = 528,
             Height = 64,
-            Text = "フォルダ処理"
+            Text = UiText.Get("dialog.folder_merge.policy_group")
         };
 
         _mergeRadioButton = new RadioButton
@@ -95,7 +97,7 @@ public sealed class FolderMergeDialog : Form
             Top = 190,
             Width = 92,
             Height = 28,
-            Text = "OK(&Y)",
+            Text = UiText.Get("dialog.folder_merge.ok"),
             DialogResult = DialogResult.OK,
             UseMnemonic = true
         };
@@ -107,7 +109,7 @@ public sealed class FolderMergeDialog : Form
             Top = 190,
             Width = 144,
             Height = 28,
-            Text = "以降すべてOK(&A)",
+            Text = UiText.Get("dialog.folder_merge.apply_to_all"),
             DialogResult = DialogResult.OK,
             UseMnemonic = true
         };
@@ -119,7 +121,7 @@ public sealed class FolderMergeDialog : Form
             Top = 190,
             Width = 92,
             Height = 28,
-            Text = "キャンセル(&C)",
+            Text = UiText.Get("dialog.folder_merge.cancel"),
             DialogResult = DialogResult.Cancel,
             UseMnemonic = true
         };

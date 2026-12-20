@@ -21,6 +21,9 @@ internal sealed class BrowserWorkspacePersistenceApplicationCoordinator
     private readonly BrowserTabGroupRuntimeState? _tabGroups;
     private readonly string? _markSlotFilePath;
     private readonly MarkPersistenceBoundaryCoordinator _markPersistence = new();
+    private bool _workspaceStoreAutoSaveSuppressed;
+
+    public bool IsWorkspaceStoreAutoSaveSuppressed => _workspaceStoreAutoSaveSuppressed;
 
     public BrowserWorkspacePersistenceApplicationCoordinator(
         BrowserApplicationCoordinator browser,
@@ -42,13 +45,28 @@ internal sealed class BrowserWorkspacePersistenceApplicationCoordinator
         _settings.InitializeManagedTrash();
     }
 
+    public void InitializeIsolatedStores(string isolatedStateDirectory)
+    {
+        Directory.CreateDirectory(isolatedStateDirectory);
+        string isolatedDbPath = Path.Combine(isolatedStateDirectory, "workspace.db");
+        _browser.Workspace.SetStateStore(new MidFD.Services.Workspace.SqliteWorkspaceStateStore(isolatedDbPath));
+        _browser.Workspace.SetSnapshotStorage(new WorkspaceSnapshotStorage(isolatedDbPath));
+        _browser.Workspace.SetIsolatedQuickAccessFilePath(Path.Combine(isolatedStateDirectory, "quickaccess.json"));
+        _browser.Workspace.SetQuickAccess(new QuickAccessStore());
+    }
+
     public bool? InitializeWorkspaceSettings()
     {
         EnsureConfiguration();
         SyncActiveCategory();
-        QuickAccessStore quickAccess = QuickAccessService.LoadOrMigrate(
-            _settings.Value.QuickAccess,
-            out bool? migrationPersistenceSucceeded);
+        QuickAccessStore quickAccess = _browser.Workspace.IsolatedQuickAccessFilePath is { } isolatedQuickAccessPath
+            ? QuickAccessService.LoadOrMigrate(
+                _settings.Value.QuickAccess,
+                isolatedQuickAccessPath,
+                out bool? migrationPersistenceSucceeded)
+            : QuickAccessService.LoadOrMigrate(
+                _settings.Value.QuickAccess,
+                out migrationPersistenceSucceeded);
         _browser.Workspace.SetQuickAccess(quickAccess);
         return migrationPersistenceSucceeded;
     }
@@ -158,6 +176,61 @@ internal sealed class BrowserWorkspacePersistenceApplicationCoordinator
         return true;
     }
 
+    public BrowserTabCrossCategoryMoveTransition MoveBrowserTabAcrossCategories(
+        string sourceCategoryId,
+        string destinationCategoryId,
+        Guid tabId,
+        int destinationIndex,
+        Guid? expectedSourceGroupId,
+        Guid? destinationGroupId,
+        BrowserTabState? sourceFallbackTab)
+    {
+        IReadOnlyList<BrowserTabGroup>? beforeGroups = _tabGroups?.Groups;
+        if (_tabGroups != null
+            && !_tabGroups.CanMoveMemberAcrossCategories(
+                sourceCategoryId,
+                destinationCategoryId,
+                tabId,
+                expectedSourceGroupId,
+                destinationGroupId))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied("タブのグループ所属が更新されています。");
+        }
+        if (_tabGroups == null && (expectedSourceGroupId.HasValue || destinationGroupId.HasValue))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied("タブグループの状態を確認できません。");
+        }
+
+        if (_tabGroups != null
+            && !_tabGroups.MoveMemberAcrossCategories(
+                sourceCategoryId,
+                destinationCategoryId,
+                tabId,
+                expectedSourceGroupId,
+                destinationGroupId))
+        {
+            return BrowserTabCrossCategoryMoveTransition.NotApplied("タブのグループ所属を移動できません。");
+        }
+
+        BrowserTabCrossCategoryMoveTransition transition = _browser.Workspace.MoveTabAcrossCategories(
+            sourceCategoryId,
+            destinationCategoryId,
+            tabId,
+            destinationIndex,
+            _settings.Value.Session,
+            BrowserWorkspaceApplicationCoordinator.GetMaxTabCount(_settings.Value.BrowserTabs),
+            sourceFallbackTab);
+        if (!transition.Applied)
+        {
+            if (_tabGroups != null && beforeGroups != null) _tabGroups.Restore(beforeGroups);
+            return transition;
+        }
+
+        if (_tabGroups != null) CaptureBrowserTabGroupsToRestoreSnapshot();
+        StoreActiveCategorySessionState(updateCompatibilityMirror: true);
+        return transition;
+    }
+
     public bool TryRenameBrowserTabGroup(Guid groupId, string displayName)
     {
         if (_tabGroups == null || !_tabGroups.Rename(groupId, displayName)) return false;
@@ -202,6 +275,11 @@ internal sealed class BrowserWorkspacePersistenceApplicationCoordinator
 
     public void InitializeMarkSlots(int slotCount) =>
         _browser.Workspace.SetMarkSlots(MarkSlotStorage.Load(slotCount));
+
+    public void InitializeIsolatedMarkSlots(int slotCount)
+        => _browser.Workspace.SetMarkSlots(_markSlotFilePath is { } filePath
+            ? MarkSlotStorage.Load(slotCount, filePath)
+            : MarkSlotStore.CreateDefault(slotCount));
 
     public MarkSlotEntry GetMarkSlot(int slotNumber) =>
         _browser.Workspace.GetMarkSlotSnapshot(slotNumber);
@@ -457,6 +535,12 @@ internal sealed class BrowserWorkspacePersistenceApplicationCoordinator
 
     public bool SaveWorkspaceStateStore()
     {
+        if (_workspaceStoreAutoSaveSuppressed)
+        {
+            LogService.Warn("[WorkspaceStore] Auto-save suppressed because workspace state load failed; existing DB preserved.");
+            return false;
+        }
+
         IWorkspaceStateStore? stateStore = _browser.Workspace.StateStore;
         if (stateStore == null)
         {
@@ -504,29 +588,68 @@ internal sealed class BrowserWorkspacePersistenceApplicationCoordinator
     }
 
     public bool TryLoadWorkspaceStateStore(out BrowserTabRestoreSnapshot? snapshot)
+        => TryLoadWorkspaceStateStore(out snapshot, out _);
+
+    public bool TryLoadWorkspaceStateStore(
+        out BrowserTabRestoreSnapshot? snapshot,
+        out WorkspaceStateLoadStatus status)
     {
         snapshot = null;
         IWorkspaceStateStore? stateStore = _browser.Workspace.StateStore;
         if (stateStore == null)
         {
+            _workspaceStoreAutoSaveSuppressed = false;
+            status = WorkspaceStateLoadStatus.NotFound;
+            return false;
+        }
+
+        if (stateStore is NoOpWorkspaceStateStore)
+        {
+            _workspaceStoreAutoSaveSuppressed = true;
+            status = WorkspaceStateLoadStatus.Failed;
+            LogService.Error("Workspace state load failed because storage is unavailable (NoOp store). Auto-save suppressed.");
             return false;
         }
 
         try
         {
-            WorkspaceState? workspaceState = stateStore.Load();
-            if (workspaceState?.RestoreSnapshot?.Categories is not { Count: > 0 })
+            WorkspaceStateLoadResult loadResult = stateStore.LoadWithStatus();
+            switch (loadResult.Status)
             {
-                return false;
-            }
+                case WorkspaceStateLoadStatus.Loaded:
+                    if (loadResult.State?.RestoreSnapshot?.Categories is not { Count: > 0 })
+                    {
+                        _workspaceStoreAutoSaveSuppressed = true;
+                        status = WorkspaceStateLoadStatus.Failed;
+                        LogService.Error("Workspace state payload was invalid (empty categories). Auto-save suppressed; falling back to SessionSettings snapshot.");
+                        return false;
+                    }
 
-            snapshot = workspaceState.RestoreSnapshot.Clone();
-            LogService.Info($"[WorkspaceStore] Loaded categories={snapshot.Categories.Count} active={snapshot.ActiveCategoryId}");
-            return true;
+                    _workspaceStoreAutoSaveSuppressed = false;
+                    snapshot = loadResult.State.RestoreSnapshot.Clone();
+                    status = WorkspaceStateLoadStatus.Loaded;
+                    LogService.Info($"[WorkspaceStore] Loaded categories={snapshot.Categories.Count} active={snapshot.ActiveCategoryId}");
+                    return true;
+
+                case WorkspaceStateLoadStatus.NotFound:
+                    _workspaceStoreAutoSaveSuppressed = false;
+                    status = WorkspaceStateLoadStatus.NotFound;
+                    return false;
+
+                default:
+                    _workspaceStoreAutoSaveSuppressed = true;
+                    status = WorkspaceStateLoadStatus.Failed;
+                    LogService.Error(
+                        $"Workspace state load failed ({loadResult.FailureReason ?? "unknown"}). Auto-save suppressed; falling back to SessionSettings snapshot.",
+                        loadResult.Error);
+                    return false;
+            }
         }
         catch (Exception ex)
         {
-            LogService.Error("Workspace state load failed. Falling back to SessionSettings snapshot.", ex);
+            _workspaceStoreAutoSaveSuppressed = true;
+            status = WorkspaceStateLoadStatus.Failed;
+            LogService.Error("Workspace state load failed. Auto-save suppressed; falling back to SessionSettings snapshot.", ex);
             return false;
         }
     }

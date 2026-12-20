@@ -3,6 +3,8 @@ using System.IO;
 using System.Windows.Forms;
 using MidFD.Controls;
 
+using MidFD.Services;
+
 namespace MidFD.Dialogs;
 
 public enum AttributeAggregateState
@@ -53,7 +55,7 @@ public static class AttributeDialog
         {
             ClientSize = new Size(580, 398),
             FormBorderStyle = FormBorderStyle.FixedDialog,
-            Text = "属性 / 日時変更",
+            Text = UiText.Get("dialog.attribute.title"),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = false,
@@ -70,7 +72,7 @@ public static class AttributeDialog
             Left = sideMargin,
             Top = currentTop,
             Width = contentWidth,
-            Text = $"対象: {request.TargetLabel}",
+            Text = UiText.Format("dialog.attribute.target", request.TargetLabel),
             Font = new Font("Meiryo UI", 9F, FontStyle.Bold),
             ForeColor = SystemColors.ControlText,
             AutoEllipsis = true
@@ -85,7 +87,7 @@ public static class AttributeDialog
             Top = currentTop,
             Width = contentWidth,
             Height = hasMixedAttribute ? 82 : 58,
-            Text = "属性",
+            Text = UiText.Get("dialog.attribute.attributes"),
             ForeColor = SystemColors.ControlText
         };
 
@@ -107,10 +109,10 @@ public static class AttributeDialog
             tblAttr.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
         }
 
-        CheckBox chkReadOnly = CreateThreeStateCheckBox("ReadOnly", request.ReadOnlyState);
-        CheckBox chkHidden = CreateThreeStateCheckBox("Hidden", request.HiddenState);
-        CheckBox chkSystem = CreateThreeStateCheckBox("System", request.SystemState);
-        CheckBox chkArchive = CreateThreeStateCheckBox("Archive", request.ArchiveState);
+        CheckBox chkReadOnly = CreateThreeStateCheckBox(UiText.Get("dialog.attribute.read_only"), request.ReadOnlyState);
+        CheckBox chkHidden = CreateThreeStateCheckBox(UiText.Get("dialog.attribute.hidden"), request.HiddenState);
+        CheckBox chkSystem = CreateThreeStateCheckBox(UiText.Get("dialog.attribute.system"), request.SystemState);
+        CheckBox chkArchive = CreateThreeStateCheckBox(UiText.Get("dialog.attribute.archive"), request.ArchiveState);
 
         tblAttr.Controls.Add(chkReadOnly, 0, 0);
         tblAttr.Controls.Add(chkHidden, 1, 0);
@@ -120,7 +122,7 @@ public static class AttributeDialog
         {
             Label lblMixedHint = new()
             {
-                Text = "－ 混在（変更しない）",
+                Text = UiText.Get("dialog.attribute.mixed_hint"),
                 ForeColor = SystemColors.GrayText,
                 AutoSize = false,
                 Dock = DockStyle.Fill,
@@ -129,7 +131,7 @@ public static class AttributeDialog
             tblAttr.Controls.Add(lblMixedHint, 0, 1);
             tblAttr.SetColumnSpan(lblMixedHint, 4);
             ToolTip mixedTip = new();
-            mixedTip.SetToolTip(lblMixedHint, "対象間で属性が異なります。\n「－」のままなら各対象の現在の属性を変更しません。");
+            mixedTip.SetToolTip(lblMixedHint, UiText.Get("dialog.attribute.mixed_tooltip"));
         }
         grpAttribute.Controls.Add(tblAttr);
 
@@ -141,7 +143,7 @@ public static class AttributeDialog
             Left = sideMargin,
             Top = currentTop,
             AutoSize = true,
-            Text = "日時",
+            Text = UiText.Get("dialog.attribute.timestamps"),
             Font = new Font("Meiryo UI", 9F, FontStyle.Bold),
             ForeColor = SystemColors.ControlText
         };
@@ -160,10 +162,10 @@ public static class AttributeDialog
 
         CheckBox chkBulkMode = new()
         {
-            Text = "一括設定",
+            Text = UiText.Get("dialog.attribute.bulk_mode"),
             AutoSize = true,
             Anchor = AnchorStyles.Left,
-            AccessibleName = "一括設定",
+            AccessibleName = UiText.Get("dialog.attribute.bulk_mode"),
             ForeColor = SystemColors.ControlText
         };
 
@@ -199,7 +201,7 @@ public static class AttributeDialog
             Top = currentTop,
             Width = contentWidth,
             Height = 132,
-            Text = "個別設定",
+            Text = UiText.Get("dialog.attribute.individual_mode"),
             ForeColor = SystemColors.ControlText
         };
 
@@ -219,13 +221,13 @@ public static class AttributeDialog
             tblIndividual.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
         }
 
-        CheckBox chkWrite = new() { Text = "更新日時", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = SystemColors.ControlText };
+        CheckBox chkWrite = new() { Text = UiText.Get("dialog.attribute.last_write_time"), AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = SystemColors.ControlText };
         SegmentedDateTimeEditor editorWrite = new() { Value = request.InitialLastWriteTime, Anchor = AnchorStyles.Left, Margin = new Padding(4, 0, 0, 0) };
 
-        CheckBox chkCreate = new() { Text = "作成日時", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = SystemColors.ControlText };
+        CheckBox chkCreate = new() { Text = UiText.Get("dialog.attribute.creation_time"), AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = SystemColors.ControlText };
         SegmentedDateTimeEditor editorCreate = new() { Value = request.InitialCreationTime, Anchor = AnchorStyles.Left, Margin = new Padding(4, 0, 0, 0) };
 
-        CheckBox chkAccess = new() { Text = "最終アクセス", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = SystemColors.ControlText };
+        CheckBox chkAccess = new() { Text = UiText.Get("dialog.attribute.last_access_time"), AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = SystemColors.ControlText };
         SegmentedDateTimeEditor editorAccess = new() { Value = request.InitialLastAccessTime, Anchor = AnchorStyles.Left, Margin = new Padding(4, 0, 0, 0) };
 
 
@@ -330,7 +332,7 @@ public static class AttributeDialog
             Left = sideMargin + 2,
             Top = currentTop,
             Width = contentWidth - 4,
-            Text = "サブディレクトリ以下も処理する",
+            Text = UiText.Get("dialog.attribute.include_subdirectories"),
             AutoSize = true,
             ForeColor = SystemColors.ControlText
         };
@@ -339,14 +341,14 @@ public static class AttributeDialog
 
         Button btnOk = new()
         {
-            Text = "OK",
+            Text = UiText.Get("dialog.attribute.ok"),
             MinimumSize = new Size(80, 30),
             UseVisualStyleBackColor = true
         };
 
         Button btnCancel = new()
         {
-            Text = "Cancel",
+            Text = UiText.Get("dialog.attribute.cancel"),
             DialogResult = DialogResult.Cancel,
             MinimumSize = new Size(80, 30),
             UseVisualStyleBackColor = true
@@ -378,7 +380,7 @@ public static class AttributeDialog
             {
                 if (!editorBulk.TryGetValue(out _, out var invalidSegment))
                 {
-                    ShowValidationError(form, "一括設定日時", invalidSegment, editorBulk);
+                    ShowValidationError(form, "dialog.attribute.validation_bulk", invalidSegment, editorBulk);
                     return;
                 }
 
@@ -402,7 +404,7 @@ public static class AttributeDialog
                 {
                     if (!editorWrite.TryGetValue(out _, out var invalidSegment))
                     {
-                        ShowValidationError(form, "更新日時", invalidSegment, editorWrite);
+                        ShowValidationError(form, "dialog.attribute.validation_last_write", invalidSegment, editorWrite);
                         return;
                     }
                 }
@@ -411,7 +413,7 @@ public static class AttributeDialog
                 {
                     if (!editorCreate.TryGetValue(out _, out var invalidSegment))
                     {
-                        ShowValidationError(form, "作成日時", invalidSegment, editorCreate);
+                        ShowValidationError(form, "dialog.attribute.validation_creation", invalidSegment, editorCreate);
                         return;
                     }
                 }
@@ -420,7 +422,7 @@ public static class AttributeDialog
                 {
                     if (!editorAccess.TryGetValue(out _, out var invalidSegment))
                     {
-                        ShowValidationError(form, "最終アクセス日時", invalidSegment, editorAccess);
+                        ShowValidationError(form, "dialog.attribute.validation_last_access", invalidSegment, editorAccess);
                         return;
                     }
                 }
@@ -525,19 +527,19 @@ public static class AttributeDialog
     {
         string segmentName = segment switch
         {
-            SegmentKind.Year => "年",
-            SegmentKind.Month => "月",
-            SegmentKind.Day => "日",
-            SegmentKind.Hour => "時間",
-            SegmentKind.Minute => "分",
-            SegmentKind.Second => "秒",
+            SegmentKind.Year => UiText.Get("dialog.attribute.segment_year"),
+            SegmentKind.Month => UiText.Get("dialog.attribute.segment_month"),
+            SegmentKind.Day => UiText.Get("dialog.attribute.segment_day"),
+            SegmentKind.Hour => UiText.Get("dialog.attribute.segment_hour"),
+            SegmentKind.Minute => UiText.Get("dialog.attribute.segment_minute"),
+            SegmentKind.Second => UiText.Get("dialog.attribute.segment_second"),
             _ => ""
         };
 
         MessageBox.Show(
             owner,
-            $"{rowName}の{segmentName}が不正です。",
-            "属性 / 日時変更",
+            UiText.Format("dialog.attribute.validation_message", UiText.Get(rowName), segmentName),
+            UiText.Get("dialog.attribute.title"),
             MessageBoxButtons.OK,
             MessageBoxIcon.Warning);
 

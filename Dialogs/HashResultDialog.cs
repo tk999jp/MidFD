@@ -2,6 +2,7 @@ using System.Drawing;
 using MidFD.Commands;
 using System.Windows.Forms;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -35,7 +36,7 @@ public sealed class HashResultDialog : Form
         _executeCommand = executeCommand;
         _hashItems = HashResultParser.Parse(output, algorithm);
 
-        Text = "CRC/SHA 計算結果";
+        Text = UiText.Get("dialog.hash_result.title");
         FormBorderStyle = FormBorderStyle.Sizable;
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
@@ -49,7 +50,7 @@ public sealed class HashResultDialog : Form
 
         var targetLabel = new Label
         {
-            Text = $"対象: {_targetSummary}",
+            Text = UiText.Format("dialog.hash_result.target", _targetSummary),
             Left = 16,
             Top = currentTop,
             Width = contentWidth,
@@ -62,7 +63,7 @@ public sealed class HashResultDialog : Form
 
         var algoLabel = new Label
         {
-            Text = $"アルゴリズム: {GetAlgorithmLabel(_algorithm)}",
+            Text = UiText.Format("dialog.hash_result.algorithm", GetAlgorithmLabel(_algorithm)),
             Left = 16,
             Top = currentTop,
             Width = contentWidth,
@@ -75,7 +76,7 @@ public sealed class HashResultDialog : Form
 
         var listLabel = new Label
         {
-            Text = "ハッシュ一覧:",
+            Text = UiText.Get("dialog.hash_result.list_label"),
             Left = 16,
             Top = currentTop,
             Width = 120,
@@ -97,9 +98,9 @@ public sealed class HashResultDialog : Form
             HideSelection = false,
             MultiSelect = false
         };
-        _hashListView.Columns.Add("対象", 220);
-        _hashListView.Columns.Add("アルゴリズム", 100);
-        _hashListView.Columns.Add("ハッシュ値", Math.Max(260, contentWidth - 324));
+        _hashListView.Columns.Add(UiText.Get("dialog.hash_result.column_target"), 220);
+        _hashListView.Columns.Add(UiText.Get("dialog.hash_result.column_algorithm"), 100);
+        _hashListView.Columns.Add(UiText.Get("dialog.hash_result.column_hash"), Math.Max(260, contentWidth - 324));
         _hashListView.SelectedIndexChanged += (_, _) => UpdateCopyCommandsState();
         _hashListView.DoubleClick += (_, _) => CopySelectedHashOrShowInfo();
         _hashListView.KeyDown += HashListView_KeyDown;
@@ -120,7 +121,7 @@ public sealed class HashResultDialog : Form
         }
         else
         {
-            var row = new ListViewItem("ハッシュ値を抽出できませんでした");
+            var row = new ListViewItem(UiText.Get("dialog.hash_result.no_hashes"));
             row.SubItems.Add("-");
             row.SubItems.Add("-");
             _hashListView.Items.Add(row);
@@ -131,7 +132,7 @@ public sealed class HashResultDialog : Form
 
         _copyCsvButton = new Button
         {
-            Text = "全件をCSVコピー",
+            Text = UiText.Get("dialog.hash_result.copy_all_csv"),
             Width = 130,
             Height = 30,
             Left = 16,
@@ -143,7 +144,7 @@ public sealed class HashResultDialog : Form
 
         _toggleLogButton = new Button
         {
-            Text = "詳細ログを表示",
+            Text = UiText.Get("dialog.hash_result.show_details"),
             Width = 120,
             Height = 30,
             Left = ClientSize.Width - 136,
@@ -173,7 +174,7 @@ public sealed class HashResultDialog : Form
 
         var copyAllButton = new Button
         {
-            Text = "結果をコピー(&C)",
+            Text = UiText.Get("dialog.hash_result.copy_result"),
             Width = 120,
             Height = 30
         };
@@ -187,7 +188,7 @@ public sealed class HashResultDialog : Form
 
         var closeButton = new Button
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.hash_result.close"),
             Width = 100,
             Height = 30,
             DialogResult = DialogResult.OK
@@ -196,7 +197,7 @@ public sealed class HashResultDialog : Form
         Controls.Add(copyAllButton);
         Controls.Add(closeButton);
 
-        _copyHashMenuItem = new ToolStripMenuItem("ハッシュ値をコピー");
+        _copyHashMenuItem = new ToolStripMenuItem(UiText.Get("dialog.hash_result.copy_hash"));
         _copyHashMenuItem.Click += (_, _) => CopySelectedHashOrShowInfo();
         _hashListContextMenu = new ContextMenuStrip();
         _hashListContextMenu.Items.Add(_copyHashMenuItem);
@@ -232,7 +233,7 @@ public sealed class HashResultDialog : Form
         try
         {
             _outputTextBox.Visible = visible;
-            _toggleLogButton.Text = visible ? "詳細ログを隠す" : "詳細ログを表示";
+            _toggleLogButton.Text = UiText.Get(visible ? "dialog.hash_result.hide_details" : "dialog.hash_result.show_details");
 
             if (_bottomActionRow != null)
             {
@@ -306,14 +307,14 @@ public sealed class HashResultDialog : Form
             return;
         }
 
-        MessageBox.Show(this, "ハッシュ値を抽出できませんでした。結果全体コピーを使用してください。", "CRC/SHA 計算結果", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(this, UiText.Get("dialog.hash_result.copy_hash_unavailable"), UiText.Get("dialog.hash_result.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void CopyAllAsCsvOrShowInfo()
     {
         if (_hashItems.Count == 0)
         {
-            MessageBox.Show(this, "CSV 化できるハッシュ一覧がありません。", "CRC/SHA 計算結果", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.hash_result.csv_unavailable"), UiText.Get("dialog.hash_result.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -354,7 +355,7 @@ public sealed class HashResultDialog : Form
             SevenZipHashAlgorithm.Crc64 => "CRC-64",
             SevenZipHashAlgorithm.Sha1 => "SHA-1",
             SevenZipHashAlgorithm.Sha256 => "SHA-256",
-            SevenZipHashAlgorithm.All => "すべて",
+            SevenZipHashAlgorithm.All => UiText.Get("dialog.hash_result.algorithm_all"),
             _ => algorithm.ToString()
         };
     }

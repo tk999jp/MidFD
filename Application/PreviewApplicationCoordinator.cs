@@ -33,6 +33,15 @@ internal sealed class PreviewApplicationCoordinator
         return DelimitedTextPreviewService.ReadAsync(path, maxBytes, token);
     }
 
+    public Task<DelimitedTextTable> LoadDelimitedAsync(
+        string path,
+        int maxBytes,
+        TextPreviewEncodingOverride encodingOverride,
+        CancellationToken token)
+    {
+        return DelimitedTextPreviewService.ReadAsync(path, maxBytes, encodingOverride, token);
+    }
+
     public Task<string> LoadSqliteAsync(string path, CancellationToken token)
     {
         return SqlitePreviewService.GetPreviewAsync(path, token);

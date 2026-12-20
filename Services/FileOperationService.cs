@@ -1,4 +1,5 @@
 using System.IO;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using MidFD.Models;
 
@@ -10,6 +11,161 @@ public static class FileOperationService
     {
         Directory.CreateDirectory(path);
     }
+    internal static void DeleteVerified(
+        string path,
+        VerifiedObjectStamp expected,
+        CancellationToken token = default,
+        ObjectMatchMode matchMode = ObjectMatchMode.SameObject)
+    {
+        token.ThrowIfCancellationRequested();
+        if (expected.IsDirectory && !expected.IsReparsePoint)
+        {
+            DeleteVerifiedDirectoryTreeNoFollow(path, expected, token, matchMode);
+            return;
+        }
+
+        VerifiedFileSystemOperations.DeleteVerified(path, expected, matchMode);
+    }
+
+    private static void DeleteVerifiedDirectoryTreeNoFollow(
+        string directoryPath,
+        VerifiedObjectStamp expectedRoot,
+        CancellationToken token,
+        ObjectMatchMode rootMatchMode)
+    {
+        token.ThrowIfCancellationRequested();
+        // Hold DELETE | FILE_READ_ATTRIBUTES handle with FILE_SHARE_READ while deleting children so root cannot be replaced mid-walk.
+        uint desiredAccess = VerifiedFileSystemOperations.DeleteAccess
+            | VerifiedFileSystemOperations.FileReadAttributes
+            | ((expectedRoot.Snapshot.Attributes & FileAttributes.ReadOnly) != 0 ? VerifiedFileSystemOperations.FileWriteAttributes : 0);
+        using Microsoft.Win32.SafeHandles.SafeFileHandle rootHandle = VerifiedFileSystemOperations.OpenPathHandle(
+            directoryPath,
+            desiredAccess,
+            VerifiedFileSystemOperations.FileShareRead,
+            isDirectory: true,
+            openReparsePoint: true);
+
+        VerifiedObjectStamp actualRoot = VerifiedFileSystemOperations.CaptureFromHandle(rootHandle, directoryPath);
+        if (!VerifiedFileSystemOperations.Matches(actualRoot, expectedRoot, rootMatchMode))
+        {
+            throw new IOException($"削除対象ディレクトリのidentityが変化したため中止しました: {directoryPath}");
+        }
+
+        if (actualRoot.IsReparsePoint)
+        {
+            if ((actualRoot.Snapshot.Attributes & FileAttributes.ReadOnly) != 0)
+            {
+                VerifiedFileSystemOperations.ClearReadOnlyOnHandle(rootHandle, actualRoot.Snapshot.Attributes, directoryPath);
+            }
+            VerifiedFileSystemOperations.MarkHandleForDeletion(rootHandle, directoryPath);
+            return;
+        }
+
+        foreach (string filePath in Directory.EnumerateFiles(directoryPath))
+        {
+            token.ThrowIfCancellationRequested();
+            VerifiedObjectStamp childStamp = VerifiedFileSystemOperations.CaptureRequired(filePath);
+            VerifiedFileSystemOperations.DeleteVerified(filePath, childStamp, ObjectMatchMode.SameObject);
+        }
+
+        foreach (string childDirectory in Directory.EnumerateDirectories(directoryPath))
+        {
+            token.ThrowIfCancellationRequested();
+            VerifiedObjectStamp childStamp = VerifiedFileSystemOperations.CaptureRequired(childDirectory);
+            if (childStamp.IsReparsePoint)
+            {
+                // Remove link itself without recursing into its target.
+                VerifiedFileSystemOperations.DeleteVerified(childDirectory, childStamp, ObjectMatchMode.SameObject);
+                continue;
+            }
+
+            DeleteVerifiedDirectoryTreeNoFollow(childDirectory, childStamp, token, ObjectMatchMode.SameObject);
+        }
+
+        if ((actualRoot.Snapshot.Attributes & FileAttributes.ReadOnly) != 0)
+        {
+            VerifiedFileSystemOperations.ClearReadOnlyOnHandle(rootHandle, actualRoot.Snapshot.Attributes, directoryPath);
+        }
+        VerifiedFileSystemOperations.MarkHandleForDeletion(rootHandle, directoryPath);
+    }
+
+    internal static VerifiedObjectStamp RenameVerified(
+        string sourcePath,
+        string destPath,
+        VerifiedObjectStamp expected,
+        ObjectMatchMode matchMode = ObjectMatchMode.SameObject)
+    {
+        try
+        {
+            return VerifiedFileSystemOperations.RenameVerified(sourcePath, destPath, expected, matchMode);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error($"RenameVerified failed: {sourcePath} -> {destPath}", ex);
+            throw;
+        }
+    }
+
+    internal static VerifiedObjectStamp MoveVerified(
+        string sourcePath,
+        string destPath,
+        VerifiedObjectStamp expected,
+        CancellationToken token = default,
+        ObjectMatchMode matchMode = ObjectMatchMode.SameObject,
+        bool suppressLogging = false)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!suppressLogging) LogService.Info($"[FileOp] MoveVerified start: {sourcePath} -> {destPath}");
+
+        ObjectProbeResult sourceProbe = VerifiedFileSystemOperations.Probe(sourcePath);
+        if (sourceProbe.Presence != ObjectPresence.Present
+            || sourceProbe.Stamp is not { } currentSource
+            || !VerifiedFileSystemOperations.Matches(currentSource, expected, matchMode))
+        {
+            throw new IOException($"移動対象のidentityが変化したか確認できないため中止しました: {sourcePath}");
+        }
+
+        EnsureDestinationIsNotSourceOrDescendant(sourcePath, destPath, currentSource.IsDirectory);
+        ObjectProbeResult destProbe = VerifiedFileSystemOperations.Probe(destPath);
+        if (destProbe.Presence != ObjectPresence.Missing)
+        {
+            throw new IOException($"移動先に同名項目が存在するか状態を確認できないため上書きしません: {destPath}");
+        }
+
+        if (TransferExecutionPort.HaveSameLocalVolume(sourcePath, destPath, currentSource.IsReparsePoint))
+        {
+            return RenameVerified(sourcePath, destPath, currentSource, ObjectMatchMode.SameObject);
+        }
+
+        // Cross-volume verified move: reuse Phase1 TransferExecutionPort safety pipeline (no queue registration, no undo history).
+        var transferPort = new TransferExecutionPort();
+        var request = new TransferExecutionRequest(
+            SourcePath: sourcePath,
+            DestinationPath: destPath,
+            IsMove: true,
+            IsDirectory: currentSource.IsDirectory,
+            Overwrite: false,
+            ExpectedSourceIdentity: currentSource.Snapshot);
+
+        TransferExecutionOutcome outcome = transferPort.ExecuteAsync(
+            request,
+            _ => { },
+            _ => { },
+            null,
+            null,
+            null,
+            null,
+            null,
+            token).GetAwaiter().GetResult();
+
+        if (!outcome.Succeeded)
+        {
+            throw new IOException($"異volume安全移動に失敗しました: {sourcePath} -> {destPath}");
+        }
+
+        return VerifiedFileSystemOperations.CaptureRequired(destPath);
+    }
+
     public static void Rename(string sourcePath, string destPath)
     {
         try
@@ -80,7 +236,7 @@ public static class FileOperationService
         }
     }
 
-    private static void DeleteDirectoryTreeWithoutFollowingReparsePoints(string directoryPath, ISet<string>? excludedReparsePaths = null)
+    internal static void DeleteDirectoryTreeWithoutFollowingReparsePoints(string directoryPath, ISet<string>? excludedReparsePaths = null)
     {
         if (ReparsePointHelper.IsReparsePoint(directoryPath))
         {
@@ -123,10 +279,18 @@ public static class FileOperationService
         Directory.Delete(directoryPath, false);
     }
 
-    public static void Copy(string sourcePath, string destPath, ISet<string>? excludedReparsePaths = null)
+    public static void Copy(
+        string sourcePath,
+        string destPath,
+        ISet<string>? excludedReparsePaths = null,
+        bool overwrite = true)
     {
         EnsureDestinationIsNotSourceOrDescendant(sourcePath, destPath, ReparsePointHelper.IsDirectory(sourcePath));
         bool destinationExisted = ReparsePointHelper.Exists(destPath);
+        if (!overwrite && destinationExisted)
+        {
+            throw new IOException($"コピー先に同名項目が残っています: {destPath}");
+        }
         try
         {
             if (ReparsePointHelper.IsReparsePoint(sourcePath))
@@ -139,7 +303,7 @@ public static class FileOperationService
             }
             else
             {
-                File.Copy(sourcePath, destPath, true);
+                File.Copy(sourcePath, destPath, overwrite);
             }
         }
         catch (Exception ex)
@@ -194,6 +358,35 @@ public static class FileOperationService
         {
             LogService.Error($"[FileOp] Move failed: {sourcePath} -> {destPath}", ex);
             throw;
+        }
+    }
+
+    internal static void MoveWithinVerifiedSameVolume(
+        string sourcePath,
+        string destPath,
+        bool overwrite,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        bool isDirectory = ReparsePointHelper.IsDirectory(sourcePath);
+        if (!ReparsePointHelper.Exists(sourcePath))
+        {
+            throw new FileNotFoundException("移動元が見つかりません。", sourcePath);
+        }
+
+        EnsureDestinationIsNotSourceOrDescendant(sourcePath, destPath, isDirectory);
+        if (!overwrite && PathExists(destPath))
+        {
+            throw new IOException($"移動先に同名項目が残っています: {destPath}");
+        }
+
+        if (isDirectory)
+        {
+            Directory.Move(sourcePath, destPath);
+        }
+        else
+        {
+            File.Move(sourcePath, destPath, overwrite);
         }
     }
 
@@ -410,8 +603,12 @@ public static class FileOperationService
         }
     }
 
-    public static IReadOnlyList<DirectoryCopyPlanEntry> BuildDirectoryCopyPlan(string sourceDir, string destinationDir)
+    public static IReadOnlyList<DirectoryCopyPlanEntry> BuildDirectoryCopyPlan(
+        string sourceDir,
+        string destinationDir,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var dir = new DirectoryInfo(sourceDir);
         if (!dir.Exists)
             throw new DirectoryNotFoundException($"Source directory not found: {dir.FullName}");
@@ -422,6 +619,7 @@ public static class FileOperationService
 
         while (stack.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string current = stack.Pop();
             if (!ReparsePointHelper.ShouldRecurseIntoDirectory(current))
             {
@@ -430,12 +628,28 @@ public static class FileOperationService
 
             foreach (string directoryPath in Directory.EnumerateDirectories(current))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 string relativePath = Path.GetRelativePath(sourceDir, directoryPath);
+                bool isDirectory = !ReparsePointHelper.IsReparsePoint(directoryPath);
+                FileOperationDirectoryIdentity? directoryIdentity = null;
+                if (isDirectory)
+                {
+                    try
+                    {
+                        directoryIdentity = TransferExecutionPort.CaptureTransferDirectoryObjectIdentity(directoryPath);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // The merge plan remains usable, but this directory cannot be retained
+                        // later as an Undo source-directory candidate without stable identity.
+                    }
+                }
                 entries.Add(new DirectoryCopyPlanEntry
                 {
                     SourcePath = directoryPath,
                     DestinationPath = Path.Combine(destinationDir, relativePath),
-                    IsDirectory = !ReparsePointHelper.IsReparsePoint(directoryPath)
+                    IsDirectory = isDirectory,
+                    SourceDirectoryIdentity = directoryIdentity
                 });
 
                 if (ReparsePointHelper.ShouldRecurseIntoDirectory(directoryPath))
@@ -446,6 +660,7 @@ public static class FileOperationService
 
             foreach (string filePath in Directory.EnumerateFiles(current))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 string relativePath = Path.GetRelativePath(sourceDir, filePath);
                 entries.Add(new DirectoryCopyPlanEntry
                 {
@@ -584,8 +799,20 @@ public static class FileOperationService
 
     internal sealed class MovePartialException : IOException
     {
-        public MovePartialException(string sourcePath, string destinationPath, Exception innerException)
-            : base($"移動先は確定しましたが移動元を削除できませんでした: {sourcePath} -> {destinationPath}", innerException) { }
+        public MovePartialException(string sourcePath, string destinationPath, Exception innerException, string? recoveryPath = null)
+            : base(
+                $"移動先は確定しましたが移動元を削除できませんでした: {sourcePath} -> {destinationPath}"
+                + (string.IsNullOrWhiteSpace(recoveryPath) ? string.Empty : $" (保全先: {recoveryPath})"),
+                innerException)
+        {
+            SourcePath = sourcePath;
+            DestinationPath = destinationPath;
+            RecoveryPath = recoveryPath;
+        }
+
+        public string SourcePath { get; }
+        public string DestinationPath { get; }
+        public string? RecoveryPath { get; }
     }
 
     public static DirectoryMoveMergeGuardResult AnalyzeDirectoryMoveMerge(string sourceDir, string destinationDir)
@@ -872,7 +1099,7 @@ public static class FileOperationService
             count++;
             if (count > 1000) break; // 無限ループ防止
         }
-        return path;
+        return CreateUniqueGuidFallbackPath(directory, fileNameWithoutExtension, extension, path);
     }
 
     public static string GetUniquePathStartingAtOne(string path)
@@ -893,7 +1120,21 @@ public static class FileOperationService
             }
         }
 
-        return path;
+        return CreateUniqueGuidFallbackPath(directory, fileNameWithoutExtension, extension, path);
+    }
+
+    private static string CreateUniqueGuidFallbackPath(string directory, string stem, string extension, string originalPath)
+    {
+        for (int attempt = 0; attempt < 32; attempt++)
+        {
+            string candidate = Path.Combine(directory, $"{stem} ({Guid.NewGuid():N}){extension}");
+            if (!File.Exists(candidate) && !Directory.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        throw new IOException($"Could not generate a unique non-conflicting path for '{originalPath}'.");
     }
 
     private static DirectoryMoveMergeGuardResult AnalyzeDirectoryMoveMergeRecursive(string sourceDir, string destinationDir)
@@ -1029,7 +1270,7 @@ public static class FileOperationService
             unitIndex++;
         }
 
-        return string.Format("{0:0.##}{1}", value, suffix[unitIndex]);
+        return string.Format(CultureInfo.CurrentCulture, "{0:0.##}{1}", value, suffix[unitIndex]);
     }
     #endregion
 }

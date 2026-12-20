@@ -31,7 +31,7 @@ public static class ArchiveEntryPreviewService
     {
         if (!File.Exists(archivePath))
         {
-            return new ArchiveEntryPreviewResult { IsSupported = false, Text = "[アーカイブファイルが見つかりません。]" };
+            return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Get("archive.preview.archiveMissing") };
         }
 
         try
@@ -53,7 +53,7 @@ public static class ArchiveEntryPreviewService
 
             if (targetEntry == null)
             {
-                return new ArchiveEntryPreviewResult { IsSupported = false, Text = "[指定されたファイルがアーカイブ内に見つかりません。]" };
+                return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Get("archive.preview.entryMissing") };
             }
 
             if (targetEntry.Length == 0)
@@ -70,7 +70,7 @@ public static class ArchiveEntryPreviewService
 
             if (isTruncated)
             {
-                text += "\r\n\r\n--- preview truncated ---";
+                text += "\r\n\r\n" + UiText.Get("archive.preview.truncated");
             }
 
             return new ArchiveEntryPreviewResult
@@ -82,20 +82,20 @@ public static class ArchiveEntryPreviewService
         }
         catch (Exception ex)
         {
-            return new ArchiveEntryPreviewResult { IsSupported = false, Text = $"[プレビューの読み込みに失敗しました: {ex.Message}]" };
+            return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Format("archive.preview.readFailed", ex.Message) };
         }
     }
     public static ArchiveEntryPreviewResult Get7zEntryTextPreview(string archivePath, string entryPath, string? sevenZipPath, int maxBytes = 64 * 1024)
     {
         if (!File.Exists(archivePath))
         {
-            return new ArchiveEntryPreviewResult { IsSupported = false, Text = "[アーカイブファイルが見つかりません。]" };
+            return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Get("archive.preview.archiveMissing") };
         }
 
         string? exePath = SevenZipService.ResolveCliExecutable(sevenZipPath);
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
         {
-            return new ArchiveEntryPreviewResult { IsSupported = false, Text = "[7-Zip がインストールされていないか、設定されていません。]" };
+            return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Get("archive.preview.sevenZipNotConfigured") };
         }
 
         string tempDir = Path.Combine(Current7zPreviewTempRoot, $"midfd-7z-preview-{Guid.NewGuid():N}");
@@ -104,7 +104,7 @@ public static class ArchiveEntryPreviewService
             Directory.CreateDirectory(tempDir);
 
             // 7z x "archive" -o"tempDir" "entryPath" -y
-            var result = SevenZipService.ExtractSelection(
+            var result = SevenZipService.ExtractSelectionToOwnedDirectory(
                 exePath,
                 archivePath,
                 tempDir,
@@ -113,22 +113,18 @@ public static class ArchiveEntryPreviewService
 
             if (result.ExitCode != 0)
             {
-                return new ArchiveEntryPreviewResult { IsSupported = false, Text = $"[7-Zip 抽出失敗 (ExitCode: {result.ExitCode}): {result.Error}]" };
+                return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Format("archive.preview.sevenZipExtractionFailed", result.ExitCode, result.Error) };
             }
 
             // 展開されたファイルを検索
             string expectedPath = Path.Combine(tempDir, entryPath.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(expectedPath))
             {
-                // 例外的なパス展開（フラット展開等）に備え、フォルダ内を全探索
-                var files = Directory.GetFiles(tempDir, "*", SearchOption.AllDirectories);
-                if (files.Length > 0)
+                // 例外的なパス展開（フラット展開等）に備え、reparse pointを追跡せずフォルダ内を探索
+                expectedPath = FindFirstRegularFileNoFollow(tempDir) ?? string.Empty;
+                if (string.IsNullOrEmpty(expectedPath))
                 {
-                    expectedPath = files[0];
-                }
-                else
-                {
-                    return new ArchiveEntryPreviewResult { IsSupported = false, Text = "[展開されたファイルを一時ディレクトリ内で見つけることができませんでした。]" };
+                    return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Get("archive.preview.extractedFileMissing") };
                 }
             }
 
@@ -142,7 +138,7 @@ public static class ArchiveEntryPreviewService
 
             if (isTruncated)
             {
-                text += "\r\n\r\n--- preview truncated ---";
+                text += "\r\n\r\n" + UiText.Get("archive.preview.truncated");
             }
 
             return new ArchiveEntryPreviewResult
@@ -154,7 +150,7 @@ public static class ArchiveEntryPreviewService
         }
         catch (Exception ex)
         {
-            return new ArchiveEntryPreviewResult { IsSupported = false, Text = $"[プレビューの読み込みに失敗しました: {ex.Message}]" };
+            return new ArchiveEntryPreviewResult { IsSupported = false, Text = UiText.Format("archive.preview.readFailed", ex.Message) };
         }
         finally
         {
@@ -180,6 +176,31 @@ public static class ArchiveEntryPreviewService
             .Replace('\\', '/')
             .TrimStart('/')
             .TrimEnd('/');
+    }
+
+    private static string? FindFirstRegularFileNoFollow(string rootDir)
+    {
+        var stack = new Stack<string>();
+        stack.Push(Path.GetFullPath(rootDir));
+        while (stack.Count > 0)
+        {
+            string dir = stack.Pop();
+            foreach (string file in Directory.EnumerateFiles(dir))
+            {
+                if (!ReparsePointHelper.IsReparsePoint(file))
+                {
+                    return file;
+                }
+            }
+            foreach (string subDir in Directory.EnumerateDirectories(dir))
+            {
+                if (!ReparsePointHelper.IsReparsePoint(subDir))
+                {
+                    stack.Push(subDir);
+                }
+            }
+        }
+        return null;
     }
 
     private static int ReadExactOrEnd(Stream stream, byte[] buffer, int maxBytes)

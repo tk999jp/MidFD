@@ -26,7 +26,9 @@ internal static class BrowserCommandUiProjection
         bool canUndo = false,
         bool canRedo = false,
         string filterPattern = "",
-        bool filterDetailActive = false)
+        bool filterDetailActive = false,
+        bool canQueueTransfers = false,
+        bool transferQueueActive = false)
     {
         CommandStateCoordinator.BrowserSelectionKind selectionKind = CommandStateCoordinator.BrowserSelectionKind.None;
         if (isBrowserMode && currentItemText != null)
@@ -67,6 +69,8 @@ internal static class BrowserCommandUiProjection
             filterPattern,
             filterDetailActive,
             canUndo,
-            canRedo);
+            canRedo,
+            canQueueTransfers,
+            transferQueueActive);
     }
 }

@@ -19,15 +19,18 @@ namespace MidFD.Runtime;
 internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
 {
     private readonly SettingsSessionState _state;
+    private readonly SettingsSqliteStore? _isolatedStore;
+    private long _midPlayerPlaybackImportRevision;
 
     public SettingsApplicationCoordinator()
-        : this(new SettingsSessionState())
+        : this(new SettingsSessionState(), null)
     {
     }
 
-    internal SettingsApplicationCoordinator(SettingsSessionState state)
+    internal SettingsApplicationCoordinator(SettingsSessionState state, SettingsSqliteStore? isolatedStore = null)
     {
         _state = state;
+        _isolatedStore = isolatedStore;
     }
 
     public AppSettings Value
@@ -77,6 +80,14 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
 
     public AppSettings ReloadFromStorage(out SettingsManager.SettingsLoadMetadata metadata)
     {
+        if (_isolatedStore is not null)
+        {
+            SettingsSqliteStore.SettingsLoadResult loadResult = _isolatedStore.Load();
+            metadata = loadResult.Metadata;
+            ReplaceLoadedValue(loadResult.Settings ?? new AppSettings());
+            return Value;
+        }
+
         AppSettings value = SettingsManager.Load(out metadata);
         ReplaceLoadedValue(value);
         return Value;
@@ -91,18 +102,47 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
 
     public void EnsureNormalized() => Value.NormalizeChildren();
 
-    public void Save() => SettingsManager.Save(Value);
+    public void Save()
+    {
+        if (_isolatedStore is not null)
+        {
+            SettingsManager.TrySaveToStore(_isolatedStore, Value);
+            return;
+        }
 
-    public SettingsSqliteStore.SettingsSaveResult TrySave() => SettingsManager.TrySave(Value);
+        SettingsManager.Save(Value);
+    }
+
+    public SettingsSqliteStore.SettingsSaveResult TrySave() =>
+        _isolatedStore is not null
+            ? SettingsManager.TrySaveToStore(_isolatedStore, Value)
+            : SettingsManager.TrySave(Value);
 
     public SettingsSqliteStore.SettingsSaveResult TrySaveExplicit(AppSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         NormalizeSettingsDraft(settings);
+        if (_isolatedStore is not null)
+        {
+            return SettingsManager.TrySaveToStore(_isolatedStore, settings);
+        }
+
         return SettingsManager.TrySave(
             settings,
             SettingsManager.SettingsSaveIntent.Explicit,
             allowProtectedReplacement: true);
+    }
+
+    public SettingsSqliteStore.SettingsSaveResult TrySaveUiLanguage(string uiLanguage)
+    {
+        AppSettings draft = Value.Clone();
+        draft.UiLanguage = string.IsNullOrWhiteSpace(uiLanguage) ? "auto" : uiLanguage.Trim();
+        SettingsSqliteStore.SettingsSaveResult result = TrySaveExplicit(draft);
+        if (result.PrimarySaved)
+        {
+            ReplaceLoadedValue(draft);
+        }
+        return result;
     }
 
     public SettingsSqliteStore.SettingsTransferResult ExportSettings(string targetPath, AppSettings settings)
@@ -117,7 +157,21 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
     public SettingsSqliteStore.SettingsTransferResult ApplyImportedSettings(AppSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        return SettingsManager.ApplyImportedSettings(settings, allowProtectedReplacement: true);
+        SettingsSqliteStore.SettingsTransferResult result;
+        if (_isolatedStore is not null)
+        {
+            SettingsSqliteStore.SettingsSaveResult saveResult = SettingsManager.TrySaveToStore(_isolatedStore, settings);
+            result = saveResult.Succeeded
+                ? new SettingsSqliteStore.SettingsTransferResult(true, string.Empty, null, settings, saveResult.BackupSucceeded)
+                : new SettingsSqliteStore.SettingsTransferResult(false, saveResult.UserMessage, saveResult.DiagnosticDetail, null, false);
+        }
+        else
+        {
+            result = SettingsManager.ApplyImportedSettings(settings, allowProtectedReplacement: true);
+        }
+
+        if (result.Succeeded) _midPlayerPlaybackImportRevision++;
+        return result;
     }
 
     public SettingsPayloadProtectionInfo? CurrentPayloadProtection =>
@@ -126,6 +180,33 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
             : null;
 
     public int CurrentPayloadVersion => SettingsSqliteStore.CurrentPayloadVersion;
+
+    internal long MidPlayerPlaybackImportRevision => _midPlayerPlaybackImportRevision;
+
+    internal SettingsSqliteStore.SettingsSaveResult TrySaveMidPlayerPlayback(
+        System.Text.Json.JsonElement payload,
+        long expectedImportRevision)
+    {
+        if (expectedImportRevision != _midPlayerPlaybackImportRevision)
+        {
+            return new SettingsSqliteStore.SettingsSaveResult(
+                SettingsSqliteStore.SettingsSaveStatus.UnknownFailure,
+                SettingsManager.CurrentSettingsDbPath,
+                "設定がインポートされたため、古い再生セッションの保存を中止しました。",
+                "A newer imported MidPlayerPlayback value superseded this session.");
+        }
+
+        AppSettings draft = Value.Clone();
+        draft.MidPlayerPlayback = payload.Clone();
+        SettingsSqliteStore.SettingsSaveResult result = _isolatedStore is not null
+            ? SettingsManager.TrySaveToStore(_isolatedStore, draft)
+            : SettingsManager.TrySaveAndReport(draft);
+        if (result.PrimarySaved && expectedImportRevision == _midPlayerPlaybackImportRevision)
+        {
+            Value = draft;
+        }
+        return result;
+    }
 
     public AppSettings CreateSettingsDraft(AppSettings source, FeatureProfile effectiveProfile)
     {
@@ -163,7 +244,9 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
         AppSettings draft = Value.Clone();
         draft.Appearance ??= new AppearanceSettings();
         draft.Appearance.ShowBrowserToolbar = value;
-        SettingsSqliteStore.SettingsSaveResult result = SettingsManager.TrySaveAndReport(draft);
+        SettingsSqliteStore.SettingsSaveResult result = _isolatedStore is not null
+            ? SettingsManager.TrySaveToStore(_isolatedStore, draft)
+            : SettingsManager.TrySaveAndReport(draft);
         if (result.PrimarySaved)
         {
             SetShowBrowserToolbar(value);
@@ -429,7 +512,7 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
             MigrateLegacyMoveDestinationHistory();
             if (AddNormalizedDirectoryHistoryEntry(Value.Session.DirectoryMoveHistory, path, maxCount: 30))
             {
-                SettingsManager.Save(Value);
+                Save();
             }
         }
         catch (Exception ex)
@@ -456,7 +539,7 @@ internal sealed class SettingsApplicationCoordinator : ISettingsApplicationPort
         if (changed)
         {
             legacy.Clear();
-            SettingsManager.Save(Value);
+            Save();
         }
     }
 
@@ -576,6 +659,9 @@ internal sealed class BrowserNavigationSessionState
 {
     public NavigationService Navigation { get; } = new();
     public NavigationRefreshCoordinator RefreshCoordinator { get; } = new();
+    public BrowserIncrementalSearchSession IncrementalSearch { get; } = new();
+    public bool? ShiftIncrementalSearchModeEnabled { get; set; }
+    public bool ShiftRouteSearchPriority { get; set; } = true;
     public DirectoryCountAuditGate CountAuditGate { get; } = new();
     public DirectoryCountAuditSchedule CountAuditSchedule { get; } = new();
     public object CountAuditSyncRoot { get; } = new();
@@ -610,6 +696,7 @@ internal sealed class BrowserNavigationSessionState
 internal sealed class BrowserWorkspaceState
 {
     public QuickAccessStore QuickAccess { get; set; } = new();
+    public string? IsolatedQuickAccessFilePath { get; set; }
     public MarkSlotStore MarkSlots { get; set; } = MarkSlotStore.CreateDefault(5);
     public IWorkspaceStateStore? StateStore { get; set; }
     public WorkspaceSnapshotStorage? SnapshotStorage { get; set; }
@@ -625,9 +712,17 @@ internal enum ViewerApplicationMode
 
 internal enum ViewerEncodingPreference
 {
-    Auto,
-    Utf8,
-    ShiftJis
+    Auto = 0,
+    Utf8 = 1,
+    ShiftJis = 2,
+    Utf16Le = 3,
+    Utf16Be = 4,
+    Windows1252 = 5,
+    Windows1251 = 6,
+    Gbk = 7,
+    Gb18030 = 8,
+    Big5 = 9,
+    Cp949 = 10
 }
 
 internal sealed class ViewerSessionState : IDisposable

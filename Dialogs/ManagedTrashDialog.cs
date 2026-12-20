@@ -22,6 +22,7 @@ public sealed class ManagedTrashDialog : Form
     private readonly List<Button> _mutationButtons = new();
     private readonly Button _restoreButton;
     private readonly Button _deleteButton;
+    private readonly Button _recoverPendingButton;
 
     internal ManagedTrashDialog(
         AppSettings settings,
@@ -30,7 +31,7 @@ public sealed class ManagedTrashDialog : Form
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _executeCommand = executeCommand ?? throw new ArgumentNullException(nameof(executeCommand));
 
-        Text = "MidFD管理ゴミ箱の確認・管理";
+        Text = UiText.Get("dialog.managed_trash.title");
         Size = new Size(1000, 600);
         MinimumSize = new Size(800, 450);
         StartPosition = FormStartPosition.CenterParent;
@@ -61,7 +62,7 @@ public sealed class ManagedTrashDialog : Form
 
         _summaryLabel = new Label
         {
-            Text = "退避項目を読み込んでいます...",
+            Text = UiText.Get("dialog.managed_trash.loading"),
             Location = new Point(0, 4),
             AutoSize = true,
             Font = new Font(Font, FontStyle.Bold)
@@ -98,49 +99,49 @@ public sealed class ManagedTrashDialog : Form
 
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "状態",
+            HeaderText = UiText.Get("dialog.managed_trash.column.status"),
             Name = "Availability",
             Width = 90,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "元のパス",
+            HeaderText = UiText.Get("dialog.managed_trash.column.original_path"),
             Name = "OriginalPath",
             Width = 320,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "退避パス",
+            HeaderText = UiText.Get("dialog.managed_trash.column.trash_path"),
             Name = "TrashPath",
             Width = 320,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "削除日時",
+            HeaderText = UiText.Get("dialog.managed_trash.column.deleted_at"),
             Name = "DeletedTime",
             Width = 140,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "期限切れ予定",
+            HeaderText = UiText.Get("dialog.managed_trash.column.expires_at"),
             Name = "ExpireTime",
             Width = 140,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "残り",
+            HeaderText = UiText.Get("dialog.managed_trash.column.remaining"),
             Name = "Remaining",
             Width = 80,
             SortMode = DataGridViewColumnSortMode.NotSortable
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "サイズ",
+            HeaderText = UiText.Get("dialog.managed_trash.column.size"),
             Name = "Size",
             Width = 90,
             SortMode = DataGridViewColumnSortMode.NotSortable
@@ -156,31 +157,35 @@ public sealed class ManagedTrashDialog : Form
         };
         rootLayout.Controls.Add(bottomPanel, 0, 2);
 
-        _restoreButton = new Button { Text = "選択復元", Width = 110, Height = 30 };
+        _restoreButton = new Button { Text = UiText.Get("dialog.managed_trash.restore_selected"), Width = 110, Height = 30 };
         _restoreButton.Click += (s, e) => ExecuteSelectedRestore();
         bottomPanel.Controls.Add(_restoreButton);
         _mutationButtons.Add(_restoreButton);
 
-        _deleteButton = new Button { Text = "選択完全削除", Width = 110, Height = 30 };
+        _deleteButton = new Button { Text = UiText.Get("dialog.managed_trash.delete_selected"), Width = 110, Height = 30 };
         _deleteButton.Click += (s, e) => ExecuteSelectedDelete();
         bottomPanel.Controls.Add(_deleteButton);
         _mutationButtons.Add(_deleteButton);
 
-        var btnEmpty = new Button { Text = "すべて空にする", Width = 110, Height = 30 };
+        var btnEmpty = new Button { Text = UiText.Get("dialog.managed_trash.empty"), Width = 110, Height = 30 };
         btnEmpty.Click += (s, e) => ExecuteEmptyTrash();
         bottomPanel.Controls.Add(btnEmpty);
         _mutationButtons.Add(btnEmpty);
 
-        var btnCleanMissing = new Button { Text = "欠損レコード掃除", Width = 120, Height = 30 };
+        var btnCleanMissing = new Button { Text = UiText.Get("dialog.managed_trash.clean_missing"), Width = 120, Height = 30 };
         btnCleanMissing.Click += (s, e) => ExecuteCleanMissing();
         bottomPanel.Controls.Add(btnCleanMissing);
         _mutationButtons.Add(btnCleanMissing);
 
-        var btnRefresh = new Button { Text = "更新", Width = 80, Height = 30 };
+        _recoverPendingButton = new Button { Text = "復旧保留 (0)", Width = 130, Height = 30, Enabled = false };
+        _recoverPendingButton.Click += (s, e) => ExecuteRecoverPending();
+        bottomPanel.Controls.Add(_recoverPendingButton);
+
+        var btnRefresh = new Button { Text = UiText.Get("dialog.managed_trash.refresh"), Width = 80, Height = 30 };
         btnRefresh.Click += (s, e) => LoadTrashRecords();
         bottomPanel.Controls.Add(btnRefresh);
 
-        var btnClose = new Button { Text = "閉じる", DialogResult = DialogResult.Cancel, Width = 80, Height = 30 };
+        var btnClose = new Button { Text = UiText.Get("dialog.managed_trash.close"), DialogResult = DialogResult.Cancel, Width = 80, Height = 30 };
         btnClose.Click += (s, e) => Close();
         bottomPanel.Controls.Add(btnClose);
 
@@ -225,7 +230,7 @@ public sealed class ManagedTrashDialog : Form
                 else if (view.Availability == ManagedTrashRecordAvailability.Missing) missingCount++;
                 else invalidCount++;
 
-                string sizeStr = record.IsDirectory ? "<DIR>" : FormatSize(record.Size);
+                string sizeStr = record.IsDirectory ? UiText.Get("dialog.managed_trash.directory_size") : FormatSize(record.Size);
                 string deletedTime = record.DeletedAtUtc == default || record.DeletedAtUtc == DateTime.MinValue
                     ? "-"
                     : record.DeletedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
@@ -240,17 +245,17 @@ public sealed class ManagedTrashDialog : Form
                     double remaining = (expireTime - DateTime.Now).TotalDays;
                     if (remaining < 0)
                     {
-                        remainingDaysStr = "期限切れ";
+                        remainingDaysStr = UiText.Get("dialog.managed_trash.expired");
                     }
                     else
                     {
-                        remainingDaysStr = $"{(int)Math.Ceiling(remaining)}日";
+                        remainingDaysStr = UiText.Format("dialog.managed_trash.remaining_days", (int)Math.Ceiling(remaining));
                     }
                 }
                 else if (retentionDays <= 0)
                 {
-                    expireTimeStr = "無期限";
-                    remainingDaysStr = "無期限";
+                    expireTimeStr = UiText.Get("dialog.managed_trash.no_expiration");
+                    remainingDaysStr = UiText.Get("dialog.managed_trash.no_expiration");
                 }
 
                 int rowIndex = _grid.Rows.Add(
@@ -266,13 +271,22 @@ public sealed class ManagedTrashDialog : Form
                 _grid.Rows[rowIndex].Tag = view;
             }
 
-            _summaryLabel.Text = $"利用可能: {activeCount} 件 / 実体なし: {missingCount} 件 / パス不正: {invalidCount} 件 " +
-                $"(ファイル総容量: {FormatSize(totalSize)})  [保持期限: {(retentionDays > 0 ? $"{retentionDays}日" : "無期限")}]";
+            string retentionText = retentionDays > 0
+                ? UiText.Format("dialog.managed_trash.retention_days", retentionDays)
+                : UiText.Get("dialog.managed_trash.no_expiration");
+            _summaryLabel.Text = UiText.Format("dialog.managed_trash.summary", activeCount, missingCount, invalidCount, FormatSize(totalSize), retentionText);
+            IReadOnlyList<ManagedTrashRecoveryRecord> pendingRecovery = MidFdManagedTrashService.GetPendingRecoveryRecords();
+            _recoverPendingButton.Text = $"復旧保留 ({pendingRecovery.Count})";
+            _recoverPendingButton.Enabled = available && pendingRecovery.Count > 0;
+            if (pendingRecovery.Count > 0)
+            {
+                _summaryLabel.Text += $" / 復旧保留: {pendingRecovery.Count}";
+            }
             UpdateSelectionActions();
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"ゴミ箱データの取得に失敗しました。Error={ex.Message}", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(UiText.Format("dialog.managed_trash.load_failed", ex.Message), UiText.Get("dialog.managed_trash.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -292,7 +306,7 @@ public sealed class ManagedTrashDialog : Form
         var selectedRows = _grid.SelectedRows.Cast<DataGridViewRow>().ToList();
         if (selectedRows.Count == 0)
         {
-            MessageBox.Show("復元する項目を選択してください。", "情報", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(UiText.Get("dialog.managed_trash.select_to_restore"), UiText.Get("dialog.managed_trash.information"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -312,13 +326,13 @@ public sealed class ManagedTrashDialog : Form
         var selectedRows = _grid.SelectedRows.Cast<DataGridViewRow>().ToList();
         if (selectedRows.Count == 0)
         {
-            MessageBox.Show("削除する項目を選択してください。", "情報", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(UiText.Get("dialog.managed_trash.select_to_delete"), UiText.Get("dialog.managed_trash.information"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         var result = MessageBox.Show(
-            $"選択された {selectedRows.Count} 件の項目を完全に物理削除します。この操作は取り消せません。\r\nよろしいですか？",
-            "完全削除の確認",
+            UiText.Format("dialog.managed_trash.confirm_delete_selected", selectedRows.Count),
+            UiText.Get("dialog.managed_trash.confirm_delete_title"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning
         );
@@ -339,8 +353,8 @@ public sealed class ManagedTrashDialog : Form
     private void ExecuteEmptyTrash()
     {
         var result = MessageBox.Show(
-            "MidFD管理ゴミ箱内のすべての項目を完全に物理削除します。この操作は取り消せません。\r\nよろしいですか？",
-            "ゴミ箱を空にする確認",
+            UiText.Get("dialog.managed_trash.confirm_empty"),
+            UiText.Get("dialog.managed_trash.confirm_empty_title"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning
         );
@@ -363,6 +377,82 @@ public sealed class ManagedTrashDialog : Form
             "ManagedTrashDialog.CleanMissing");
     }
 
+    private void ExecuteRecoverPending()
+    {
+        IReadOnlyList<ManagedTrashRecoveryRecord> pending = MidFdManagedTrashService.GetPendingRecoveryRecords();
+        if (pending.Count == 0)
+        {
+            MessageBox.Show("未解決の復旧保留項目はありません。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var picker = new Form
+        {
+            Text = "復旧保留項目の復元",
+            Size = new Size(860, 400),
+            MinimumSize = new Size(640, 280),
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false
+        };
+        var list = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false
+        };
+        list.Columns.Add("状態", 90);
+        list.Columns.Add("元パス", 260);
+        list.Columns.Add("退避先パス", 260);
+        list.Columns.Add("理由", 210);
+        foreach (ManagedTrashRecoveryRecord rec in pending)
+        {
+            var item = new ListViewItem(rec.State.ToString()) { Tag = rec };
+            item.SubItems.Add(rec.OriginalPath);
+            item.SubItems.Add(rec.TrashPath);
+            item.SubItems.Add(rec.LastError ?? string.Empty);
+            list.Items.Add(item);
+        }
+        if (list.Items.Count > 0) list.Items[0].Selected = true;
+
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8) };
+        var closeBtn = new Button { Text = "閉じる", DialogResult = DialogResult.Cancel, Width = 80, Height = 28 };
+        var recoverBtn = new Button { Text = "復元先を選んで復元...", Width = 160, Height = 28 };
+        recoverBtn.Click += (_, _) =>
+        {
+            if (list.SelectedItems.Count == 0 || list.SelectedItems[0].Tag is not ManagedTrashRecoveryRecord selected) return;
+            using var folderDialog = new FolderBrowserDialog
+            {
+                Description = $"復元先フォルダを選択してください。\r\n元パス: {selected.OriginalPath}\r\n退避先: {selected.TrashPath}",
+                UseDescriptionForTitle = true,
+                SelectedPath = Path.GetDirectoryName(selected.OriginalPath) ?? string.Empty
+            };
+            if (folderDialog.ShowDialog(picker) != DialogResult.OK || string.IsNullOrWhiteSpace(folderDialog.SelectedPath)) return;
+
+            string destPath = Path.Combine(folderDialog.SelectedPath, selected.OriginalName);
+            try
+            {
+                MidFdManagedTrashService.RecoverPendingItemToPath(selected.AttemptId, destPath);
+                MessageBox.Show($"復元しました:\r\n{destPath}", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                list.Items.Remove(list.SelectedItems[0]);
+                LoadTrashRecords();
+                if (list.Items.Count == 0) picker.Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"復元に失敗しました（実体と記録は保持されています）:\r\n{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+        buttons.Controls.Add(closeBtn);
+        buttons.Controls.Add(recoverBtn);
+        picker.Controls.Add(list);
+        picker.Controls.Add(buttons);
+        picker.CancelButton = closeBtn;
+        picker.ShowDialog(this);
+    }
+
     private void RunManagedTrashCommand(
         string commandId,
         ManagedTrashCommandAction action,
@@ -377,7 +467,7 @@ public sealed class ManagedTrashDialog : Form
         });
         if (!routed.Handled || routed.Effect?.ManagedTrashOperation is not { } operation)
         {
-            MessageBox.Show("操作を開始できませんでした。ファイル操作中の場合は完了後に再試行してください。", "MidFD管理ゴミ箱", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(UiText.Get("dialog.managed_trash.command_unavailable"), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -396,16 +486,16 @@ public sealed class ManagedTrashDialog : Form
         if (operation.ExitStatus != FileOpExitStatus.Success || operation.Failures.Count > 0)
         {
             string details = operation.Failures.Count == 0
-                ? operation.ErrorMessage ?? "原因を特定できないエラーが発生しました。"
+                ? operation.ErrorMessage ?? UiText.Get("dialog.managed_trash.unknown_error")
                 : string.Join("\r\n\r\n", operation.Failures.Take(5)
-                    .Select(static failure => $"{failure.ItemName}\r\n原因: {failure.Detail}"));
+                    .Select(failure => UiText.Format("dialog.managed_trash.failure_detail", failure.ItemName, failure.Detail)));
             if (operation.Failures.Count > 5)
             {
-                details += $"\r\n\r\n他 {operation.Failures.Count - 5} 件のエラーがあります。";
+                details += UiText.Format("dialog.managed_trash.more_failures", operation.Failures.Count - 5);
             }
             MessageBox.Show(
-                $"成功: {operation.SuccessCount} 件 / 対象: {operation.TotalCount} 件\r\n\r\n{details}",
-                "MidFD管理ゴミ箱の一部失敗",
+                UiText.Format("dialog.managed_trash.operation_partial_failure", operation.SuccessCount, operation.TotalCount, details),
+                UiText.Get("dialog.managed_trash.partial_failure_title"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
             return;
@@ -413,13 +503,13 @@ public sealed class ManagedTrashDialog : Form
 
         string message = action switch
         {
-            ManagedTrashCommandAction.RestoreSelected => $"{operation.SuccessCount} 件の項目を復元しました。",
-            ManagedTrashCommandAction.DeleteSelectedForever => $"{operation.SuccessCount} 件の項目を完全に削除しました。",
-            ManagedTrashCommandAction.Empty => "ゴミ箱を空にしました。",
-            ManagedTrashCommandAction.CleanMissing => $"{operation.SuccessCount} 件の欠損レコードを掃除しました。",
-            _ => "操作が完了しました。"
+            ManagedTrashCommandAction.RestoreSelected => UiText.Format("dialog.managed_trash.restored_count", operation.SuccessCount),
+            ManagedTrashCommandAction.DeleteSelectedForever => UiText.Format("dialog.managed_trash.deleted_count", operation.SuccessCount),
+            ManagedTrashCommandAction.Empty => UiText.Get("dialog.managed_trash.emptied"),
+            ManagedTrashCommandAction.CleanMissing => UiText.Format("dialog.managed_trash.cleaned_count", operation.SuccessCount),
+            _ => UiText.Get("dialog.managed_trash.completed")
         };
-        MessageBox.Show(message, "完了", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(message, UiText.Get("dialog.managed_trash.completed_title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static string FormatSize(long bytes)

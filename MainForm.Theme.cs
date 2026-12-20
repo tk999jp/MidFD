@@ -176,6 +176,7 @@ public partial class MainForm
 
         fileListView.Invalidate();
         browserPanel.Invalidate();
+        sepAfterRow4.Invalidate();
     }
     private void ApplyDropDownTheme(ToolStripDropDownItem item, Color backColor, Color foreColor)
     {

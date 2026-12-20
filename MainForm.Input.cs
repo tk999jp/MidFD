@@ -94,6 +94,27 @@ public partial class MainForm : Form
     [DllImport("user32.dll", EntryPoint = "GetForegroundWindow")]
     private static extern IntPtr GetBrowserTabTraceForegroundWindow();
 
+    private const int WmKeyDown = 0x0100;
+    private const int WmSysKeyDown = 0x0104;
+    private const uint ToUnicodeNoStateChange = 0x0004;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetKeyboardState([Out] byte[] keyboardState);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetKeyboardLayout(uint threadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ToUnicodeEx(
+        uint virtualKey,
+        uint scanCode,
+        byte[] keyboardState,
+        [Out] char[] translatedCharacters,
+        int characterCapacity,
+        uint flags,
+        IntPtr keyboardLayout);
+
     private bool TryHandleViewerKeyDown(KeyEventArgs e)
     {
         if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Viewer) return false;
@@ -309,21 +330,21 @@ public partial class MainForm : Form
         // Tab を横取りし、コントロール間フォーカス移動を防ぐ (ToggleMark)
         if (keyData == Keys.Tab)
         {
-            if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy)) return true;
+            if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation)) return true;
             _ = ExecuteBrowserMarkToggleCommand(moveNext: false, "Browser.CmdKey.Tab");
             return true;
         }
         // Shift+Home: ファイルのみ反転
         if (keyData == (Keys.Shift | Keys.Home))
         {
-            if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy)) return true;
+            if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation)) return true;
             _ = ExecuteBrowserMarkInvertCommand(includeDirectories: false, "Browser.CmdKey.ShiftHome");
             return true;
         }
         // Shift+End: ファイル + ディレクトリを反転
         if (keyData == (Keys.Shift | Keys.End))
         {
-            if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusy)) return true;
+            if (!CommandBusyPolicy.CanMutateBrowserState(_fileOperationApplicationCoordinator.IsBusyForBrowserStateMutation)) return true;
             _ = ExecuteBrowserMarkInvertCommand(includeDirectories: true, "Browser.CmdKey.ShiftEnd");
             return true;
         }
@@ -343,7 +364,7 @@ public partial class MainForm : Form
             return BrowserCommandBindingResolver.Resolution.NotMatched;
         }
 
-        Dictionary<string, string> keyMap = ResolveBrowserKeyCommandMap();
+        Dictionary<string, string> keyMap = ResolveBrowserRuntimeKeyCommandMap();
         string keyGesture = InputSettings.ToKeyGestureText(keyData);
         bool isBrowserTabShortcut = keyData is (Keys.Control | Keys.Left) or (Keys.Control | Keys.Right);
         if (!keyMap.TryGetValue(keyGesture, out string? commandId))
@@ -362,7 +383,9 @@ public partial class MainForm : Form
 
         if (string.Equals(commandId, InputSettings.MouseGestureUnassignedCommandId, StringComparison.OrdinalIgnoreCase))
         {
-            ShowStatusMessage($"キー割り当て無効: {keyGesture}");
+            ShowLocalizedStatusMessage(
+                UiText.Format("mainForm.status.keyAssignmentInvalid", keyGesture),
+                $"キー割り当て無効: {keyGesture}");
             return BrowserCommandBindingResolver.Resolution.MatchedRejected;
         }
 
@@ -402,6 +425,12 @@ public partial class MainForm : Form
         return resolution;
     }
 
+    private bool IsTakkuIncrementalSearchModeEnabled =>
+        _settingsCoordinator.Value.Input?.EnableShiftIncrementalSearch == true;
+
+    private bool IsShiftIncrementalSearchEnabled =>
+        IsTakkuIncrementalSearchModeEnabled && _browserApplicationCoordinator.IsShiftSearchPriority;
+
     private Dictionary<string, string> ResolveBrowserKeyCommandMap()
     {
         return BrowserCommandBindingResolver.ResolveEffectiveKeyCommandMap(
@@ -409,6 +438,13 @@ public partial class MainForm : Form
             _settingsCoordinator.Value.Input?.BrowserKeyCommandOverrides,
             _commandRegistry,
             _settingsCoordinator.Value.Input?.CommandLauncherShortcut);
+    }
+
+    private Dictionary<string, string> ResolveBrowserRuntimeKeyCommandMap()
+    {
+        return BrowserCommandBindingResolver.FilterSuppressedShiftLetters(
+            ResolveBrowserKeyCommandMap(),
+            IsShiftIncrementalSearchEnabled && IsBrowserListFocusedForIncrementalSearch());
     }
 
     private bool TryHandleBrowserCmdKeyNavigation(Keys keyData)
@@ -594,23 +630,15 @@ public partial class MainForm : Form
                 if (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath))
                 {
                     BrowserCtrlEnterRoute route = _viewerWorkflowApplicationCoordinator.ResolveBrowserCtrlEnter(fullPath);
-                    if (route == BrowserCtrlEnterRoute.OpenVideoPlaybackLocked)
+                    var singleSelection = new SelectionResult([fullPath], hasMarkedSelection: false);
+                    if (route == BrowserCtrlEnterRoute.OpenPlaybackLocked)
                     {
                         return ExecuteCommandFromUi(CommandIds.BrowserOpenPlaybackLocked, new CommandExecutionContext
                         {
                             Scope = CommandScope.Browser,
                             Source = "Browser.CmdKey.CtrlEnter.PlaybackLocked",
                             ContextTargetPath = fullPath,
-                            SelectionSnapshot = new SelectionResult([fullPath], hasMarkedSelection: false)
-                        });
-                    }
-                    if (route == BrowserCtrlEnterRoute.PlayAudioExternally)
-                    {
-                        return ExecuteCommandFromUi(CommandIds.BrowserAudioCtrlEnter, new CommandExecutionContext
-                        {
-                            Scope = CommandScope.Browser,
-                            Source = "Browser.CmdKey.CtrlEnter.Audio",
-                            ContextTargetPath = fullPath
+                            SelectionSnapshot = singleSelection
                         });
                     }
                 }
@@ -839,8 +867,16 @@ public partial class MainForm : Form
             {
                 LogService.Info("[BrowserTabShortcut] stage=router-bypass reason=path-entry");
             }
-            ClearBrowserNamePrefixJump();
+            ClearBrowserIncrementalSearch();
+            _activeSearchGestureToken = null;
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        _activeSearchGestureToken = null;
+
+        if (TryDeferGeneratedBrowserTextToKeyPress(ref msg, keyData))
+        {
+            return false;
         }
 
         if (_viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer && keyData == Keys.E)
@@ -849,53 +885,20 @@ public partial class MainForm : Form
             return true;
         }
 
-        if (keyData == Keys.Escape && TryRouteActiveFileOperationCancel("MainForm.ProcessCmdKey"))
+        if (keyData == Keys.Escape
+            && !ShouldDeferActiveCancelToTransferEscape()
+            && TryRouteActiveFileOperationCancel("MainForm.ProcessCmdKey"))
         {
             return true;
         }
 
-        if (_browserNamePrefixJumpSession.IsActive)
+        if (TryHandleBrowserIncrementalSearchCmdKey(keyData, out bool passIncrementalSearchToKeyPress))
         {
-            if (keyCode == Keys.Escape && modifiers == Keys.None)
-            {
-                ClearBrowserNamePrefixJump();
-                ShowStatusMessage("頭文字ジャンプを終了しました。");
-                return true;
-            }
-            if (keyCode == Keys.Escape)
-            {
-                return base.ProcessCmdKey(ref msg, keyData);
-            }
-            if (keyCode == Keys.Back)
-            {
-                if (_browserNamePrefixJumpSession.Backspace())
-                {
-                    UpdateBrowserNamePrefixJumpCursor();
-                }
-                else
-                {
-                    ShowBrowserNamePrefixJumpStatus();
-                }
-                return true;
-            }
-            if (keyCode == Keys.Enter)
-            {
-                ClearBrowserNamePrefixJump();
-                ShowStatusMessage("頭文字ジャンプを確定しました。");
-                return true;
-            }
-            if ((modifiers & (Keys.Control | Keys.Alt)) != Keys.None)
-            {
-                ClearBrowserNamePrefixJump();
-            }
-            else if (IsBrowserNamePrefixJumpTextKey(keyCode))
-            {
-                return base.ProcessCmdKey(ref msg, keyData);
-            }
-            else
-            {
-                ClearBrowserNamePrefixJump();
-            }
+            return true;
+        }
+        if (passIncrementalSearchToKeyPress)
+        {
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         if (keyData == Keys.Escape && TryCloseImageViewersFromMainEsc("MainForm.ProcessCmdKey"))
@@ -954,6 +957,16 @@ public partial class MainForm : Form
         }
         if (_viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer
             && TryHandleViewerCmdKey(keyData)) return true;
+        if (keyData == Keys.Escape
+            && _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser
+            && ShouldDeferActiveCancelToTransferEscape()
+            && _browserRightInteractionState == BrowserRightInteractionState.Idle
+            && !IsMenuStripAltNavigationActive()
+            && _unifiedSearchSession is not { IsActive: true }
+            && TryHandleBrowserEscapeInteraction(new KeyEventArgs(keyData)))
+        {
+            return true;
+        }
         bool browserInputHandled = _browserInputRouter.TryHandleCmdKey(CreateBrowserCmdKeyContext(), keyData);
         if (isBrowserTabShortcut)
         {
@@ -961,6 +974,92 @@ public partial class MainForm : Form
         }
         if (browserInputHandled) return true;
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private bool TryDeferGeneratedBrowserTextToKeyPress(ref Message message, Keys keyData)
+    {
+        if (message.Msg is not (WmKeyDown or WmSysKeyDown) ||
+            _viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser ||
+            IsBrowserPathEntryActive() ||
+            !IsBrowserListFocusedForIncrementalSearch() ||
+            !IsBrowserNamePrefixJumpTextKey(keyData & Keys.KeyCode))
+        {
+            return false;
+        }
+
+        long inputTick = Environment.TickCount64;
+        BrowserIncrementalSearchSession search = _browserApplicationCoordinator.IncrementalSearch;
+        // Non-@ AltGr text belongs to search only while a live @ search owns input;
+        // at idle, leave the Ctrl+Alt shortcut route available.
+        bool atSignSearchActive = search.Mode == BrowserIncrementalSearchMode.AtSign &&
+                                  !search.IsAtSignExpired(inputTick);
+        if (!TryGetGeneratedKeyboardCharacter(ref message, out char generatedCharacter, out bool rightAltDown))
+        {
+            return false;
+        }
+
+        if (!BrowserInputRouter.ShouldDeferGeneratedTextToKeyPress(
+                generatedCharacter,
+                keyData & Keys.Modifiers,
+                rightAltDown,
+                atSignSearchActive,
+                out bool isAltGrText))
+        {
+            return false;
+        }
+
+        _activeSearchGestureToken = new IncrementalSearchGestureToken(
+            keyData,
+            inputTick,
+            OwnedByAtSign: true,
+            OwnedByShift: false,
+            DeferredCharacterToKeyPress: true,
+            ExpectedCharacter: generatedCharacter,
+            IsAltGrText: isAltGrText);
+
+        // Let the focused browser control and IME see the keydown. The KeyPress
+        // is routed only when its actual character matches this translation.
+        return true;
+    }
+
+    private static bool TryGetGeneratedKeyboardCharacter(
+        ref Message message,
+        out char generatedCharacter,
+        out bool rightAltDown)
+    {
+        generatedCharacter = '\0';
+        rightAltDown = false;
+        byte[] keyboardState = new byte[256];
+        if (!GetKeyboardState(keyboardState))
+        {
+            return false;
+        }
+
+        uint virtualKey = unchecked((uint)message.WParam.ToInt64());
+        uint scanCode = unchecked((uint)((message.LParam.ToInt64() >> 16) & 0xFF));
+        IntPtr keyboardLayout = GetKeyboardLayout(0);
+        if (keyboardLayout == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        char[] translatedCharacters = new char[8];
+        int characterCount = ToUnicodeEx(
+            virtualKey,
+            scanCode,
+            keyboardState,
+            translatedCharacters,
+            translatedCharacters.Length,
+            ToUnicodeNoStateChange,
+            keyboardLayout);
+        if (characterCount != 1 || char.IsControl(translatedCharacters[0]))
+        {
+            return false;
+        }
+
+        generatedCharacter = translatedCharacters[0];
+        rightAltDown = (keyboardState[(int)Keys.RMenu] & 0x80) != 0;
+        return true;
     }
 
     private void OpenMenuStripFromKeyboard()
@@ -1004,7 +1103,8 @@ public partial class MainForm : Form
         }
         if (IsBrowserPathEntryActive())
         {
-            ClearBrowserNamePrefixJump();
+            ClearBrowserIncrementalSearch();
+            _activeSearchGestureToken = null;
             return;
         }
         if (_unifiedSearchSession is { IsActive: true } search && search.View.ResultFilterFocused)
@@ -1012,13 +1112,15 @@ public partial class MainForm : Form
             // KeyPreview must leave the filter's input with its focused control.
             return;
         }
-        if (e.KeyData == Keys.Escape && TryRouteActiveFileOperationCancel("MainForm.KeyDown"))
+        if (e.KeyData == Keys.Escape
+            && !ShouldDeferActiveCancelToTransferEscape()
+            && TryRouteActiveFileOperationCancel("MainForm.KeyDown"))
         {
             e.Handled = true;
             e.SuppressKeyPress = true;
             return;
         }
-        if (_browserNamePrefixJumpSession.IsActive && TryHandleBrowserNamePrefixJumpKeyDown(e))
+        if (TryHandleBrowserIncrementalSearchKeyDown(e))
         {
             return;
         }
@@ -1050,98 +1152,438 @@ public partial class MainForm : Form
         if (TryHandleCommandHintOverlayKeyDown(e)) return;
         if (_viewerApplicationCoordinator.Mode == ViewerApplicationMode.Viewer
             && TryHandleViewerKeyDown(e)) return;
+        if (e.KeyData == Keys.Escape
+            && _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser
+            && ShouldDeferActiveCancelToTransferEscape()
+            && _browserRightInteractionState == BrowserRightInteractionState.Idle
+            && !IsMenuStripAltNavigationActive()
+            && _unifiedSearchSession is not { IsActive: true }
+            && TryHandleBrowserEscapeInteraction(e))
+        {
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return;
+        }
         if (_browserInputRouter.TryHandleKeyDown(CreateBrowserKeyDownContext(), e)) return;
+    }
+
+    private readonly record struct IncrementalSearchGestureToken(
+        Keys KeyData,
+        long Tick,
+        bool OwnedByAtSign,
+        bool OwnedByShift,
+        bool DeferredCharacterToKeyPress = false,
+        char ExpectedCharacter = '\0',
+        bool IsAltGrText = false);
+
+    private IncrementalSearchGestureToken? _activeSearchGestureToken;
+
+    private bool IsBrowserListFocusedForIncrementalSearch()
+    {
+        return _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser &&
+               !IsBrowserPathEntryActive() &&
+               _unifiedSearchSession is not { IsActive: true } &&
+               (_browserTabNavigation == null || !_browserTabNavigation.ContainsFocus) &&
+               BrowserInputRouter.IsBrowserInputFocused(browserPanel) &&
+               (fileListView.Focused || browserPanel.Focused);
     }
 
     private void MainForm_KeyPress(object? sender, KeyPressEventArgs e)
     {
+        IncrementalSearchGestureToken? token = _activeSearchGestureToken;
+        _activeSearchGestureToken = null;
+
+        bool deferredCharacter = token.HasValue && token.Value.DeferredCharacterToKeyPress;
+        if (deferredCharacter && token!.Value.ExpectedCharacter != e.KeyChar)
+        {
+            // IME composition can produce text different from the keyboard
+            // layout's direct translation; leave that committed text untouched.
+            return;
+        }
+        bool isAltGrText = deferredCharacter && token!.Value.IsAltGrText;
+
         if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser ||
             IsBrowserPathEntryActive() ||
             !BrowserInputRouter.IsBrowserInputFocused(browserPanel) ||
-            (ModifierKeys & (Keys.Control | Keys.Alt)) != Keys.None)
+            ((ModifierKeys & (Keys.Control | Keys.Alt)) != Keys.None && !isAltGrText))
         {
             return;
         }
 
-        if (TryHandleBrowserNamePrefixJumpCharacter(e.KeyChar))
+        if (token is { OwnedByAtSign: false })
+        {
+            return;
+        }
+
+        long tick = token?.Tick ?? Environment.TickCount64;
+        if (TryHandleBrowserIncrementalSearchCharacter(e.KeyChar, tick))
         {
             e.Handled = true;
         }
     }
 
-    private bool TryHandleBrowserNamePrefixJumpCharacter(char value)
+    private bool TryHandleBrowserNamePrefixJumpCharacter(char value) =>
+        TryHandleBrowserIncrementalSearchCharacter(value, Environment.TickCount64);
+
+    private bool TryHandleBrowserIncrementalSearchCharacter(char value, long tick)
     {
-        if (_browserNamePrefixJumpSession.IsActive)
+        if (value == '@' &&
+            IsTakkuIncrementalSearchModeEnabled &&
+            IsBrowserListFocusedForIncrementalSearch())
         {
+            _ = ExecuteCommandFromUi(
+                CommandIds.BrowserToggleIncrementalSearchShiftRoute,
+                new CommandExecutionContext
+                {
+                    Scope = CommandScope.Browser,
+                    Source = "Browser.KeyPress.ToggleShiftRoutePriority",
+                    BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                        BrowserIncrementalSearchMode.AtSign,
+                        BrowserIncrementalSearchAction.AppendCharacter,
+                        '@',
+                        tick)
+                });
+            return true;
+        }
+
+        BrowserIncrementalSearchSession session = _browserApplicationCoordinator.IncrementalSearch;
+        if (session.Mode == BrowserIncrementalSearchMode.AtSign)
+        {
+            if (session.IsAtSignExpired(tick))
+            {
+                ClearBrowserIncrementalSearch();
+                return false;
+            }
             if (IsCurrentDirectoryBusy())
             {
-                ClearBrowserNamePrefixJump();
+                ClearBrowserIncrementalSearch();
                 return true;
             }
             if (char.IsControl(value))
             {
                 return false;
             }
-            UpdateBrowserNamePrefixJumpCharacter(value);
+
+            _ = ExecuteCommandFromUi(
+                CommandIds.BrowserIncrementalSearch,
+                new CommandExecutionContext
+                {
+                    Scope = CommandScope.Browser,
+                    Source = "Browser.KeyPress.IncrementalSearch",
+                    BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                        BrowserIncrementalSearchMode.AtSign,
+                        BrowserIncrementalSearchAction.AppendCharacter,
+                        value,
+                        tick)
+                });
             return true;
         }
 
-        if (value != '@')
+        if (value != '@' || !IsBrowserListFocusedForIncrementalSearch())
         {
             return false;
         }
 
         _ = ExecuteCommandFromUi(
             CommandIds.BrowserNamePrefixJump,
-            CommandScope.Browser,
-            "Browser.KeyPress.NamePrefixJump");
+            new CommandExecutionContext
+            {
+                Scope = CommandScope.Browser,
+                Source = "Browser.KeyPress.NamePrefixJump",
+                BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                    BrowserIncrementalSearchMode.AtSign,
+                    BrowserIncrementalSearchAction.AppendCharacter,
+                    '@',
+                    tick)
+            });
         return true;
     }
 
-    private bool TryHandleBrowserNamePrefixJumpKeyDown(KeyEventArgs e)
+    private bool TryHandleBrowserIncrementalSearchCmdKey(Keys keyData, out bool passThroughToKeyPress)
     {
-        if (e.KeyCode == Keys.Escape && e.Modifiers == Keys.None)
+        passThroughToKeyPress = false;
+        Keys keyCode = keyData & Keys.KeyCode;
+        Keys modifiers = keyData & Keys.Modifiers;
+        long nowTick = Environment.TickCount64;
+        BrowserIncrementalSearchSession session = _browserApplicationCoordinator.IncrementalSearch;
+
+        if (session.Mode == BrowserIncrementalSearchMode.AtSign)
         {
-            ClearBrowserNamePrefixJump();
-            ShowStatusMessage("頭文字ジャンプを終了しました。");
-            e.Handled = true;
-            e.SuppressKeyPress = true;
-            return true;
-        }
-        if (e.KeyCode == Keys.Back)
-        {
-            if (_browserNamePrefixJumpSession.Backspace())
+            if (session.IsAtSignExpired(nowTick))
             {
-                UpdateBrowserNamePrefixJumpCursor();
+                ClearBrowserIncrementalSearch();
             }
             else
             {
-                ShowBrowserNamePrefixJumpStatus();
+                if (keyCode == Keys.Escape && modifiers == Keys.None)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchCancel",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Cancel)
+                        });
+                    return true;
+                }
+                if (keyCode == Keys.Escape)
+                {
+                    return false;
+                }
+                if (keyCode == Keys.Back)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchBackspace",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Backspace,
+                                '\0',
+                                nowTick)
+                        });
+                    return true;
+                }
+                if (keyCode == Keys.Enter)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchCancel",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Cancel)
+                        });
+                    return true;
+                }
+                if (BrowserInputRouter.IsControlOrAltModifierKey(keyCode))
+                {
+                    return false;
+                }
+                if ((modifiers & (Keys.Control | Keys.Alt)) != Keys.None)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchCancel",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Cancel)
+                        });
+                    return false;
+                }
+                if (keyCode is Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey)
+                {
+                    UpdateFunctionBarShiftLayerState(true);
+                    return false;
+                }
+                if (IsBrowserNamePrefixJumpTextKey(keyCode))
+                {
+                    _activeSearchGestureToken = new IncrementalSearchGestureToken(keyData, nowTick, OwnedByAtSign: true, OwnedByShift: false);
+                    passThroughToKeyPress = true;
+                    return false;
+                }
+
+                _ = ExecuteCommandFromUi(
+                    CommandIds.BrowserIncrementalSearch,
+                    new CommandExecutionContext
+                    {
+                        Scope = CommandScope.Browser,
+                        Source = "Browser.Input.IncrementalSearchCancel",
+                        BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                            BrowserIncrementalSearchMode.AtSign,
+                            BrowserIncrementalSearchAction.Cancel)
+                    });
+                return false;
             }
-            e.Handled = true;
-            e.SuppressKeyPress = true;
-            return true;
         }
-        if (e.KeyCode == Keys.Enter)
+
+        if (IsShiftIncrementalSearchEnabled &&
+            IsBrowserListFocusedForIncrementalSearch() &&
+            BrowserCommandBindingResolver.IsStrictShiftLetterKey(keyData))
         {
-            ClearBrowserNamePrefixJump();
-            ShowStatusMessage("頭文字ジャンプを確定しました。");
-            e.Handled = true;
-            e.SuppressKeyPress = true;
-            return true;
-        }
-        if (e.Control || e.Alt)
-        {
-            ClearBrowserNamePrefixJump();
-            return false;
-        }
-        if (IsBrowserNamePrefixJumpTextKey(e.KeyCode))
-        {
-            // Keep KeyPress available: the translated character, not the physical OEM key, is the prefix input.
+            UpdateFunctionBarShiftLayerState(true);
+            char letter = (char)('A' + (keyCode - Keys.A));
+            _ = ExecuteCommandFromUi(
+                CommandIds.BrowserIncrementalSearch,
+                new CommandExecutionContext
+                {
+                    Scope = CommandScope.Browser,
+                    Source = "Browser.Input.ShiftIncrementalSearch",
+                    BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                        BrowserIncrementalSearchMode.ShiftHold,
+                        BrowserIncrementalSearchAction.AppendCharacter,
+                        letter,
+                        nowTick)
+                });
+            _activeSearchGestureToken = new IncrementalSearchGestureToken(keyData, nowTick, OwnedByAtSign: false, OwnedByShift: true);
             return true;
         }
 
-        ClearBrowserNamePrefixJump();
+        return false;
+    }
+
+    private bool TryHandleBrowserIncrementalSearchFromRouter(Keys keyData) =>
+        TryHandleBrowserIncrementalSearchCmdKey(keyData, out _);
+
+    private bool TryHandleBrowserIncrementalSearchKeyDown(KeyEventArgs e)
+    {
+        if (_activeSearchGestureToken is { } existing && existing.KeyData == e.KeyData)
+        {
+            if (existing.DeferredCharacterToKeyPress)
+            {
+                return true;
+            }
+            if (existing.OwnedByShift)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return true;
+            }
+            if (existing.OwnedByAtSign)
+            {
+                return true;
+            }
+        }
+
+        long nowTick = Environment.TickCount64;
+        BrowserIncrementalSearchSession session = _browserApplicationCoordinator.IncrementalSearch;
+        if (session.Mode == BrowserIncrementalSearchMode.AtSign)
+        {
+            if (session.IsAtSignExpired(nowTick))
+            {
+                ClearBrowserIncrementalSearch();
+            }
+            else
+            {
+                if (e.KeyCode == Keys.Escape && e.Modifiers == Keys.None)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchCancel",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Cancel)
+                        });
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return true;
+                }
+                if (e.KeyCode == Keys.Back)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchBackspace",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Backspace,
+                                '\0',
+                                nowTick)
+                        });
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return true;
+                }
+                if (e.KeyCode == Keys.Enter)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchCancel",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Cancel)
+                        });
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return true;
+                }
+                if (BrowserInputRouter.IsControlOrAltModifierKey(e.KeyCode))
+                {
+                    return false;
+                }
+                if (e.Control || e.Alt)
+                {
+                    _ = ExecuteCommandFromUi(
+                        CommandIds.BrowserIncrementalSearch,
+                        new CommandExecutionContext
+                        {
+                            Scope = CommandScope.Browser,
+                            Source = "Browser.Input.IncrementalSearchCancel",
+                            BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                                BrowserIncrementalSearchMode.AtSign,
+                                BrowserIncrementalSearchAction.Cancel)
+                        });
+                    _activeSearchGestureToken = new IncrementalSearchGestureToken(e.KeyData, nowTick, OwnedByAtSign: false, OwnedByShift: false);
+                    return false;
+                }
+                if (e.KeyCode is Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey)
+                {
+                    UpdateFunctionBarShiftLayerState(true);
+                    return true;
+                }
+                if (IsBrowserNamePrefixJumpTextKey(e.KeyCode))
+                {
+                    _activeSearchGestureToken = new IncrementalSearchGestureToken(e.KeyData, nowTick, OwnedByAtSign: true, OwnedByShift: false);
+                    return true;
+                }
+
+                _ = ExecuteCommandFromUi(
+                    CommandIds.BrowserIncrementalSearch,
+                    new CommandExecutionContext
+                    {
+                        Scope = CommandScope.Browser,
+                        Source = "Browser.Input.IncrementalSearchCancel",
+                        BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                            BrowserIncrementalSearchMode.AtSign,
+                            BrowserIncrementalSearchAction.Cancel)
+                    });
+                _activeSearchGestureToken = new IncrementalSearchGestureToken(e.KeyData, nowTick, OwnedByAtSign: false, OwnedByShift: false);
+                return false;
+            }
+        }
+
+        if (IsShiftIncrementalSearchEnabled &&
+            IsBrowserListFocusedForIncrementalSearch() &&
+            BrowserCommandBindingResolver.IsStrictShiftLetterKey(e.KeyData))
+        {
+            UpdateFunctionBarShiftLayerState(true);
+            char letter = (char)('A' + (e.KeyCode - Keys.A));
+            _ = ExecuteCommandFromUi(
+                CommandIds.BrowserIncrementalSearch,
+                new CommandExecutionContext
+                {
+                    Scope = CommandScope.Browser,
+                    Source = "Browser.Input.ShiftIncrementalSearch",
+                    BrowserIncrementalSearch = new BrowserIncrementalSearchCommandContext(
+                        BrowserIncrementalSearchMode.ShiftHold,
+                        BrowserIncrementalSearchAction.AppendCharacter,
+                        letter,
+                        nowTick)
+                });
+            _activeSearchGestureToken = new IncrementalSearchGestureToken(e.KeyData, nowTick, OwnedByAtSign: false, OwnedByShift: true);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return true;
+        }
+
         return false;
     }
 
@@ -1179,6 +1621,7 @@ public partial class MainForm : Form
             IsBrowserFocused = BrowserInputRouter.IsBrowserInputFocused(browserPanel),
             IsAuxPreviewActive = false,
             CanUseCommandLauncherCommands = CanUseCommandLauncherCommands(),
+            TryHandleIncrementalSearch = TryHandleBrowserIncrementalSearchFromRouter,
             TryHandleCustomBindings = ResolveBrowserCmdKeyCustomBinding,
             OpenMenuStripFromKeyboard = OpenMenuStripFromKeyboard,
             TryHandleNavigation = TryHandleBrowserCmdKeyNavigation,
@@ -1198,6 +1641,7 @@ public partial class MainForm : Form
         {
             IsBrowserMode = _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser,
             IsBrowserFocused = BrowserInputRouter.IsBrowserInputFocused(browserPanel),
+            TryHandleIncrementalSearch = TryHandleBrowserIncrementalSearchKeyDown,
             TryHandleCore = TryHandleBrowserKeyDown
         };
     }
@@ -1206,7 +1650,13 @@ public partial class MainForm : Form
     {
         if (e.KeyCode == Keys.ShiftKey || e.KeyCode == Keys.LShiftKey || e.KeyCode == Keys.RShiftKey)
         {
-            UpdateFunctionBarShiftLayerState(false);
+            bool shiftHeld = (ModifierKeys & Keys.Shift) != Keys.None;
+            UpdateFunctionBarShiftLayerState(shiftHeld);
+            if (!shiftHeld)
+            {
+                ClearBrowserShiftIncrementalSearch();
+                _activeSearchGestureToken = null;
+            }
         }
         if (e.KeyCode == Keys.ControlKey || e.KeyCode == Keys.LControlKey || e.KeyCode == Keys.RControlKey)
         {

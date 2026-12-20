@@ -1,19 +1,97 @@
 using System.Text.Json;
+using MidFD.Configuration.Storage;
+using MidFD.Services;
 
 namespace MidFD.Configuration;
 
 public static class AuthorToolsStateStore
 {
     private const string StateFileName = "author-tools.json";
+    internal const string UserDataId = "author_tools_state";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     public static string CurrentStatePath => GetStatePath(SettingsManager.CurrentSettingsDbPath);
 
     public static bool Load(out bool enabled, out string? errorMessage)
-        => LoadFromPath(CurrentStatePath, out enabled, out errorMessage);
+    {
+        string path = CurrentStatePath;
+        string databasePath = UserDataSqliteStore.GetProfileDatabasePath(SettingsManager.CurrentSettingsDbPath);
+        UserDataSqliteStore.LegacyImportResult import = ImportLegacyToDatabase(databasePath, path);
+        if (!UserDataSqliteStore.TryLoad(databasePath, UserDataId, DeserializeStored,
+                out bool found, out AuthorToolsState? state, out _, out string? databaseError))
+        {
+            if (UserDataSqliteStore.TryHasEntry(databasePath, UserDataId, out bool rowExists, out _) && rowExists)
+            {
+                enabled = false;
+                errorMessage = databaseError;
+                return false;
+            }
+            if (LoadFromPath(path, out enabled, out string? legacyError))
+            {
+                errorMessage = databaseError ?? legacyError ?? "作者状態は旧JSONから読み込みました。SQLite保存は停止しています。";
+                return true;
+            }
+            enabled = false;
+            errorMessage = databaseError ?? legacyError;
+            return false;
+        }
+        if (found)
+        {
+            enabled = state!.Enabled;
+            errorMessage = null;
+            return true;
+        }
+        if (import.State == UserDataSqliteStore.LegacyImportState.Failed)
+        {
+            if (LoadFromPath(path, out enabled, out string? legacyError))
+            {
+                errorMessage = import.Error ?? legacyError ?? "作者状態のSQLite移行が完了していません。";
+                return true;
+            }
+            enabled = false;
+            errorMessage = import.Error ?? legacyError;
+            return false;
+        }
+        enabled = false;
+        errorMessage = null;
+        return true;
+    }
 
     public static bool TrySave(bool enabled, out string? errorMessage)
-        => TrySaveToPath(CurrentStatePath, enabled, out errorMessage);
+    {
+        string databasePath = UserDataSqliteStore.GetProfileDatabasePath(SettingsManager.CurrentSettingsDbPath);
+        UserDataSqliteStore.LegacyImportResult import = ImportLegacyToDatabase(databasePath, CurrentStatePath);
+        if (import.State == UserDataSqliteStore.LegacyImportState.Failed)
+        {
+            errorMessage = import.Error;
+            return false;
+        }
+        if (!UserDataSqliteStore.TryLoad(databasePath, UserDataId, DeserializeStored,
+                out bool found, out _, out _, out errorMessage))
+            return false;
+        if (!found && File.Exists(CurrentStatePath))
+        {
+            errorMessage = "作者状態の旧JSONを取り込めなかったため、保存を停止しました。";
+            return false;
+        }
+        if (!UserDataSqliteStore.TrySave(databasePath, UserDataId, new AuthorToolsState(enabled), JsonOptions, out errorMessage))
+            return false;
+        return true;
+    }
+
+    internal static UserDataSqliteStore.LegacyImportResult ImportLegacyToDatabase(string databasePath, string legacyPath)
+        => UserDataSqliteStore.ImportLegacy(databasePath, UserDataId, legacyPath, JsonOptions,
+            DeserializeLegacy, DeserializeStored);
+
+    private static AuthorToolsState? DeserializeLegacy(byte[] bytes)
+    {
+        string json = JsonResourceSafety.DecodeAndValidateJsonBytes(bytes);
+        return DeserializeStored(json);
+    }
+
+    private static AuthorToolsState? DeserializeStored(string json)
+        => JsonSerializer.Deserialize<AuthorToolsState>(json, JsonOptions)
+            ?? throw new JsonException("Author-tools state payload is empty.");
 
     internal static string GetStatePath(string settingsDbPath)
     {

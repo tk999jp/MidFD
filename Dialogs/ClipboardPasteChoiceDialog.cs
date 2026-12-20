@@ -13,7 +13,7 @@ public sealed class ClipboardPasteChoiceDialog : Form
 
     public ClipboardPasteChoiceDialog()
     {
-        Text = "貼り付け方法の選択";
+        Text = MidFD.Services.UiText.Get("dialog.clipboard_paste_choice.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -28,7 +28,7 @@ public sealed class ClipboardPasteChoiceDialog : Form
             Top = 16,
             Width = 440,
             Height = 42,
-            Text = "クリップボードに複数の貼り付け候補があります。どちらを貼り付けますか？",
+            Text = MidFD.Services.UiText.Get("dialog.clipboard_paste_choice.prompt"),
             TextAlign = ContentAlignment.MiddleLeft
         };
 
@@ -38,7 +38,7 @@ public sealed class ClipboardPasteChoiceDialog : Form
             Top = 84,
             Width = 136,
             Height = 30,
-            Text = "ファイルを貼り付け(&F)",
+            Text = MidFD.Services.UiText.Get("dialog.clipboard_paste_choice.paste_files"),
             UseMnemonic = true
         };
 
@@ -48,7 +48,7 @@ public sealed class ClipboardPasteChoiceDialog : Form
             Top = 84,
             Width = 176,
             Height = 30,
-            Text = "画像を PNG として貼り付け(&I)",
+            Text = MidFD.Services.UiText.Get("dialog.clipboard_paste_choice.paste_image_png"),
             UseMnemonic = true
         };
 
@@ -58,7 +58,7 @@ public sealed class ClipboardPasteChoiceDialog : Form
             Top = 84,
             Width = 112,
             Height = 30,
-            Text = "キャンセル(&C)",
+            Text = MidFD.Services.UiText.Get("dialog.clipboard_paste_choice.cancel"),
             UseMnemonic = true,
             DialogResult = DialogResult.Cancel
         };

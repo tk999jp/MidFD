@@ -118,7 +118,13 @@ public partial class MainForm : Form
     {
         if (_unifiedSearchSession is { IsActive: true } search)
         {
-            string[] labels = ["Open", "Editor", "Output", "Close"];
+            string[] labels =
+            [
+                UiText.Get("functionbar.search.open"),
+                UiText.Get("functionbar.search.editor"),
+                UiText.Get("functionbar.search.output"),
+                UiText.Get("functionbar.search.close")
+            ];
             string[] keys = ["Enter", "E", "Ctrl+Shift+O", "Esc"];
             return Enumerable.Range(1, 12).Select(slot =>
             {

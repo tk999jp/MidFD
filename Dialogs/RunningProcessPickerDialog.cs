@@ -1,5 +1,7 @@
 ﻿using System.Diagnostics;
 
+using MidFD.Services;
+
 namespace MidFD.Dialogs;
 
 public sealed class RunningProcessPickerDialog : Form
@@ -12,7 +14,7 @@ public sealed class RunningProcessPickerDialog : Form
 
     private RunningProcessPickerDialog()
     {
-        Text = "実行中から選択";
+        Text = UiText.Get("dialog.running_process_picker.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -27,7 +29,7 @@ public sealed class RunningProcessPickerDialog : Form
             Top = 16,
             Width = 828,
             Height = 34,
-            Text = "実行ファイルパスを取得できたプロセスだけを一覧します。アクセス不可のプロセスは自動的に除外します。"
+            Text = UiText.Get("dialog.running_process_picker.hint")
         };
 
         _listView = new ListView
@@ -41,9 +43,9 @@ public sealed class RunningProcessPickerDialog : Form
             MultiSelect = false,
             HideSelection = false
         };
-        _listView.Columns.Add("プロセス名", 180);
-        _listView.Columns.Add("ウィンドウタイトル", 220);
-        _listView.Columns.Add("実行ファイルパス", 400);
+        _listView.Columns.Add(UiText.Get("dialog.running_process_picker.column.process"), 180);
+        _listView.Columns.Add(UiText.Get("dialog.running_process_picker.column.window_title"), 220);
+        _listView.Columns.Add(UiText.Get("dialog.running_process_picker.column.executable_path"), 400);
 
         var okButton = new Button
         {
@@ -51,7 +53,7 @@ public sealed class RunningProcessPickerDialog : Form
             Top = _listView.Bottom + 12,
             Width = 80,
             Height = 30,
-            Text = "OK",
+            Text = UiText.Get("dialog.running_process_picker.ok"),
             DialogResult = DialogResult.OK
         };
         var cancelButton = new Button
@@ -60,7 +62,7 @@ public sealed class RunningProcessPickerDialog : Form
             Top = okButton.Top,
             Width = 80,
             Height = 30,
-            Text = "Cancel",
+            Text = UiText.Get("dialog.running_process_picker.cancel"),
             DialogResult = DialogResult.Cancel
         };
 
@@ -160,14 +162,14 @@ public sealed class RunningProcessPickerDialog : Form
 
         if (_listView.SelectedItems.Count == 0)
         {
-            MessageBox.Show(this, "実行中プロセスを選択してください。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiText.Get("dialog.running_process_picker.select_process"), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             e.Cancel = true;
             return;
         }
 
         if (_listView.SelectedItems[0].Tag is not RunningProcessItem item)
         {
-            MessageBox.Show(this, "実行ファイルパスを取得できませんでした。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.running_process_picker.path_unavailable"), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             e.Cancel = true;
             return;
         }

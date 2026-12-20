@@ -1,4 +1,5 @@
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Presentation;
 
@@ -17,8 +18,10 @@ internal static class BrowserStatusSummaryProjection
         string? dragStatusText)
     {
         string targetText = selection.Count == 0
-            ? "Target: none"
-            : selection.HasMarkedSelection ? "Target: mark" : "Target: select";
+            ? UiText.Get("browser.status.target.none")
+            : selection.HasMarkedSelection
+                ? UiText.Get("browser.status.target.mark")
+                : UiText.Get("browser.status.target.select");
 
         return new BrowserStatusSummaryState
         {

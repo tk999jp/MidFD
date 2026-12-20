@@ -57,7 +57,8 @@ public sealed class FileOperationPostOperationCoordinator
         bool shouldClearMarks,
         string? customMessage,
         int skipCount,
-        int failCount)
+        int failCount,
+        string? presentationCustomMessage = null)
     {
         return new FileOperationResult(
             "Move",
@@ -69,7 +70,8 @@ public sealed class FileOperationPostOperationCoordinator
             shouldClearMarks: shouldClearMarks,
             customMessage: customMessage,
             skipCount: skipCount,
-            failCount: failCount);
+            failCount: failCount,
+            presentationCustomMessage: presentationCustomMessage);
     }
 
     public FileOperationResult CreateDeleteResult(
@@ -104,7 +106,11 @@ public sealed class FileOperationPostOperationCoordinator
             shouldClearPreview: true,
             shouldClearMarks: false,
             customMessage: resultMessage,
-            failCount: failCount);
+            failCount: failCount,
+            presentationCustomMessage: FileOperationPresentationHelper.GetDeleteResultPresentationMessage(
+                baseResult,
+                usePermanentDelete,
+                recordedRecycleBinUndo));
     }
 
     public FileOperationResult CreateRenameResult(FileOperationResult renameResult)
@@ -121,7 +127,8 @@ public sealed class FileOperationPostOperationCoordinator
             renameResult.ShouldClearMarks,
             statusMessage,
             renameResult.SkipCount,
-            renameResult.FailCount);
+            renameResult.FailCount,
+            presentationCustomMessage: FileOperationPresentationHelper.GetRenameResultPresentationMessage(renameResult));
     }
 
     public PostOperationPlan CreatePlan(
@@ -135,8 +142,10 @@ public sealed class FileOperationPostOperationCoordinator
             currentPath);
 
         bool shouldClearMarks = IsSuccessfulEnoughToClearMarks(result) && result.ShouldClearMarks;
-        string statusMessage = !string.IsNullOrEmpty(result.CustomMessage)
-            ? result.CustomMessage
+        string statusMessage = !string.IsNullOrEmpty(result.PresentationCustomMessage)
+            ? result.PresentationCustomMessage
+            : !string.IsNullOrEmpty(result.CustomMessage)
+                ? result.CustomMessage
             : FileOperationPresentationHelper.GetOperationResultStatusMessage(result);
 
         return new PostOperationPlan(

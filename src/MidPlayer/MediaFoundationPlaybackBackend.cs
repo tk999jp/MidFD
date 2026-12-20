@@ -430,9 +430,7 @@ internal sealed class MediaFoundationPlaybackBackend : IVideoPlaybackBackend
         }
         Metadata = ReadSelectedStreamMetadata(extended, hasVideo, hasAudio) with
         {
-            Notice = MidPlayerRuntimeFeatures.HasFullVideoBackend
-                ? "Media Foundation: 外部字幕は未対応。従来の字幕利用はLibVLCを選択してください。"
-                : "Media Foundation: この標準配布では外部字幕を利用できません。"
+            Notice = "Media Foundation: 外部字幕は利用できません。"
         };
         PlaybackStateChanged?.Invoke();
     }

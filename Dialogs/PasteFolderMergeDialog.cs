@@ -1,5 +1,6 @@
 ﻿using MidFD.Models;
 using MidFD.Helpers;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -14,15 +15,13 @@ public sealed class PasteFolderMergeDialog : Form
     public PasteFolderMergeDialog(string sourcePath, string destPath, bool isCut = false)
     {
         string folderName = Path.GetFileName(destPath);
-        string titlePrefix = isCut ? "貼り付け(移動)時の同名フォルダ" : "貼り付け時の同名フォルダ";
-        string sourceLabelText = isCut ? "移動元" : "貼り付け元";
-        string destinationLabelText = isCut ? "移動先" : "貼り付け先";
-        string mergeText = isCut ? "統合して移動" : "統合して貼り付け";
-        string skipText = isCut ? "このフォルダは移動しない" : "このフォルダは貼り付けない";
-        string titleMessage = isCut
-            ? $"移動先に '{folderName}' フォルダがあります。どうしますか？"
-            : $"貼り付け先に '{folderName}' フォルダがあります。どうしますか？";
-        string applyToAllText = isCut ? "以降の同名フォルダにも適用" : "以降すべてに適用";
+        string titlePrefix = UiText.Get(isCut ? "dialog.paste_folder_merge.title_move" : "dialog.paste_folder_merge.title_paste");
+        string sourceLabelText = UiText.Get(isCut ? "dialog.paste_folder_merge.source_move" : "dialog.paste_folder_merge.source_paste");
+        string destinationLabelText = UiText.Get(isCut ? "dialog.paste_folder_merge.destination_move" : "dialog.paste_folder_merge.destination_paste");
+        string mergeText = UiText.Get(isCut ? "dialog.paste_folder_merge.merge_move" : "dialog.paste_folder_merge.merge_paste");
+        string skipText = UiText.Get(isCut ? "dialog.paste_folder_merge.skip_move" : "dialog.paste_folder_merge.skip_paste");
+        string titleMessage = UiText.Format(isCut ? "dialog.paste_folder_merge.prompt_move" : "dialog.paste_folder_merge.prompt_paste", folderName);
+        string applyToAllText = UiText.Get(isCut ? "dialog.paste_folder_merge.apply_to_later_same_name" : "dialog.paste_folder_merge.apply_to_all_later");
 
         Text = titlePrefix;
         StartPosition = FormStartPosition.CenterParent;
@@ -51,7 +50,7 @@ public sealed class PasteFolderMergeDialog : Form
             Width = 536,
             Height = 18,
             AutoEllipsis = true,
-            Text = $"{sourceLabelText}: {sourcePath}"
+            Text = UiText.Format("dialog.paste_folder_merge.source_path", sourceLabelText, sourcePath)
         };
 
         var destinationLabel = new Label
@@ -61,7 +60,7 @@ public sealed class PasteFolderMergeDialog : Form
             Width = 536,
             Height = 18,
             AutoEllipsis = true,
-            Text = $"{destinationLabelText}: {destPath}"
+            Text = UiText.Format("dialog.paste_folder_merge.destination_path", destinationLabelText, destPath)
         };
 
         var applyToAllCheckBox = new CheckBox
@@ -101,7 +100,7 @@ public sealed class PasteFolderMergeDialog : Form
             Top = 178,
             Width = 84,
             Height = 28,
-            Text = "OK(&Y)",
+            Text = UiText.Get("dialog.paste_folder_merge.ok"),
             DialogResult = DialogResult.OK,
             UseMnemonic = true,
             TabIndex = 3
@@ -114,7 +113,7 @@ public sealed class PasteFolderMergeDialog : Form
             Top = 178,
             Width = 124,
             Height = 28,
-            Text = "以降すべてOK(&A)",
+            Text = UiText.Get("dialog.paste_folder_merge.apply_all"),
             DialogResult = DialogResult.OK,
             UseMnemonic = true,
             TabIndex = 4
@@ -127,7 +126,7 @@ public sealed class PasteFolderMergeDialog : Form
             Top = 178,
             Width = 88,
             Height = 28,
-            Text = "取消(&C)",
+            Text = UiText.Get("dialog.paste_folder_merge.cancel"),
             DialogResult = DialogResult.Cancel,
             UseMnemonic = true,
             TabIndex = 5

@@ -125,16 +125,16 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(request.TargetPath)) return new(session.Id, request.TargetPath ?? string.Empty, request.Hit, "対象pathが指定されていません。");
+        if (string.IsNullOrWhiteSpace(request.TargetPath)) return new(session.Id, request.TargetPath ?? string.Empty, request.Hit, UiText.Get("browser.search.activation.targetPathRequired"));
         string? error = request.Hit == null
             ? session.Mode == UnifiedFilterFindMode.FindNamesRecursively &&
               request.HitIdentity.HitLineNumber == null && request.HitIdentity.HitColumnNumber == null &&
               request.HitIdentity.MatchText == null && PathsEqual(request.TargetPath, request.HitIdentity.FullPath)
                 ? null
-                : "名前検索ではfile単位の外部Editor起動だけを受け付けます。"
+                : UiText.Get("browser.search.hitEditor.nameSearchFileOnly")
             : session.Mode == UnifiedFilterFindMode.SearchContentsRecursively
                 ? ValidateHitEditorRequest(request)
-                : "名前検索から行・列指定は受け付けません。";
+                : UiText.Get("browser.search.hitEditor.nameSearchNoCoordinates");
         if (error != null)
         {
             return new(session.Id, request.TargetPath, request.Hit, error);
@@ -143,20 +143,20 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         string fullPath;
         try { fullPath = Path.GetFullPath(request.TargetPath); }
         catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException)
-        { return new(session.Id, request.TargetPath, request.Hit, "対象pathが不正です。"); }
+        { return new(session.Id, request.TargetPath, request.Hit, UiText.Get("browser.search.activation.targetPathInvalid")); }
 
         if (!IsUnderRoot(session.RootPath, fullPath))
         {
-            return new(session.Id, fullPath, request.Hit, "対象pathが検索root外です。");
+            return new(session.Id, fullPath, request.Hit, UiText.Get("browser.search.activation.targetOutsideRoot"));
         }
         if (Directory.Exists(fullPath))
         {
-            return new(session.Id, fullPath, request.Hit, "フォルダは外部Editorで開けません。");
+            return new(session.Id, fullPath, request.Hit, UiText.Get("browser.search.hitEditor.directoryNotSupported"));
         }
         if (!File.Exists(fullPath))
         {
             return new(session.Id, fullPath, request.Hit,
-                $"対象が見つかりません: {fullPath}");
+                UiText.Format("browser.search.activation.targetNotFound", fullPath));
         }
 
         return new(session.Id, fullPath, request.Hit, null);
@@ -165,7 +165,7 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
     private static string? ValidateHitEditorRequest(UnifiedSearchHitEditorCommandContext request)
     {
         UnifiedSearchMatch? hit = request.Hit;
-        if (hit == null) return "検索hitがありません。";
+        if (hit == null) return UiText.Get("browser.search.hitEditor.hitMissing");
         if (string.IsNullOrWhiteSpace(request.TargetPath) ||
             !PathsEqual(request.TargetPath, hit.FullPath) ||
             !PathsEqual(request.TargetPath, request.HitIdentity.FullPath) ||
@@ -173,12 +173,12 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
             request.HitIdentity.HitColumnNumber != hit.ColumnNumber ||
             !string.Equals(request.HitIdentity.MatchText, hit.MatchText, StringComparison.Ordinal))
         {
-            return "検索hitの対象情報が一致しません。";
+            return UiText.Get("browser.search.hitEditor.identityMismatch");
         }
 
         if (hit.LineNumber < 1 || hit.ColumnNumber < 1 || hit.ColumnNumber > hit.LineText.Length + 1)
         {
-            return "検索hitの行・列情報が不正です。";
+            return UiText.Get("browser.search.hitEditor.locationInvalid");
         }
 
         int matchOffset = hit.ColumnNumber - 1;
@@ -186,7 +186,7 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
             (matchOffset + hit.MatchText.Length > hit.LineText.Length ||
              !hit.LineText.AsSpan(matchOffset, hit.MatchText.Length).SequenceEqual(hit.MatchText.AsSpan())))
         {
-            return "検索hitの行・列情報が不正です。";
+            return UiText.Get("browser.search.hitEditor.locationInvalid");
         }
 
         try
@@ -196,7 +196,7 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException)
         {
-            return "検索hitの対象pathが不正です。";
+            return UiText.Get("browser.search.hitEditor.targetPathInvalid");
         }
     }
 
@@ -353,45 +353,45 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         if (request == null || request.SessionId == Guid.Empty ||
             !_sessions.TryGetValue(request.SessionId, out SessionState? session))
         {
-            return Failure(request?.SessionId ?? Guid.Empty, "検索sessionが終了しました。検索結果を開き直してください。");
+            return Failure(request?.SessionId ?? Guid.Empty, UiText.Get("browser.search.activation.sessionEnded"));
         }
 
         string? requestError = ValidateRequest(request, session, inNewTab);
         if (requestError != null) return Failure(session.Id, requestError);
         if (!_ui.IsSearchSessionCurrent(session.Id))
         {
-            return Failure(session.Id, "検索結果が更新されました。検索結果を開き直してください。");
+            return Failure(session.Id, UiText.Get("browser.search.activation.resultsUpdated"));
         }
         string? targetError = ValidateTarget(request);
         if (targetError != null) return Failure(session.Id, targetError);
         if (!IsSourceTabAvailable(session))
         {
-            return Failure(session.Id, "検索元のBrowserタブは利用できません。検索結果を閉じずに、利用可能なタブへ戻ってください。");
+            return Failure(session.Id, UiText.Get("browser.search.activation.sourceTabUnavailable"));
         }
 
         if (_ui.IsViewerMode && !_ui.TryExitViewerToBrowser())
         {
-            return Failure(session.Id, "Viewerを閉じられませんでした。");
+            return Failure(session.Id, UiText.Get("browser.search.activation.viewerExitFailed"));
         }
 
         if (session.IsActive && !_ui.SetSearchSurfaceActive(session.Id, active: false))
         {
-            return Failure(session.Id, "検索結果を切り替えられませんでした。");
+            return Failure(session.Id, UiText.Get("browser.search.activation.resultsSurfaceSwitchFailed"));
         }
 
         if (!DispatchTabActivation(session.SourceCategoryId, session.SourceTabId, "UnifiedSearchResults.SourceTab"))
         {
-            return FailAndRestore(session, "検索元のBrowserタブへ切り替えられませんでした。");
+            return FailAndRestore(session, UiText.Get("browser.search.activation.sourceTabSwitchFailed"));
         }
         if (!string.Equals(_browser.Workspace.ActiveCategoryId, session.SourceCategoryId, StringComparison.OrdinalIgnoreCase) ||
             _browser.Workspace.ActiveTabSnapshot?.Id != session.SourceTabId)
         {
-            return FailAndRestore(session, "検索元のBrowserタブへ切り替えられませんでした。");
+            return FailAndRestore(session, UiText.Get("browser.search.activation.sourceTabSwitchFailed"));
         }
 
         if (!TryResolveResultTab(session, inNewTab, out Guid resultTabId, out string? tabError))
         {
-            return FailAndRestore(session, tabError ?? "検索結果を開くBrowserタブを準備できませんでした。", resultTabId);
+            return FailAndRestore(session, tabError ?? UiText.Get("browser.search.activation.resultTabPrepareFailed"), resultTabId);
         }
 
         int? previewRequestId = null;
@@ -444,9 +444,9 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
     private string? ValidateTarget(UnifiedSearchResultActivationCommandContext request)
     {
         bool exists = request.IsDirectory ? Directory.Exists(request.TargetPath) : File.Exists(request.TargetPath);
-        if (!exists) return $"対象が見つかりません: {request.TargetPath}";
+        if (!exists) return UiText.Format("browser.search.activation.targetNotFound", request.TargetPath);
         string? parent = Path.GetDirectoryName(request.TargetPath);
-        return string.IsNullOrEmpty(parent) ? "対象の親ディレクトリを取得できませんでした。" : null;
+        return string.IsNullOrEmpty(parent) ? UiText.Get("browser.search.activation.parentDirectoryUnavailable") : null;
     }
 
     private bool IsSourceTabAvailable(SessionState session)
@@ -480,7 +480,7 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         bool restored = DispatchSearchSurfaceActivation(session, "UnifiedSearchResults.ActivationFailure");
         return restored
             ? Failure(session.Id, message, resultTabId)
-            : Failure(session.Id, $"{message} 検索結果へ戻れませんでした。", resultTabId);
+            : Failure(session.Id, UiText.Format("browser.search.activation.failureAndRestore", message), resultTabId);
     }
 
     private string? ValidateRequest(
@@ -491,16 +491,16 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         if (!string.Equals(session.SourceCategoryId, request.SourceCategoryId, StringComparison.OrdinalIgnoreCase) ||
             session.SourceTabId != request.SourceTabId || session.Mode != request.SearchMode)
         {
-            return "検索結果の起点が置き換わりました。検索結果を開き直してください。";
+            return UiText.Get("browser.search.activation.sourceReplaced");
         }
         if ((request.Origin == UnifiedSearchResultActivationOrigin.CtrlEnter) != inNewTab)
         {
-            return "検索結果の入力操作とCommandが一致しません。";
+            return UiText.Get("browser.search.activation.inputCommandMismatch");
         }
         if (string.IsNullOrWhiteSpace(request.TargetPath) || request.ResultIdentity == null ||
             !PathsEqual(request.TargetPath, request.ResultIdentity.FullPath))
         {
-            return "検索結果の対象を確認できませんでした。";
+            return UiText.Get("browser.search.activation.targetIdentityUnavailable");
         }
         if (session.Mode == UnifiedFilterFindMode.SearchContentsRecursively)
         {
@@ -510,14 +510,14 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
                 request.ResultIdentity.HitColumnNumber != hit.ColumnNumber ||
                 !string.Equals(request.ResultIdentity.MatchText, hit.MatchText, StringComparison.Ordinal))
             {
-                return "検索hitの対象情報が一致しません。";
+                return UiText.Get("browser.search.hitEditor.identityMismatch");
             }
         }
         else if (request.Hit != null ||
             request.ResultIdentity.HitLineNumber != null || request.ResultIdentity.HitColumnNumber != null ||
             request.ResultIdentity.MatchText != null)
         {
-            return "名前検索結果に内容検索hitが含まれています。";
+            return UiText.Get("browser.search.activation.nameSearchHasContentHit");
         }
         return null;
     }
@@ -534,7 +534,7 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
             {
                 if (!DispatchTabActivation(session.SourceCategoryId, reusableId, "UnifiedSearchResults.ReuseTab"))
                 {
-                    error = "確認用Browserタブへ切り替えられませんでした。";
+                    error = UiText.Get("browser.search.activation.inspectionTabSwitchFailed");
                     return false;
                 }
                 resultTabId = reusableId;
@@ -563,13 +563,13 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         int anchorIndex = GetTabIndex(tabs, anchorTabId);
         if (anchorIndex < 0)
         {
-            error = "検索結果タブの挿入位置を取得できませんでした。";
+            error = UiText.Get("browser.search.activation.resultTabAnchorUnavailable");
             return false;
         }
         if (_browser.Workspace.ActiveTabSnapshot?.Id != anchorTabId &&
             !DispatchTabActivation(session.SourceCategoryId, anchorTabId, "UnifiedSearchResults.AnchorTab"))
         {
-            error = "検索結果タブの挿入先へ切り替えられませんでした。";
+            error = UiText.Get("browser.search.activation.resultTabAnchorSwitchFailed");
             return false;
         }
 
@@ -592,14 +592,14 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
             resultTabId = createdTabs.FirstOrDefault(item => item.Id == _browser.Workspace.ActiveTabSnapshot?.Id)?.Id
                 ?? createdTabs.LastOrDefault()?.Id
                 ?? Guid.Empty;
-            error = "結果確認用のBrowserタブを作成できませんでした。";
+            error = UiText.Get("browser.search.activation.inspectionTabCreateFailed");
             return false;
         }
 
         BrowserTabState? createdTab = _browser.Workspace.ActiveTabSnapshot;
         if (createdTab == null || !createdTabs.Any(item => item.Id == createdTab.Id))
         {
-            error = "作成したBrowserタブを取得できませんでした。";
+            error = UiText.Get("browser.search.activation.createdTabUnavailable");
             return false;
         }
 
@@ -610,7 +610,7 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
         int createdIndex = GetTabIndex(updatedTabs, resultTabId);
         if (currentAnchorIndex < 0 || createdIndex < 0)
         {
-            error = "検索結果タブの配置を確定できませんでした。";
+            error = UiText.Get("browser.search.activation.resultTabPlacementUnavailable");
             return false;
         }
         if (createdIndex != currentAnchorIndex + 1 &&
@@ -627,13 +627,13 @@ internal sealed class UnifiedSearchResultActivationApplicationCoordinator
                     NotifyUser: false)
             }))
         {
-            error = "検索結果タブを検索元の後方へ配置できませんでした。";
+            error = UiText.Get("browser.search.activation.resultTabReorderFailed");
             return false;
         }
 
         if (_browser.Workspace.ActiveTabSnapshot?.Id != resultTabId)
         {
-            error = "作成した検索結果タブが有効になりませんでした。";
+            error = UiText.Get("browser.search.activation.resultTabNotActive");
             return false;
         }
         _ui.RefreshSearchTabProjection();

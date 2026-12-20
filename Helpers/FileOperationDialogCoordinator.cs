@@ -1,3 +1,4 @@
+using MidFD.Runtime;
 using MidFD.Dialogs;
 using MidFD.Models;
 using MidFD.Services;
@@ -16,25 +17,77 @@ public sealed class FileOperationDialogCoordinator
         string currentPath,
         string? summaryText,
         string? warningText,
-        IReadOnlyList<string>? directoryHistory)
+        IReadOnlyList<string>? directoryHistory,
+        QuickAccessStore? quickAccessStore = null,
+        IReadOnlyList<string>? sourcePaths = null)
     {
-        string prompt = $"{operationName}先ディレクトリを入力してください:";
-        return directoryHistory != null
-            ? MoveDestinationDialog.Show(
+        return RequestDestinationSelection(
+            owner,
+            operationName,
+            currentPath,
+            summaryText,
+            warningText,
+            directoryHistory,
+            quickAccessStore,
+            sourcePaths,
+            allowSourceExclusion: false)?.DestinationDirectory;
+
+
+
+
+
+
+    }
+
+    internal FileOperationDestinationDialogResult? RequestDestinationSelection(
+        IWin32Window owner,
+        string operationName,
+        string currentPath,
+        string? summaryText,
+        string? warningText,
+        IReadOnlyList<string>? directoryHistory,
+        QuickAccessStore? quickAccessStore = null,
+        IReadOnlyList<string>? sourcePaths = null,
+        bool allowSourceExclusion = false)
+    {
+        string displayOperationName = ResolveDestinationOperationDisplayName(operationName);
+        string prompt = UiText.Format("dialog.move_destination.operation_prompt", displayOperationName);
+        if (directoryHistory != null || quickAccessStore is not null || sourcePaths is { Count: > 0 })
+        {
+            return MoveDestinationDialog.ShowSelection(
+                owner,
                 prompt,
-                operationName,
+                displayOperationName,
                 currentPath,
                 directoryHistory,
                 summaryText,
-                warningText)
-            : SimpleInputDialog.ShowNullable(
-                prompt,
-                operationName,
-                currentPath,
-                new SimpleInputDialog.DisplayOptions(
-                    summaryText,
-                    warningText,
-                    EnableDirectoryCompletion: true));
+                warningText,
+                quickAccessStore,
+                sourcePaths,
+                allowSourceExclusion);
+        }
+
+        string? input = SimpleInputDialog.ShowNullable(
+            prompt,
+            displayOperationName,
+            currentPath,
+            new SimpleInputDialog.DisplayOptions(
+                summaryText,
+                warningText,
+                EnableDirectoryCompletion: true));
+        return input is null
+            ? null
+            : new FileOperationDestinationDialogResult(input, SourcePaths: null);
+    }
+
+    private static string ResolveDestinationOperationDisplayName(string operationName)
+    {
+        return operationName switch
+        {
+            "コピー" or "Copy" => UiText.Get("application.file_operation.command.copy"),
+            "移動" or "Move" => UiText.Get("application.file_operation.command.move"),
+            _ => operationName
+        };
     }
 
     public bool ConfirmCreateDirectory(
@@ -48,9 +101,10 @@ public sealed class FileOperationDialogCoordinator
 
     private DialogResult ShowCreateDirectoryConfirmationDialog(IWin32Window owner, string message)
     {
+        (string title, string yesButton, string noButton) = GetCreateDirectoryConfirmationLabels();
         using (var form = new System.Windows.Forms.Form())
         {
-            form.Text = "確認";
+            form.Text = title;
             form.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog;
             form.MaximizeBox = false;
             form.MinimizeBox = false;
@@ -68,7 +122,7 @@ public sealed class FileOperationDialogCoordinator
 
             var btnYes = new System.Windows.Forms.Button
             {
-                Text = "はい(&Y)",
+                Text = yesButton,
                 DialogResult = System.Windows.Forms.DialogResult.Yes,
                 Location = new System.Drawing.Point(210, 90),
                 Size = new System.Drawing.Size(90, 30)
@@ -76,7 +130,7 @@ public sealed class FileOperationDialogCoordinator
 
             var btnNo = new System.Windows.Forms.Button
             {
-                Text = "いいえ(&N)",
+                Text = noButton,
                 DialogResult = System.Windows.Forms.DialogResult.No,
                 Location = new System.Drawing.Point(310, 90),
                 Size = new System.Drawing.Size(90, 30)
@@ -92,6 +146,12 @@ public sealed class FileOperationDialogCoordinator
             return form.ShowDialog(owner);
         }
     }
+
+    internal static (string Title, string YesButton, string NoButton) GetCreateDirectoryConfirmationLabels()
+        => (
+            UiText.Get("common.confirm"),
+            UiText.Get("dialog.file_operation.create_directory.button_yes"),
+            UiText.Get("dialog.file_operation.create_directory.button_no"));
 
     public bool ConfirmDelete(
         IWin32Window owner,
@@ -115,14 +175,20 @@ public sealed class FileOperationDialogCoordinator
             warningText,
             requireAltYes,
             usePermanentDelete);
-        if (result == DialogResult.Yes)
+        if (IsDeleteConfirmationAccepted(result))
         {
             return true;
         }
 
-        showStatusMessage("削除はキャンセルされました。");
+        showStatusMessage(GetDeleteCancellationStatusMessage());
         return false;
     }
+
+    internal static string GetDeleteCancellationStatusMessage()
+        => UiText.Get("application.file_operation.status.delete_cancelled");
+
+    internal static bool IsDeleteConfirmationAccepted(DialogResult result)
+        => result == DialogResult.Yes;
 
     public static bool RequiresAltYes(bool usePermanentDelete, int selectionCount, string? warningText)
     {
@@ -230,12 +296,18 @@ public sealed class FileOperationDialogCoordinator
 
     public void ShowTypeMismatchConflict(IWin32Window owner, string conflictPath)
     {
+        (string title, string message) = GetTypeMismatchConflictText(conflictPath);
         MessageBox.Show(
-            $"型が異なるため上書きできません。\n宛先: {conflictPath}",
-            "上書きエラー",
+            message,
+            title,
             MessageBoxButtons.OK,
             MessageBoxIcon.Error);
     }
+
+    internal static (string Title, string Message) GetTypeMismatchConflictText(string conflictPath)
+        => (
+            UiText.Get("application.file_operation.destination.overwrite_error_title"),
+            UiText.Format("application.file_operation.destination.type_mismatch", conflictPath));
 
     public void ShowInformationDialog(IWin32Window owner, string message, string title)
     {
@@ -245,8 +317,12 @@ public sealed class FileOperationDialogCoordinator
     public void ShowOperationError(IWin32Window owner, string operationDisplayName, string targetName, string detail)
     {
         MessageBox.Show(
-            $"{operationDisplayName}失敗: {targetName}\n{detail}",
-            "エラー",
+            UiText.Format(
+                "application.file_operation.dialog.operation_error",
+                operationDisplayName,
+                targetName,
+                detail),
+            UiText.Get("common.error"),
             MessageBoxButtons.OK,
             MessageBoxIcon.Error);
     }
@@ -254,8 +330,11 @@ public sealed class FileOperationDialogCoordinator
     public void ShowUnexpectedOperationError(IWin32Window owner, string operationDisplayName, Exception ex)
     {
         MessageBox.Show(
-            $"{operationDisplayName}中に予期せぬエラーが発生しました:\n{ex.Message}",
-            "エラー",
+            UiText.Format(
+                "application.file_operation.dialog.unexpected_operation_error",
+                operationDisplayName,
+                ex.Message),
+            UiText.Get("common.error"),
             MessageBoxButtons.OK,
             MessageBoxIcon.Error);
     }

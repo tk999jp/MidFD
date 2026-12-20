@@ -16,7 +16,11 @@ internal static class JsonResourceSafety
     internal static string ReadValidatedJsonFile(string path, FileShare fileShare = FileShare.Read)
     {
         ArraySegment<byte> rawBytes = ReadBoundedFile(path, fileShare);
-        ReadOnlySpan<byte> raw = rawBytes.AsSpan();
+        return DecodeAndValidateJsonBytes(rawBytes.AsSpan());
+    }
+
+    internal static string DecodeAndValidateJsonBytes(ReadOnlySpan<byte> raw)
+    {
         bool hasUtf8Bom = raw.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF });
         bool hasOtherBom = raw.StartsWith(new byte[] { 0xFF, 0xFE })
             || raw.StartsWith(new byte[] { 0xFE, 0xFF })
@@ -28,7 +32,7 @@ internal static class JsonResourceSafety
             ValidateJson(utf8Candidate);
         }
 
-        string text = DecodeTextWithinBudget(rawBytes);
+        string text = DecodeTextWithinBudget(new ArraySegment<byte>(raw.ToArray()));
         if (!isValidUtf8)
         {
             int utf8Length = Encoding.UTF8.GetByteCount(text);

@@ -256,7 +256,7 @@ public static class ImagePreviewService
     {
         if (!IsSupportedExtension(path))
         {
-            return (null, "プレビュー対象外");
+            return (null, UiText.Get("viewer.imagePreview.unsupported"));
         }
 
         if (string.Equals(Path.GetExtension(path), ".svg", StringComparison.OrdinalIgnoreCase))
@@ -286,7 +286,7 @@ public static class ImagePreviewService
 
             return (bmp, "");
         }
-        catch (InvalidDataException ex) { return (null, $"プレビュー省略: {ex.Message}"); }
+        catch (InvalidDataException ex) { return (null, UiText.Format("viewer.imagePreview.omitted", ex.Message)); }
         catch (Exception ex)
         {
             var wicResult = TryLoadWithWic(path);
@@ -295,7 +295,7 @@ public static class ImagePreviewService
                 return wicResult;
             }
 
-            return (null, $"プレビュー失敗: {ex.Message}");
+            return (null, UiText.Format("viewer.imagePreview.failed", ex.Message));
         }
     }
 
@@ -309,7 +309,7 @@ public static class ImagePreviewService
             using SKCodec? codec = SKCodec.Create(fileStream);
             if (codec == null)
             {
-                return (null, "プレビュー失敗: WebP codec を利用できません");
+                return (null, UiText.Get("viewer.imagePreview.webpCodecUnavailable"));
             }
 
             SKImageInfo info = codec.Info;
@@ -322,7 +322,7 @@ public static class ImagePreviewService
         }
         catch (Exception ex)
         {
-            return (null, $"WebP読み込み失敗: {ex.Message}");
+            return (null, UiText.Format("viewer.imagePreview.webpLoadFailed", ex.Message));
         }
     }
 #endif
@@ -376,7 +376,7 @@ public static class ImagePreviewService
             SvgDocument? svgDocument = SvgDocument.Open(xml);
             if (svgDocument == null)
             {
-                return (null, "プレビュー失敗: SVGの読み込みに失敗しました");
+                return (null, UiText.Get("viewer.imagePreview.svgLoadFailed"));
             }
 
             SizeF dimensions = svgDocument.GetDimensions();
@@ -407,7 +407,7 @@ public static class ImagePreviewService
         }
         catch (Exception ex)
         {
-            return (null, $"プレビュー失敗: {ex.Message}");
+            return (null, UiText.Format("viewer.imagePreview.failed", ex.Message));
         }
     }
 
@@ -431,7 +431,7 @@ public static class ImagePreviewService
             Type? pngBitmapEncoderType = presentationCore.GetType("System.Windows.Media.Imaging.PngBitmapEncoder");
             if (bitmapDecoderType == null || bitmapCreateOptionsType == null || bitmapCacheOptionType == null || pngBitmapEncoderType == null)
             {
-                return (null, "プレビュー失敗: WIC decoder を利用できません");
+                return (null, UiText.Get("viewer.imagePreview.wicDecoderUnavailable"));
             }
 
             object preservePixelFormat = Enum.Parse(bitmapCreateOptionsType, "DelayCreation");
@@ -439,37 +439,37 @@ public static class ImagePreviewService
             MethodInfo? createMethod = bitmapDecoderType.GetMethod("Create", new[] { typeof(Stream), bitmapCreateOptionsType, bitmapCacheOptionType });
             if (createMethod == null)
             {
-                return (null, "プレビュー失敗: WIC decoder の初期化に失敗しました");
+                return (null, UiText.Get("viewer.imagePreview.wicDecoderInitializationFailed"));
             }
 
             object? decoder = createMethod.Invoke(null, new[] { stream, preservePixelFormat, onLoad });
             if (decoder == null)
             {
-                return (null, "プレビュー失敗: WIC decoder を生成できませんでした");
+                return (null, UiText.Get("viewer.imagePreview.wicDecoderCreationFailed"));
             }
 
             object? frames = bitmapDecoderType.GetProperty("Frames")?.GetValue(decoder);
             if (frames == null)
             {
-                return (null, "プレビュー失敗: WIC フレームを取得できませんでした");
+                return (null, UiText.Get("viewer.imagePreview.wicFramesUnavailable"));
             }
 
             int frameCount = (int?)frames.GetType().GetProperty("Count")?.GetValue(frames) ?? 0;
             if (frameCount == 0)
             {
-                return (null, "プレビュー失敗: フレームがありません");
+                return (null, UiText.Get("viewer.imagePreview.wicNoFrames"));
             }
 
             object? frame = frames.GetType().GetProperty("Item")?.GetValue(frames, new object[] { 0 });
             if (frame == null)
             {
-                return (null, "プレビュー失敗: 先頭フレームを取得できませんでした");
+                return (null, UiText.Get("viewer.imagePreview.wicFirstFrameUnavailable"));
             }
 
             object? encoder = Activator.CreateInstance(pngBitmapEncoderType);
             if (encoder == null)
             {
-                return (null, "プレビュー失敗: PNG encoder を生成できませんでした");
+                return (null, UiText.Get("viewer.imagePreview.wicPngEncoderCreationFailed"));
             }
 
             object? encoderFrames = pngBitmapEncoderType.GetProperty("Frames")?.GetValue(encoder);
@@ -477,7 +477,7 @@ public static class ImagePreviewService
             MethodInfo? saveMethod = pngBitmapEncoderType.GetMethod("Save", new[] { typeof(Stream) });
             if (encoderFrames == null || addMethod == null || saveMethod == null)
             {
-                return (null, "プレビュー失敗: WIC encoder の初期化に失敗しました");
+                return (null, UiText.Get("viewer.imagePreview.wicEncoderInitializationFailed"));
             }
 
             addMethod.Invoke(encoderFrames, new[] { frame });
@@ -492,7 +492,7 @@ public static class ImagePreviewService
         }
         catch (Exception ex)
         {
-            return (null, $"プレビュー失敗: {ex.Message}");
+            return (null, UiText.Format("viewer.imagePreview.failed", ex.Message));
         }
     }
 }

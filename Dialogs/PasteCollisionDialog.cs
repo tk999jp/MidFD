@@ -1,5 +1,7 @@
 ﻿using MidFD.Models;
 
+using MidFD.Services;
+
 namespace MidFD.Dialogs;
 
 public sealed class PasteCollisionDialog : Form
@@ -13,7 +15,7 @@ public sealed class PasteCollisionDialog : Form
     {
         const int sideMargin = 16;
         const int topMargin = 16;
-        Text = isCut ? "貼り付け(移動)時の同名衝突" : "貼り付け時の同名衝突";
+        Text = UiText.Get(isCut ? "dialog.paste_collision.title_move" : "dialog.paste_collision.title_paste");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -31,9 +33,7 @@ public sealed class PasteCollisionDialog : Form
             Top = currentTop,
             Width = contentWidth,
             Height = 0,
-            Text = isCut
-                ? $"移動先に '{fileName}' が既に存在します。どうしますか？"
-                : $"'{fileName}' は既に存在します。どうしますか？",
+            Text = UiText.Format(isCut ? "dialog.paste_collision.prompt_move" : "dialog.paste_collision.prompt_paste", fileName),
             TextAlign = ContentAlignment.MiddleLeft
         };
         titleLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(titleLabel, titleLabel.Width, 28);
@@ -45,7 +45,7 @@ public sealed class PasteCollisionDialog : Form
             Top = currentTop,
             Width = contentWidth,
             Height = 24,
-            Text = isCut ? "以降の同名ファイルにも適用" : "以降すべてに適用",
+            Text = UiText.Get(isCut ? "dialog.paste_collision.apply_to_later_same_name" : "dialog.paste_collision.apply_to_all_later"),
             TabIndex = 0
         };
         currentTop = applyToAllCheckBox.Bottom + 4;
@@ -57,7 +57,7 @@ public sealed class PasteCollisionDialog : Form
             Width = contentWidth,
             Height = 0,
             Text = showRenameHint
-                ? $"同名ファイルがあるため、別名保存では '{renamePreviewName}' で貼り付けます。"
+                ? UiText.Format("dialog.paste_collision.rename_hint", renamePreviewName)
                 : string.Empty,
             ForeColor = SystemColors.GrayText,
             Visible = showRenameHint
@@ -72,11 +72,11 @@ public sealed class PasteCollisionDialog : Form
             currentTop = applyToAllCheckBox.Bottom;
         }
 
-        var btnNewerOnly = new Button { Text = "新しい方のみ(&N)", UseMnemonic = true, TabIndex = 1, MinimumSize = new Size(110, 30) };
-        var btnOverwrite = new Button { Text = "上書き(&O)", UseMnemonic = true, TabIndex = 2, MinimumSize = new Size(88, 30) };
-        var btnSkip = new Button { Text = "スキップ(&S)", UseMnemonic = true, TabIndex = 3, MinimumSize = new Size(88, 30) };
-        var btnRename = new Button { Text = "別名保存(&R)", UseMnemonic = true, TabIndex = 4, MinimumSize = new Size(96, 30) };
-        var btnCancel = new Button { Text = "キャンセル(&C)", UseMnemonic = true, DialogResult = DialogResult.Cancel, TabIndex = 5, MinimumSize = new Size(104, 30) };
+        var btnNewerOnly = new Button { Text = UiText.Get("dialog.paste_collision.newer_only"), UseMnemonic = true, TabIndex = 1, MinimumSize = new Size(110, 30) };
+        var btnOverwrite = new Button { Text = UiText.Get("dialog.paste_collision.overwrite"), UseMnemonic = true, TabIndex = 2, MinimumSize = new Size(88, 30) };
+        var btnSkip = new Button { Text = UiText.Get("dialog.paste_collision.skip"), UseMnemonic = true, TabIndex = 3, MinimumSize = new Size(88, 30) };
+        var btnRename = new Button { Text = UiText.Get("dialog.paste_collision.rename_copy"), UseMnemonic = true, TabIndex = 4, MinimumSize = new Size(96, 30) };
+        var btnCancel = new Button { Text = UiText.Get("dialog.paste_collision.cancel"), UseMnemonic = true, DialogResult = DialogResult.Cancel, TabIndex = 5, MinimumSize = new Size(104, 30) };
 
         btnRename.Enabled = allowRename;
         btnRename.Visible = allowRename;

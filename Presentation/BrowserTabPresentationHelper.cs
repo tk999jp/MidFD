@@ -3,6 +3,7 @@ using System.Text;
 using MidFD.Configuration;
 using MidFD.Helpers;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Presentation;
 
@@ -74,17 +75,31 @@ public static class BrowserTabPresentationHelper
 
     public static string BuildCategoryToolTip(BrowserTabCategoryDefinition category)
     {
-        string name = string.IsNullOrWhiteSpace(category.DisplayName) ? "既定" : category.DisplayName.Trim();
-        return string.Equals(category.Id, BrowserTabSettings.DefaultCategoryId, StringComparison.OrdinalIgnoreCase)
-            ? $"カテゴリ: {name}"
-            : $"カテゴリ: {name}{Environment.NewLine}ID: {category.Id}";
+        bool isDefault = string.Equals(category.Id, BrowserTabSettings.DefaultCategoryId, StringComparison.OrdinalIgnoreCase);
+        string name = ResolveCategoryDisplayName(category);
+        string tooltip = UiText.Format("browser.tabs.categoryTooltip", name);
+        return isDefault
+            ? tooltip
+            : $"{tooltip}{Environment.NewLine}{UiText.Format("browser.tabs.categoryIdTooltip", category.Id)}";
+    }
+
+    public static string ResolveCategoryDisplayName(BrowserTabCategoryDefinition category)
+        => ResolveCategoryDisplayName(category, UiText.Get("browser.tabs.defaultCategory"));
+
+    internal static string ResolveCategoryDisplayName(BrowserTabCategoryDefinition category, string localizedDefaultName)
+    {
+        string storedName = category.DisplayName?.Trim() ?? string.Empty;
+        bool isDefault = string.Equals(category.Id, BrowserTabSettings.DefaultCategoryId, StringComparison.OrdinalIgnoreCase);
+        bool isGeneratedDefaultName = string.IsNullOrWhiteSpace(storedName)
+            || (isDefault && string.Equals(storedName, "既定", StringComparison.Ordinal));
+        return isGeneratedDefaultName ? localizedDefaultName : storedName;
     }
 
     public static string BuildTabTitle(string? path, Func<string, string?> resolveAliasDisplayName)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
-            return "新しいタブ";
+            return UiText.Get("browser.tab.newTab");
         }
 
         string normalizedPath;
@@ -146,7 +161,9 @@ public static class BrowserTabPresentationHelper
 
     public static string BuildHeaderText(BrowserTabState state, int index)
     {
-        string title = string.IsNullOrWhiteSpace(state.Title) ? $"Tab {index + 1}" : state.Title;
+        string title = string.IsNullOrWhiteSpace(state.Title)
+            ? UiText.Format("browser.tab.defaultTitle", index + 1)
+            : state.Title;
         string lockedPrefix = state.IsLocked ? "■ " : string.Empty;
         string readOnlyPrefix = state.IsReadOnly ? "[RO] " : string.Empty;
         return $"{lockedPrefix}{readOnlyPrefix}{title}";
@@ -154,24 +171,26 @@ public static class BrowserTabPresentationHelper
 
     public static string BuildToolTip(BrowserTabState state)
     {
-        return BuildToolTip(state, string.IsNullOrWhiteSpace(state.Title) ? "新しいタブ" : state.Title);
+        return BuildToolTip(state, string.IsNullOrWhiteSpace(state.Title)
+            ? UiText.Get("browser.tab.newTab")
+            : state.Title);
     }
 
     private static string BuildToolTip(BrowserTabState state, string heading)
     {
         var lines = new List<string>
         {
-            state.IsLocked ? "状態: 固定タブ" : "状態: 通常タブ",
-            state.IsReadOnly ? "ReadOnly: 有効" : "ReadOnly: 無効"
+            UiText.Get(state.IsLocked ? "browser.tab.tooltip.state.locked" : "browser.tab.tooltip.state.normal"),
+            UiText.Get(state.IsReadOnly ? "browser.tab.tooltip.readOnly.enabled" : "browser.tab.tooltip.readOnly.disabled")
         };
-        lines.Add($"見出し: {heading}");
+        lines.Add(UiText.Format("browser.tab.tooltip.heading", heading));
         if (!string.IsNullOrWhiteSpace(state.CurrentPath))
         {
-            lines.Add($"場所: {state.CurrentPath}");
+            lines.Add(UiText.Format("browser.tab.tooltip.location", state.CurrentPath));
         }
         if (state.IsLocked && !string.IsNullOrWhiteSpace(state.StartupPath))
         {
-            lines.Add($"起動元: {state.StartupPath}");
+            lines.Add(UiText.Format("browser.tab.tooltip.startupLocation", state.StartupPath));
         }
         return string.Join(Environment.NewLine, lines.Where(static line => !string.IsNullOrWhiteSpace(line)));
     }

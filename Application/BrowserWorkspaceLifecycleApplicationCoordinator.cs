@@ -6,6 +6,7 @@ using MidFD.Configuration;
 using MidFD.Helpers;
 using MidFD.Models;
 using MidFD.Services;
+using MidFD.Services.Workspace;
 
 namespace MidFD.Runtime;
 
@@ -100,14 +101,14 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
 
     public string ResolveStartupPath(string? initialDirectoryCandidate, string currentDirectory)
     {
-        if (Directory.Exists(initialDirectoryCandidate))
+        if (NetworkPathResolutionPolicy.IsValidBrowserLocation(initialDirectoryCandidate))
         {
-            return initialDirectoryCandidate;
+            return initialDirectoryCandidate!;
         }
 
         if (SessionRestorePolicy.ShouldRestoreStartupFolder(_settings.Value.Session) &&
             !string.IsNullOrEmpty(_settings.Value.Session.LastPath) &&
-            Directory.Exists(_settings.Value.Session.LastPath))
+            NetworkPathResolutionPolicy.IsValidBrowserLocation(_settings.Value.Session.LastPath))
         {
             return _settings.Value.Session.LastPath;
         }
@@ -316,7 +317,9 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
             }
 
             bool workspaceStoreLoaded = _persistence.TryLoadWorkspaceStateStore(
-                out BrowserTabRestoreSnapshot? workspaceSnapshot);
+                out BrowserTabRestoreSnapshot? workspaceSnapshot,
+                out WorkspaceStateLoadStatus workspaceLoadStatus);
+            bool workspaceStoreLoadFailed = workspaceLoadStatus == WorkspaceStateLoadStatus.Failed;
             _browser.Workspace.SetRestoredBrowserTabsFromStore(workspaceStoreLoaded);
             if (workspaceSnapshot != null)
             {
@@ -343,7 +346,10 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
                     0,
                     restoreEnabled,
                     false,
-                    maxTabCount);
+                    maxTabCount)
+                {
+                    WorkspaceStoreLoadFailed = workspaceStoreLoadFailed
+                };
             }
 
             maxTabCount = BrowserWorkspaceApplicationCoordinator.GetMaxTabCount(_settings.Value.BrowserTabs);
@@ -386,7 +392,10 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
                     0,
                     restoreEnabled,
                     tabLimitApplied,
-                    maxTabCount);
+                    maxTabCount)
+                {
+                    WorkspaceStoreLoadFailed = workspaceStoreLoadFailed
+                };
             }
 
             foreach (BrowserTabRestoreCategoryState category in snapshot.Categories)
@@ -399,7 +408,7 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
             int targetIndex = _persistence.ResolveActiveTabIndex(restoredCategoryId, restoredTabs.Count);
             _browser.Workspace.ReplaceActiveTabs(restoredCategoryId, restoredTabs, targetIndex);
             _persistence.RestoreBrowserTabGroups(snapshot);
-            if (!workspaceStoreLoaded)
+            if (workspaceLoadStatus == WorkspaceStateLoadStatus.NotFound)
             {
                 _persistence.SaveWorkspaceStateStore();
             }
@@ -415,7 +424,10 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
                 targetIndex,
                 restoreEnabled,
                 tabLimitApplied,
-                maxTabCount);
+                maxTabCount)
+            {
+                WorkspaceStoreLoadFailed = workspaceStoreLoadFailed
+            };
         }
         catch (Exception ex)
         {
@@ -434,7 +446,10 @@ internal sealed class BrowserWorkspaceLifecycleApplicationCoordinator
                 restoreEnabled,
                 tabLimitApplied,
                 maxTabCount,
-                ex);
+                ex)
+            {
+                WorkspaceStoreLoadFailed = _persistence.IsWorkspaceStoreAutoSaveSuppressed
+            };
         }
     }
 
@@ -495,7 +510,8 @@ internal sealed record BrowserWorkspaceStartupRestoreResult(
     bool RequiresInitialDirectoryLoad = false,
     BrowserStartupLegacyMarkRestoreResult? LegacyMarkRestore = null,
     string? InitialDirectoryPath = null,
-    bool ActiveStateCaptureApplied = false)
+    bool ActiveStateCaptureApplied = false,
+    bool WorkspaceStoreLoadFailed = false)
 {
     public static BrowserWorkspaceStartupRestoreResult NotRestored { get; } = new(
         false,

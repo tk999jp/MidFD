@@ -50,6 +50,12 @@ public partial class MainForm
 
     private void HandleBrowserPanelDragEnterOrOver(DragEventArgs e, string operationName)
     {
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out _))
+        {
+            e.Effect = DragDropEffects.None;
+            return;
+        }
+
         BrowserIncomingDragDecision decision = ResolveIncomingBrowserDragDecision(e);
         e.Effect = ToWinFormsDragDropEffects(decision.Effect);
         if (decision.Intent != BrowserDragDropIntent.None)
@@ -75,13 +81,25 @@ public partial class MainForm
     {
         IDataObject? data = e.Data;
         bool isOutlookAttachmentDrop = OutlookAttachmentDropService.IsOutlookAttachmentDrop(data);
+        bool hasFileDrop = data != null && data.GetDataPresent(DataFormats.FileDrop);
+        bool isSameVolume = false;
+        if (hasFileDrop && !isOutlookAttachmentDrop)
+        {
+            string[]? files = data!.GetData(DataFormats.FileDrop) as string[];
+            if (files is { Length: > 0 }
+                && TryResolveBrowserDropDestination(new Point(e.X, e.Y), out string destinationDirectory, out _))
+            {
+                isSameVolume = BrowserIncomingDragResolver.IsSameVolume(files, destinationDirectory);
+            }
+        }
         return ResolveIncomingBrowserDragDecision(
             HasInternalDragArchiveMarker(data),
-            data != null && data.GetDataPresent(DataFormats.FileDrop),
+            hasFileDrop,
             !isOutlookAttachmentDrop && BrowserImageDropService.HasImageData(data),
             BrowserDropUrlResolverService.HasPotentialUrlData(data),
             isOutlookAttachmentDrop,
-            e.KeyState);
+            e.KeyState,
+            isSameVolume);
     }
 
     private BrowserIncomingDragDecision ResolveIncomingBrowserDragDecision(
@@ -90,7 +108,8 @@ public partial class MainForm
         bool hasImageData,
         bool hasPotentialUrlData,
         bool isOutlookAttachmentDrop,
-        int keyState)
+        int keyState,
+        bool isSameVolume = false)
     {
         return BrowserIncomingDragResolver.Resolve(
             _viewerApplicationCoordinator.Mode == ViewerApplicationMode.Browser,
@@ -101,20 +120,33 @@ public partial class MainForm
             hasImageData,
             hasPotentialUrlData,
             isOutlookAttachmentDrop,
-            keyState);
+            keyState,
+            isSameVolume);
     }
 
     private BrowserIncomingDragDecision ResolveIncomingDropDecision(DragEventArgs e)
     {
         IDataObject? data = e.Data;
         bool isOutlookAttachmentDrop = OutlookAttachmentDropService.IsOutlookAttachmentDrop(data);
+        bool hasFileDrop = data != null && data.GetDataPresent(DataFormats.FileDrop);
+        bool isSameVolume = false;
+        if (hasFileDrop && !isOutlookAttachmentDrop)
+        {
+            string[]? files = data!.GetData(DataFormats.FileDrop) as string[];
+            if (files is { Length: > 0 }
+                && TryResolveBrowserDropDestination(new Point(e.X, e.Y), out string destinationDirectory, out _))
+            {
+                isSameVolume = BrowserIncomingDragResolver.IsSameVolume(files, destinationDirectory);
+            }
+        }
         return ResolveIncomingDropDecision(
             HasInternalDragArchiveMarker(data),
-            data != null && data.GetDataPresent(DataFormats.FileDrop),
+            hasFileDrop,
             !isOutlookAttachmentDrop && BrowserImageDropService.HasImageData(data),
             BrowserDropUrlResolverService.HasPotentialUrlData(data),
             isOutlookAttachmentDrop,
-            e.KeyState);
+            e.KeyState,
+            isSameVolume);
     }
 
     private BrowserIncomingDragDecision ResolveIncomingDropDecision(
@@ -123,23 +155,27 @@ public partial class MainForm
         bool hasImageData,
         bool hasPotentialUrlData,
         bool isOutlookAttachmentDrop,
-        int keyState)
+        int keyState,
+        bool isSameVolume = false)
     {
-        // Drop event keyState might lose right mouse button flag (2) or modifier keys.
-        // If DragOver remembered a Prompt or Move decision, prefer that.
+        // Drop event keyState might lose right mouse button flag (2) or Shift modifier.
+        // Only carry over keyState-derived Prompt/shiftMove, never stale sameVolumeMove from an earlier DragOver destination.
         var eventDecision = ResolveIncomingBrowserDragDecision(
             internalMarkerPresent,
             fileDropPresent,
             hasImageData,
             hasPotentialUrlData,
             isOutlookAttachmentDrop,
-            keyState);
+            keyState,
+            isSameVolume);
         if (_currentIncomingDragDecision != null)
         {
-            // Only override if the current event is less specific (e.g. falls back to default Copy)
+            bool rememberedIsKeyStateDerived =
+                string.Equals(_currentIncomingDragDecision.Reason, "rightDragPrompt", StringComparison.Ordinal) ||
+                string.Equals(_currentIncomingDragDecision.Reason, "shiftMove", StringComparison.Ordinal);
             if (eventDecision.Intent == BrowserDragDropIntent.Copy &&
-                (_currentIncomingDragDecision.Intent == BrowserDragDropIntent.Prompt ||
-                 _currentIncomingDragDecision.Intent == BrowserDragDropIntent.Move))
+                !string.Equals(eventDecision.Reason, "ctrlCopy", StringComparison.Ordinal) &&
+                rememberedIsKeyStateDerived)
             {
                 return _currentIncomingDragDecision;
             }
@@ -401,7 +437,7 @@ public partial class MainForm
         string overwriteMessage = FileOperationPresentationHelper.GetOverwriteConfirmationMessage(fileName);
         DialogResult overwriteResult = MessageBox.Show(
             overwriteMessage,
-            "確認",
+            UiText.Get("common.confirm"),
             MessageBoxButtons.YesNoCancel,
             MessageBoxIcon.Warning);
         return overwriteResult == DialogResult.Yes
@@ -468,7 +504,7 @@ public partial class MainForm
 
         LogBrowserImageImportWarn(
             $"Source=BrowserDropUrlUnresolved Data={BrowserImageDropService.DescribeDataObject(data)}");
-        ShowStatusMessage("画像URLを特定できませんでした。");
+        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.imageUrlMissing"), "画像URLを特定できませんでした。");
         return null;
     }
 
@@ -501,7 +537,7 @@ public partial class MainForm
             return true;
         }
 
-        ShowStatusMessage("ドロップ不可な操作または状態です。");
+        ShowLocalizedStatusMessage(UiText.Get("mainForm.status.dropStateUnavailable"), "ドロップ不可な操作または状態です。");
         return false;
     }
 
@@ -615,23 +651,28 @@ public partial class MainForm
                 return;
             }
 
+            bool isSameVolume = TryResolveBrowserDropDestination(payload.DropPoint, out string resolvedDestination, out _)
+                && BrowserIncomingDragResolver.IsSameVolume(payload.Files, resolvedDestination);
             BrowserIncomingDragDecision decision = ResolveIncomingDropDecision(
                 payload.InternalMarkerPresent,
                 payload.FileDropPresent,
                 payload.HasImageData,
                 payload.HasPotentialUrlData,
                 payload.IsOutlookAttachmentDrop,
-                payload.KeyState);
+                payload.KeyState,
+                isSameVolume);
             if (decision.Intent == BrowserDragDropIntent.None)
             {
-                ShowStatusMessage("ドロップ不可な操作または状態です。");
+                ShowLocalizedStatusMessage(UiText.Get("mainForm.status.dropStateUnavailable"), "ドロップ不可な操作または状態です。");
                 return;
             }
 
             BrowserDropAction action = ResolveBrowserDropAction(payload.DropPoint, decision);
+            _currentIncomingDragDecision = null;
             TryHandleBrowserFileDrop(
                 payload.Files,
                 action,
+                payload.DropPoint,
                 () => completion.TrySetResult(true),
                 out operationCompletionPending);
         }
@@ -662,23 +703,112 @@ public partial class MainForm
         }
 
         BrowserDropAction action = ResolveBrowserDropAction(e, decision);
+        _currentIncomingDragDecision = null;
         if (action == BrowserDropAction.Cancel)
         {
-            ShowStatusMessage("ドロップ操作はキャンセルされました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.browserDropCancelled"), "ドロップ操作はキャンセルされました。");
             return true;
         }
 
         return TryHandleBrowserFileDrop(
             files,
             action,
+            new Point(e.X, e.Y),
             completionCallback: null,
             out _,
             waitForCompletion: true);
     }
 
+    internal bool TryResolveBrowserDropDestination(
+        Point dropPoint,
+        out string destinationDirectory,
+        out string? errorMessage)
+    {
+        destinationDirectory = _browserApplicationCoordinator.CurrentPath;
+        errorMessage = null;
+
+        if (_viewerApplicationCoordinator.Mode != ViewerApplicationMode.Browser
+            || !browserPanel.IsHandleCreated
+            || fileListView.Items.Count == 0)
+        {
+            return true;
+        }
+
+        Point clientPoint = browserPanel.PointToClient(dropPoint);
+        if (!browserPanel.ClientRectangle.Contains(clientPoint))
+        {
+            return true;
+        }
+
+        int index = CalculateBrowserIndexFromPoint(clientPoint.X, clientPoint.Y);
+        int pageLocalIndex = index - _browserApplicationCoordinator.PageStartIndex;
+        if (pageLocalIndex < 0 || pageLocalIndex >= fileListView.Items.Count)
+        {
+            return true;
+        }
+
+        if (!TryGetBrowserItemLayoutBounds(index, out Rectangle hoverBounds, out _)
+            || !hoverBounds.Contains(clientPoint))
+        {
+            return true;
+        }
+
+        ListViewItem item = fileListView.Items[pageLocalIndex];
+        string? fullPath = item.Tag as string;
+        bool looksLikeDirectory = item.Text == ".."
+            || (item.SubItems.Count > 1 && string.Equals(item.SubItems[1].Text, "<DIR>", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(fullPath) && Directory.Exists(fullPath));
+
+        if (!looksLikeDirectory)
+        {
+            return true;
+        }
+
+        if (item.Text == "..")
+        {
+            string? parentPath = Path.GetDirectoryName(
+                NavigationService.NormalizeDirectoryForCompare(_browserApplicationCoordinator.CurrentPath));
+            if (string.IsNullOrWhiteSpace(parentPath) || !Directory.Exists(parentPath))
+            {
+                destinationDirectory = string.Empty;
+                errorMessage = "ドロップ先の親ディレクトリを特定できません。";
+                return false;
+            }
+
+            destinationDirectory = parentPath;
+            return true;
+        }
+
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browserApplicationCoordinator.CurrentPath, out string serverRoot))
+        {
+            if (!string.IsNullOrWhiteSpace(fullPath)
+                && _browserApplicationCoordinator.TryResolveCurrentServerShareTarget(serverRoot, fullPath, out UncServerShareEntry shareTarget)
+                && Directory.Exists(shareTarget.FullPath))
+            {
+                destinationDirectory = shareTarget.FullPath;
+                return true;
+            }
+
+            destinationDirectory = string.Empty;
+            errorMessage = "ドロップ先の共有ディレクトリを特定できません。";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(fullPath) || !Directory.Exists(fullPath))
+        {
+            destinationDirectory = string.Empty;
+            errorMessage = "ドロップ先のディレクトリを特定できないため、操作を中止しました。";
+            return false;
+        }
+
+        destinationDirectory = fullPath;
+        return true;
+    }
+
     private bool TryHandleBrowserFileDrop(
         string[] files,
         BrowserDropAction action,
+        Point dropPoint,
         Action? completionCallback,
         out bool operationCompletionPending,
         bool waitForCompletion = false)
@@ -686,7 +816,15 @@ public partial class MainForm
         operationCompletionPending = false;
         if (action == BrowserDropAction.Cancel)
         {
-            ShowStatusMessage("ドロップ操作はキャンセルされました。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.browserDropCancelled"), "ドロップ操作はキャンセルされました。");
+            completionCallback?.Invoke();
+            return true;
+        }
+
+        if (!TryResolveBrowserDropDestination(dropPoint, out string destinationDirectory, out string? destinationError))
+        {
+            LogService.Warn($"[DragDrop] Destination directory resolution failed at {dropPoint}: {destinationError}");
+            ShowStatusMessage(destinationError ?? "ドロップ先のディレクトリを特定できないため、操作を中止しました。", 4000, StatusKind.Error);
             completionCallback?.Invoke();
             return true;
         }
@@ -727,9 +865,10 @@ public partial class MainForm
                     Source = "DragDrop",
                     SelectionSnapshot = selection,
                     FileOperation = new FileOperationCommandContext(
-                        DestinationDirectory: _browserApplicationCoordinator.CurrentPath,
+                        DestinationDirectory: destinationDirectory,
                         CompletionCallback: effectiveCompletionCallback,
-                        RecordDragCopyUndo: action == BrowserDropAction.Copy)
+                        RecordDragCopyUndo: action == BrowserDropAction.Copy,
+                        Origin: FileOperationCommandOrigin.ExternalFileDrop)
                 });
             operationCompletionPending = started;
             if (!started)
@@ -762,7 +901,7 @@ public partial class MainForm
                     {
                         if (!IsDisposed && !Disposing && IsHandleCreated)
                         {
-                            Close();
+                            _ = ExecuteCommandFromUi(CommandIds.AppExit, CommandScope.Global, "ExternalDropSync.DeferredClose");
                         }
                     }));
                 }
@@ -771,7 +910,7 @@ public partial class MainForm
 
         if (!started)
         {
-            ShowStatusMessage("現在、別のファイル操作を実行中です。");
+            ShowLocalizedStatusMessage(UiText.Get("mainForm.status.browserDropFileOperationBusy"), "現在、別のファイル操作を実行中です。");
         }
 
         return true;

@@ -1,3 +1,4 @@
+using System.Windows.Forms;
 using MidFD.Commands;
 using MidFD.Configuration;
 
@@ -5,6 +6,37 @@ namespace MidFD.Helpers;
 
 public static class BrowserCommandBindingResolver
 {
+    public static bool IsStrictShiftLetterKey(Keys keyData)
+    {
+        Keys keyCode = keyData & Keys.KeyCode;
+        return (keyData & Keys.Modifiers) == Keys.Shift &&
+               keyCode >= Keys.A &&
+               keyCode <= Keys.Z;
+    }
+
+    public static bool IsStrictShiftLetterGesture(string? gesture)
+    {
+        string normalized = InputSettings.NormalizeKeyGestureText(gesture);
+        return normalized.Length == 7 &&
+               normalized.StartsWith("Shift+", StringComparison.OrdinalIgnoreCase) &&
+               normalized[6] is >= 'A' and <= 'Z';
+    }
+
+    public static Dictionary<string, string> FilterSuppressedShiftLetters(
+        IReadOnlyDictionary<string, string> effectiveMap,
+        bool enableShiftIncrementalSearch)
+    {
+        var filtered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string gesture, string commandId) in effectiveMap)
+        {
+            if (enableShiftIncrementalSearch && IsStrictShiftLetterGesture(gesture))
+            {
+                continue;
+            }
+            filtered[gesture] = commandId;
+        }
+        return filtered;
+    }
     public enum Resolution
     {
         NotMatched,

@@ -34,6 +34,30 @@ public sealed class BrowserInputRouter
     public static bool IsAltHintGesture(Keys keyData, Keys keyCode) =>
         keyData == (Keys.Alt | keyCode);
 
+    public static bool IsControlOrAltModifierKey(Keys keyCode) => keyCode is
+        Keys.ControlKey or Keys.LControlKey or Keys.RControlKey or
+        Keys.Menu or Keys.LMenu or Keys.RMenu;
+
+    public static bool ShouldDeferGeneratedTextToKeyPress(
+        char generatedCharacter,
+        Keys modifiers,
+        bool rightAltDown,
+        bool atSignSearchActive,
+        out bool isAltGrText)
+    {
+        isAltGrText = rightAltDown &&
+                      (modifiers & Keys.Control) != Keys.None &&
+                      !char.IsControl(generatedCharacter) &&
+                      (generatedCharacter == '@' || atSignSearchActive);
+        if (isAltGrText)
+        {
+            return true;
+        }
+
+        return generatedCharacter == '@' &&
+               (modifiers & (Keys.Control | Keys.Alt)) == Keys.None;
+    }
+
     public sealed class CmdKeyContext
     {
         public bool IsBrowserMode { get; init; }
@@ -42,6 +66,7 @@ public sealed class BrowserInputRouter
         public bool CanUseCommandLauncherCommands { get; init; }
 
         public required Func<Keys, BrowserCommandBindingResolver.Resolution> TryHandleCustomBindings { get; init; }
+        public Func<Keys, bool>? TryHandleIncrementalSearch { get; init; }
         public required Action OpenMenuStripFromKeyboard { get; init; }
         public required Func<Keys, bool> TryHandleNavigation { get; init; }
         public required Func<Keys, bool> TryHandleFileOperationUndoRedo { get; init; }
@@ -57,6 +82,7 @@ public sealed class BrowserInputRouter
     {
         public bool IsBrowserMode { get; init; }
         public bool IsBrowserFocused { get; init; }
+        public Func<KeyEventArgs, bool>? TryHandleIncrementalSearch { get; init; }
         public required Func<KeyEventArgs, bool> TryHandleCore { get; init; }
     }
 
@@ -77,6 +103,10 @@ public sealed class BrowserInputRouter
 
         if (acceptsBrowserShortcut)
         {
+            if (context.IsBrowserFocused && context.TryHandleIncrementalSearch?.Invoke(keyData) == true)
+            {
+                return true;
+            }
             if (context.TryHandleCustomBindings(keyData) != BrowserCommandBindingResolver.Resolution.NotMatched)
             {
                 return true;
@@ -116,6 +146,10 @@ public sealed class BrowserInputRouter
             return false;
         }
 
+        if (context.IsBrowserFocused && context.TryHandleIncrementalSearch?.Invoke(e) == true)
+        {
+            return true;
+        }
         return context.TryHandleCore(e);
     }
 }

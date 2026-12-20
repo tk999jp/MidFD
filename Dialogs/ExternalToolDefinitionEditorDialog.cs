@@ -28,7 +28,7 @@ public class ExternalToolDefinitionEditorDialog : Form
         _store = ExternalToolCommandStorage.Load();
         _workingTools = _store.Tools.Select(t => CloneDefinition(t)).ToList();
 
-        Text = "外部ツール管理";
+        Text = UiText.Get("dialog.external_tool_definition.title");
         Size = new Size(850, 500);
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -47,13 +47,13 @@ public class ExternalToolDefinitionEditorDialog : Form
             HideSelection = false,
             CheckBoxes = true
         };
-        _listView.Columns.Add("有効", 40);
-        _listView.Columns.Add("ID", 100);
-        _listView.Columns.Add("表示名", 150);
-        _listView.Columns.Add("エイリアス", 80);
-        _listView.Columns.Add("Alt", 40);
-        _listView.Columns.Add("実行ファイル", 250);
-        _listView.Columns.Add("引数", 150);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.enabled"), 40);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.id"), 100);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.display_name"), 150);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.alias"), 80);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.alt_slot"), 40);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.executable"), 250);
+        _listView.Columns.Add(UiText.Get("dialog.external_tool_definition.arguments"), 150);
 
         _listView.ItemChecked += ListView_ItemChecked;
 
@@ -65,32 +65,32 @@ public class ExternalToolDefinitionEditorDialog : Form
         int btnY = 0;
         int btnSpacing = 36;
 
-        var btnAdd = CreateButton("追加...", 0, btnY, rightPanel);
+        var btnAdd = CreateButton(UiText.Get("dialog.external_tool_definition.add"), 0, btnY, rightPanel);
         btnAdd.Click += BtnAdd_Click;
         btnY += btnSpacing;
 
-        var btnEdit = CreateButton("編集...", 0, btnY, rightPanel);
+        var btnEdit = CreateButton(UiText.Get("dialog.external_tool_definition.edit"), 0, btnY, rightPanel);
         btnEdit.Click += BtnEdit_Click;
         btnY += btnSpacing;
 
-        var btnDelete = CreateButton("削除", 0, btnY, rightPanel);
+        var btnDelete = CreateButton(UiText.Get("dialog.external_tool_definition.delete"), 0, btnY, rightPanel);
         btnDelete.Click += BtnDelete_Click;
         btnY += btnSpacing + 10;
 
-        var btnUp = CreateButton("上へ", 0, btnY, rightPanel);
+        var btnUp = CreateButton(UiText.Get("dialog.external_tool_definition.move_up"), 0, btnY, rightPanel);
         btnUp.Click += BtnUp_Click;
         btnY += btnSpacing;
 
-        var btnDown = CreateButton("下へ", 0, btnY, rightPanel);
+        var btnDown = CreateButton(UiText.Get("dialog.external_tool_definition.move_down"), 0, btnY, rightPanel);
         btnDown.Click += BtnDown_Click;
 
         var bottomPanel = new Panel { Dock = DockStyle.Bottom, Height = 50, Padding = new Padding(0, 10, 0, 0) };
         Controls.Add(bottomPanel);
 
-        var btnOk = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(630, 10), Width = 90, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+        var btnOk = new Button { Text = UiText.Get("dialog.external_tool_definition.ok"), DialogResult = DialogResult.OK, Location = new Point(630, 10), Width = 90, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
         btnOk.Click += BtnOk_Click;
         _saveButton = btnOk;
-        var btnCancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Location = new Point(730, 10), Width = 90, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+        var btnCancel = new Button { Text = UiText.Get("dialog.external_tool_definition.cancel"), DialogResult = DialogResult.Cancel, Location = new Point(730, 10), Width = 90, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
 
         bottomPanel.Controls.Add(btnOk);
         bottomPanel.Controls.Add(btnCancel);
@@ -187,7 +187,7 @@ public class ExternalToolDefinitionEditorDialog : Form
             // ID重複は自動生成により基本起きないが、一応最終防衛
             if (_workingTools.Any(t => string.Equals(t.Id, dlg.UpdatedDefinition.Id, StringComparison.OrdinalIgnoreCase)))
             {
-                MessageBox.Show(this, "既に存在するIDです。", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, UiText.Get("dialog.external_tool_definition.duplicate_id"), UiText.Get("dialog.external_tool_definition.error_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
             _workingTools.Add(dlg.UpdatedDefinition);
@@ -218,7 +218,7 @@ public class ExternalToolDefinitionEditorDialog : Form
         if (_listView.SelectedItems.Count == 0) return;
         if (_listView.SelectedItems[0].Tag is not ExternalToolCommandDefinition tool) return;
 
-        if (MessageBox.Show(this, $"外部ツール '{tool.DisplayName}' を削除しますか？", "削除確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+        if (MessageBox.Show(this, UiText.Format("dialog.external_tool_definition.confirm_delete", tool.DisplayName), UiText.Get("dialog.external_tool_definition.delete_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
         {
             _workingTools.Remove(tool);
             RefreshList();
@@ -265,13 +265,13 @@ public class ExternalToolDefinitionEditorDialog : Form
         {
             if (string.IsNullOrWhiteSpace(tool.Id))
             {
-                MessageBox.Show(this, "IDが空の項目があります。", "保存エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, UiText.Get("dialog.external_tool_definition.empty_id"), UiText.Get("dialog.external_tool_definition.save_error_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 DialogResult = DialogResult.None;
                 return;
             }
             if (!ids.Add(tool.Id))
             {
-                MessageBox.Show(this, $"ID '{tool.Id}' が重複しています。", "保存エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, UiText.Format("dialog.external_tool_definition.duplicate_id_value", tool.Id), UiText.Get("dialog.external_tool_definition.save_error_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 DialogResult = DialogResult.None;
                 return;
             }
@@ -280,7 +280,7 @@ public class ExternalToolDefinitionEditorDialog : Form
             {
                 if (!slots.Add(tool.AltSlot))
                 {
-                    MessageBox.Show(this, $"Altスロット '{tool.AltSlot}' が重複しています。\n同じ Altスロットは複数の外部ツールに割り当てできません。", "保存エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, UiText.Format("dialog.external_tool_definition.duplicate_alt_slot", tool.AltSlot), UiText.Get("dialog.external_tool_definition.save_error_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     DialogResult = DialogResult.None;
                     return;
                 }
@@ -305,7 +305,7 @@ public class ExternalToolDefinitionEditorDialog : Form
                 }) == true;
             if (!saved)
             {
-                MessageBox.Show(this, "外部ツール定義を保存できませんでした。", "保存エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, UiText.Get("dialog.external_tool_definition.save_failed"), UiText.Get("dialog.external_tool_definition.save_error_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 DialogResult = DialogResult.None;
                 return;
             }
@@ -315,7 +315,7 @@ public class ExternalToolDefinitionEditorDialog : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"保存に失敗しました。\n{ex.Message}", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, UiText.Format("dialog.external_tool_definition.save_exception", ex.Message), UiText.Get("dialog.external_tool_definition.error_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             DialogResult = DialogResult.None;
         }
     }

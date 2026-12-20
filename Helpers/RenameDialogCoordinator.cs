@@ -59,7 +59,12 @@ public sealed class RenameDialogCoordinator
         while (true)
         {
             string? newName = usePrompt
-                ? SimpleInputDialog.ShowNullable("新しい名前を入力してください:", "Rename", promptValue, null, selectionLength)
+                ? SimpleInputDialog.ShowNullable(
+                    UiText.Get("dialog.rename_entry.single_prompt"),
+                    UiText.Get("dialog.rename_entry.title"),
+                    promptValue,
+                    null,
+                    selectionLength)
                 : promptValue;
 
             usePrompt = true;
@@ -75,8 +80,8 @@ public sealed class RenameDialogCoordinator
                 if (showValidationMessage)
                 {
                     MessageBox.Show(
-                        $"リネームできません: {previewItem.Status}",
-                        "Rename",
+                        UiText.Format("dialog.rename_entry.single_validation_error", previewItem.Status),
+                        UiText.Get("dialog.rename_entry.title"),
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Warning);
                 }

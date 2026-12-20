@@ -80,7 +80,7 @@ public partial class MainForm
     {
         using var dialog = new Form
         {
-            Text = "固定タブ範囲外",
+            Text = UiText.Get("browser.navigation.derivedTab.confirm.title"),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MinimizeBox = false,
@@ -121,7 +121,7 @@ public partial class MainForm
         {
             AutoSize = true,
             MaximumSize = new Size(360, 0),
-            Text = "固定タブの範囲外です。対象フォルダを新しいタブで開きますか？",
+            Text = UiText.Get("browser.navigation.derivedTab.confirm.message"),
             Margin = new Padding(0, 0, 0, 16)
         };
         layout.Controls.Add(messageLabel, 1, 0);
@@ -130,14 +130,14 @@ public partial class MainForm
         {
             AutoSize = true,
             MinimumSize = new Size(86, 28),
-            Text = "はい(&Y)",
+            Text = UiText.Get("common.yes") + "(&Y)",
             DialogResult = DialogResult.Yes
         };
         var noButton = new Button
         {
             AutoSize = true,
             MinimumSize = new Size(86, 28),
-            Text = "いいえ(&N)",
+            Text = UiText.Get("common.no") + "(&N)",
             DialogResult = DialogResult.No
         };
 
@@ -166,7 +166,9 @@ public partial class MainForm
         if (derivedTabIndex.HasValue)
         {
             RefreshBrowserTabHeaders();
-            ShowStatusMessage("固定タブから派生タブを作成しました。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.navigation.derivedTab.created"),
+                "固定タブから派生タブを作成しました。");
         }
     }
 
@@ -268,9 +270,9 @@ public partial class MainForm
         BrowserDirectoryApplicationTransition transition,
         Action? applyFinalPresentation = null)
     {
-        if (transition.DirectoryChanged || !result.ReusedSnapshot)
+        if (transition.DirectoryChanged || !result.ReusedSnapshot || !_browserApplicationCoordinator.IncrementalSearch.IsActive)
         {
-            ClearBrowserNamePrefixJump();
+            ClearBrowserIncrementalSearch();
         }
         fileListView.BeginUpdate();
         try
@@ -278,7 +280,7 @@ public partial class MainForm
             DismissTransientContextMenus();
             foreach (string statusMessage in result.StatusMessages)
             {
-                ShowStatusMessage(statusMessage);
+                ShowBrowserDirectoryStatusMessage(statusMessage);
             }
             _browserMarkInteractionController.ClearPendingPromotionCandidate();
             if (transition.DirectoryChanged)
@@ -325,6 +327,7 @@ public partial class MainForm
                 browserPanel.Invalidate();
             }
             NotifyQuickAccessPersistenceResult(transition);
+            ApplyUncServerRootPresentationAndSchedule(result, transition);
         }
         finally
         {
@@ -355,9 +358,9 @@ public partial class MainForm
         }
 
         BrowserDirectoryApplicationTransition transition = load.Transition;
-        if (transition.DirectoryChanged || !result.ReusedSnapshot)
+        if (transition.DirectoryChanged || !result.ReusedSnapshot || !_browserApplicationCoordinator.IncrementalSearch.IsActive)
         {
-            ClearBrowserNamePrefixJump();
+            ClearBrowserIncrementalSearch();
         }
         fileListView.BeginUpdate();
         try
@@ -365,7 +368,7 @@ public partial class MainForm
             DismissTransientContextMenus();
             foreach (string statusMessage in result.StatusMessages)
             {
-                ShowStatusMessage(statusMessage);
+                ShowBrowserDirectoryStatusMessage(statusMessage);
             }
             _browserMarkInteractionController.ClearPendingPromotionCandidate();
             if (transition.DirectoryChanged)
@@ -412,6 +415,7 @@ public partial class MainForm
                 browserPanel.Invalidate();
             }
             NotifyQuickAccessPersistenceResult(transition);
+            ApplyUncServerRootPresentationAndSchedule(result, transition);
         }
         finally
         {
@@ -419,11 +423,129 @@ public partial class MainForm
         }
     }
 
+    private void ApplyUncServerRootPresentationAndSchedule(
+        BrowserLoadCoordinator.DirectoryLoadResult result,
+        BrowserDirectoryApplicationTransition transition)
+    {
+        if (result.IsUncServerRoot)
+        {
+            switch (result.ServerShareListingPhase)
+            {
+                case UncServerShareListingPhase.Loading:
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("browser.navigation.uncSharesLoading", result.NewPath),
+                        $"共有フォルダ一覧を取得中: {result.NewPath}");
+                    break;
+                case UncServerShareListingPhase.Failed when !string.IsNullOrWhiteSpace(result.ServerShareErrorMessage):
+                    ShowBrowserDirectoryShareError(result.ServerShareErrorMessage);
+                    break;
+                case UncServerShareListingPhase.Failed:
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("browser.navigation.uncSharesUnavailable", result.NewPath),
+                        $"共有フォルダ一覧を取得できませんでした: {result.NewPath}");
+                    break;
+                case UncServerShareListingPhase.Loaded:
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("browser.navigation.uncSharesLoaded", result.TotalItemCount, result.NewPath),
+                        $"共有フォルダ {result.TotalItemCount} 件: {result.NewPath}");
+                    break;
+            }
+        }
+
+        if (transition.PendingServerShareEnumeration is { } pendingRequest)
+        {
+            _browserApplicationCoordinator.StartServerShareEnumeration(
+                pendingRequest,
+                this);
+        }
+    }
+
+    void IBrowserServerShareEnumerationUiPort.OnServerShareEnumerationCompleted(
+        UncServerShareEnumerationCompletion completion)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated)
+        {
+            return;
+        }
+
+        try
+        {
+            BeginInvoke(() => ApplyServerShareEnumerationCompletion(completion));
+        }
+        catch
+        {
+            // Form disposed during shutdown
+        }
+    }
+
+    private void ApplyServerShareEnumerationCompletion(UncServerShareEnumerationCompletion completion)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (_browserApplicationCoordinator.TryCompleteServerShareEnumeration(
+            completion,
+            CreateDirectoryLoadOptions(),
+            _browserApplicationCoordinator.ColumnCount,
+            out BrowserDirectoryLoadApplicationResult? completedLoad) &&
+            completedLoad is { } load)
+        {
+            ApplyDirectoryLoadUi(load);
+        }
+    }
+
+    private void ShowBrowserDirectoryStatusMessage(string sourceMessage)
+    {
+        const string filterErrorPrefix = "Filter Error: ";
+        if (sourceMessage.StartsWith(filterErrorPrefix, StringComparison.Ordinal))
+        {
+            string detail = sourceMessage[filterErrorPrefix.Length..];
+            ShowLocalizedStatusMessage(
+                UiText.Format("browser.navigation.filterError", detail),
+                sourceMessage);
+            return;
+        }
+
+        if (sourceMessage == "サーバールートでは名前フィルタ条件のみ適用します。")
+        {
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.navigation.serverRootNameFilterOnly"),
+                sourceMessage);
+            return;
+        }
+
+        ShowStatusMessage(sourceMessage);
+    }
+
+    private void ShowBrowserDirectoryShareError(string message)
+    {
+        string template = UiText.Get("browser.directory.shareEnumerationFailed");
+        int placeholderIndex = template.IndexOf("{0}", StringComparison.Ordinal);
+        if (placeholderIndex >= 0)
+        {
+            string prefix = template[..placeholderIndex];
+            if (message.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                string detail = message[prefix.Length..];
+                ShowLocalizedStatusMessage(
+                    UiText.Format("browser.directory.shareEnumerationFailed", detail),
+                    $"共有フォルダ一覧を取得できませんでした: {detail}");
+                return;
+            }
+        }
+
+        ShowStatusMessage(message);
+    }
+
     private void NotifyQuickAccessPersistenceResult(BrowserDirectoryApplicationTransition transition)
     {
         if (transition.QuickAccessPersistenceSucceeded == false)
         {
-            ShowStatusMessage("フォルダ移動は完了しましたが、QuickAccess履歴を保存できませんでした。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.navigation.quickAccessHistorySaveFailed"),
+                "フォルダ移動は完了しましたが、QuickAccess履歴を保存できませんでした。");
         }
     }
 
@@ -474,57 +596,135 @@ public partial class MainForm
         _ = ExecuteBrowserCursorMoveCommand(globalIndex, "Browser.CursorMove");
     }
 
-    private void UpdateBrowserNamePrefixJumpCharacter(char value)
+    private bool ApplyCursorNavigationEffect(BrowserCursorNavigationExecution cursorNavigation)
     {
-        if (!_browserNamePrefixJumpSession.Append(value))
+        if (!IsCursorNavigationEffectCurrent(cursorNavigation))
         {
-            return;
+            return false;
         }
-        string character = _browserNamePrefixJumpSession.Prefix;
-        bool matched = _browserApplicationCoordinator.Directory.TryFindCurrentSnapshotPrefixIndex(
-            _browserApplicationCoordinator.CurrentPath,
-            character,
-            out int globalIndex);
-        if (matched)
+        if (cursorNavigation.Load is { Succeeded: false, Error: { } cursorLoadError })
         {
-            SetBrowserGlobalCursorIndex(globalIndex);
+            NotifyDirectoryLoadFailure(cursorLoadError);
+            return false;
         }
-        ClearBrowserNamePrefixJump();
-        ShowStatusMessage(matched
-            ? $"頭文字ジャンプ: {character}"
-            : $"頭文字ジャンプ: {character}（該当なし）");
+        if (!cursorNavigation.Cursor.Applied)
+        {
+            return false;
+        }
+        bool cursorSelectionPathChanged;
+        if (cursorNavigation.Load is { Succeeded: true } cursorLoad)
+        {
+            ApplyDirectoryLoadUiForCommandResult(cursorLoad, applySelectionChanged: _ => { });
+            cursorSelectionPathChanged = SyncBrowserSelectionForCommandResult();
+            ApplyDirectoryPostLoadEffects(cursorNavigation.PostLoadEffects);
+        }
+        else if (cursorNavigation.Load == null)
+        {
+            cursorSelectionPathChanged = SyncBrowserSelectionForCommandResult();
+        }
+        else
+        {
+            return false;
+        }
+        if (!IsCursorNavigationEffectCurrent(cursorNavigation))
+        {
+            return false;
+        }
+        if (cursorSelectionPathChanged)
+        {
+            RequestPreviewRefresh();
+        }
+        ListViewItem? cursorItem = GetCurrentBrowserItem();
+        string? focusTargetName = cursorItem == null ? null : GetItemFullName(cursorItem);
+        if (cursorNavigation.TargetTabId is Guid cursorTargetTabId)
+        {
+            _browserTabWorkflowApplicationCoordinator.UpdateActiveTabCursorFocusForCurrentGeneration(
+                cursorTargetTabId,
+                cursorNavigation.TargetDirectoryNavigationGeneration,
+                cursorNavigation.TargetDirectoryContentGeneration,
+                cursorNavigation.Cursor.CurrentIndex,
+                focusTargetName);
+        }
+        return true;
     }
 
-    private void UpdateBrowserNamePrefixJumpCursor()
+    private bool ApplyIncrementalSearchEffect(BrowserIncrementalSearchExecution execution)
     {
-        string prefix = _browserNamePrefixJumpSession.Prefix;
-        if (prefix.Length == 0)
+        if (execution.CursorNavigation is { } cursorNavigation &&
+            !ApplyCursorNavigationEffect(cursorNavigation))
         {
-            ShowBrowserNamePrefixJumpStatus();
-            return;
+            return false;
         }
 
-        if (!_browserApplicationCoordinator.Directory.TryFindCurrentSnapshotPrefixIndex(
-                _browserApplicationCoordinator.CurrentPath,
-                prefix,
-                out int globalIndex))
+        if (execution.IsActive)
         {
-            ShowStatusMessage($"頭文字ジャンプ: {prefix}（該当なし）");
-            return;
+            ShowIncrementalSearchStatus(execution);
+        }
+        else
+        {
+            ClearIncrementalSearchStatus();
         }
 
-        SetBrowserGlobalCursorIndex(globalIndex);
-        ShowBrowserNamePrefixJumpStatus();
+        return true;
     }
 
-    private void ShowBrowserNamePrefixJumpStatus() =>
-        ShowStatusMessage($"頭文字ジャンプ: {_browserNamePrefixJumpSession.Prefix}");
+    private void ShowIncrementalSearchStatus(BrowserIncrementalSearchExecution execution)
+    {
+        string text = BrowserIncrementalSearchBorderPresentation.FormatIndicatorText(execution);
+        if (execution.Mode == BrowserIncrementalSearchMode.AtSign &&
+            !string.IsNullOrEmpty(execution.Buffer) &&
+            execution.TimeoutMilliseconds is > 0)
+        {
+            long lastInputTick = _browserApplicationCoordinator.IncrementalSearch.LastInputTick;
+            long deadlineTick = unchecked(lastInputTick + BrowserIncrementalSearchSession.AtSignTimeoutMilliseconds);
+            SetIncrementalSearchIndicatorText(text);
+            _notificationService.ScheduleSearchDisplayExpiry(deadlineTick, ClearIncrementalSearchStatus);
+            return;
+        }
 
-    private void ClearBrowserNamePrefixJump() => _browserNamePrefixJumpSession.End();
+        SetIncrementalSearchIndicatorText(text);
+        _notificationService.CancelSearchDisplayExpiry();
+    }
+
+    private void ClearIncrementalSearchStatus()
+    {
+        _notificationService.CancelSearchDisplayExpiry();
+        RefreshBrowserShiftRoutePriorityIndicator();
+    }
+
+    private void RefreshBrowserShiftRoutePriorityIndicator()
+    {
+        if (!_browserApplicationCoordinator.IsShiftIncrementalSearchModeEnabled)
+        {
+            SetIncrementalSearchIndicatorText(null);
+            return;
+        }
+
+        SetIncrementalSearchIndicatorText(
+            UiText.Get(_browserApplicationCoordinator.IsShiftSearchPriority
+                ? "browser.incrementalSearch.shiftRoutePriority.search"
+                : "browser.incrementalSearch.shiftRoutePriority.command"));
+    }
+
+    private void ClearBrowserIncrementalSearch()
+    {
+        _browserApplicationCoordinator.IncrementalSearch.Reset();
+        ClearIncrementalSearchStatus();
+    }
+
+    private void ClearBrowserShiftIncrementalSearch()
+    {
+        if (_browserApplicationCoordinator.IncrementalSearch.Mode == BrowserIncrementalSearchMode.ShiftHold)
+        {
+            ClearBrowserIncrementalSearch();
+        }
+    }
 
     private bool NotifyDirectoryLoadFailure(Exception ex)
     {
-        ShowStatusMessage($"読み込み失敗: {ex.Message}");
+        ShowLocalizedStatusMessage(
+            UiText.Format("browser.navigation.loadFailed", ex.Message),
+            $"読み込み失敗: {ex.Message}");
         return false;
     }
     private bool ApplyReloadExecution(BrowserReloadExecution execution, string reason)
@@ -535,26 +735,33 @@ public partial class MainForm
                 if (!string.IsNullOrWhiteSpace(execution.FallbackReason))
                 {
                     LogService.Info($"[DirectoryRefresh] Fallback applied. path={execution.Path}, reason={execution.FallbackReason}");
-                    ShowStatusMessage($"現在のフォルダが見つからないため、{execution.FallbackReason}フォルダへ移動しました。");
+                    string sourceMessage = $"現在のフォルダが見つからないため、{execution.FallbackReason}フォルダへ移動しました。";
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("browser.navigation.reloadFallbackApplied", LocalizeNavigationFallbackReason(execution.FallbackReason)),
+                        sourceMessage);
                 }
                 ApplyDirectoryLoadUi(load);
                 ApplyDirectoryPostLoadEffects(execution.PostLoadEffects);
                 if (string.IsNullOrWhiteSpace(execution.FallbackReason))
                 {
-                    ShowStatusMessage(reason);
+                    ShowBrowserReloadStatus(reason);
                 }
                 return true;
             case BrowserReloadExecutionKind.RetryScheduled:
                 ScheduleReloadRetry(execution.Path, execution.DelayMilliseconds, reason);
                 return false;
             case BrowserReloadExecutionKind.NoCurrentPath:
-                ShowStatusMessage("現在ディレクトリが未確定のため再読込できません。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("browser.navigation.reloadNoCurrentPath"),
+                    "現在ディレクトリが未確定のため再読込できません。");
                 return false;
             case BrowserReloadExecutionKind.Blocked:
                 return false;
             case BrowserReloadExecutionKind.Missing:
                 ApplyWatcherUpdate(execution.Watcher);
-                ShowStatusMessage("現在ディレクトリが見つかりません。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("browser.navigation.currentDirectoryMissing"),
+                    "現在ディレクトリが見つかりません。");
                 return false;
             case BrowserReloadExecutionKind.Stale:
                 return false;
@@ -563,6 +770,51 @@ public partial class MainForm
                     execution.Error ?? new IOException("Directory reload failed."));
                 return false;
         }
+    }
+
+    private static string LocalizeNavigationFallbackReason(string? reason) => reason switch
+    {
+        "親" => UiText.Get("browser.navigation.fallbackReason.parent"),
+        "ルート" => UiText.Get("browser.navigation.fallbackReason.root"),
+        "ユーザープロファイル" => UiText.Get("browser.navigation.fallbackReason.userProfile"),
+        "アプリケーション" => UiText.Get("browser.navigation.fallbackReason.application"),
+        _ => reason ?? string.Empty
+    };
+
+    private void ShowBrowserReloadStatus(string sourceMessage)
+    {
+        string? key = sourceMessage switch
+        {
+            "現在ディレクトリを再読込しました。" => "browser.navigation.reloadCompleted",
+            "フィルタ条件を適用して再読込しました。" => "browser.navigation.reloadAfterFilterApplied",
+            _ => null
+        };
+        if (key == null)
+        {
+            ShowStatusMessage(sourceMessage);
+            return;
+        }
+        ShowLocalizedStatusMessage(UiText.Get(key), sourceMessage);
+    }
+
+    private static string LocalizeExternalChangeReason(string reason)
+    {
+        if (reason.StartsWith("Bulk(", StringComparison.Ordinal)
+            && reason.EndsWith(")", StringComparison.Ordinal)
+            && int.TryParse(reason.AsSpan(5, reason.Length - 6), out int eventCount))
+        {
+            return UiText.Format("browser.navigation.externalChangeReason.bulk", eventCount);
+        }
+
+        return string.Join(", ", reason.Split('+').Select(static value => value switch
+        {
+            "Changed" => UiText.Get("browser.navigation.externalChangeReason.changed"),
+            "Created" => UiText.Get("browser.navigation.externalChangeReason.created"),
+            "Deleted" => UiText.Get("browser.navigation.externalChangeReason.deleted"),
+            "Renamed" => UiText.Get("browser.navigation.externalChangeReason.renamed"),
+            "Error" => UiText.Get("browser.navigation.externalChangeReason.error"),
+            _ => value
+        }));
     }
 
     private void ScheduleReloadRetry(string expectedPath, int delayMilliseconds, string reason)
@@ -602,7 +854,9 @@ public partial class MainForm
         {
             if (execution.Decision.Kind == BrowserManualRefreshDecisionKind.Busy)
             {
-                ShowStatusMessage("処理中のため再読込できません。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("browser.navigation.reloadBusy"),
+                    "処理中のため再読込できません。");
                 return true;
             }
             return false;
@@ -612,7 +866,7 @@ public partial class MainForm
         {
             ApplyDirectoryLoadUiForCommandResult(load);
             ApplyDirectoryPostLoadEffects(execution.PostLoadEffects);
-            ShowStatusMessage(statusMessage);
+            ShowBrowserReloadStatus(statusMessage);
             return true;
         }
 
@@ -629,26 +883,33 @@ public partial class MainForm
                 if (!string.IsNullOrWhiteSpace(execution.FallbackReason))
                 {
                     LogService.Info($"[DirectoryRefresh] Fallback applied. path={execution.Path}, reason={execution.FallbackReason}");
-                    ShowStatusMessage($"現在のフォルダが見つからないため、{execution.FallbackReason}フォルダへ移動しました。");
+                    string sourceMessage = $"現在のフォルダが見つからないため、{execution.FallbackReason}フォルダへ移動しました。";
+                    ShowLocalizedStatusMessage(
+                        UiText.Format("browser.navigation.reloadFallbackApplied", LocalizeNavigationFallbackReason(execution.FallbackReason)),
+                        sourceMessage);
                 }
                 ApplyDirectoryLoadUiForCommandResult(load);
                 ApplyDirectoryPostLoadEffects(execution.PostLoadEffects);
                 if (string.IsNullOrWhiteSpace(execution.FallbackReason))
                 {
-                    ShowStatusMessage(reason);
+                    ShowBrowserReloadStatus(reason);
                 }
                 return true;
             case BrowserReloadExecutionKind.RetryScheduled:
                 ScheduleReloadRetry(execution.Path, execution.DelayMilliseconds, reason);
                 return false;
             case BrowserReloadExecutionKind.NoCurrentPath:
-                ShowStatusMessage("現在ディレクトリが未確定のため再読込できません。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("browser.navigation.reloadNoCurrentPath"),
+                    "現在ディレクトリが未確定のため再読込できません。");
                 return false;
             case BrowserReloadExecutionKind.Blocked:
                 return false;
             case BrowserReloadExecutionKind.Missing:
                 ApplyWatcherUpdate(execution.Watcher);
-                ShowStatusMessage("現在ディレクトリが見つかりません。");
+                ShowLocalizedStatusMessage(
+                    UiText.Get("browser.navigation.currentDirectoryMissing"),
+                    "現在ディレクトリが見つかりません。");
                 return false;
             case BrowserReloadExecutionKind.Stale:
                 return false;
@@ -706,7 +967,9 @@ public partial class MainForm
         }
         if (queueTransition.ShowPassiveRefreshHint)
         {
-            ShowStatusMessage("外部変更あり［高頻度フォルダ］ Ctrl+Rで更新できます。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.navigation.externalChangesFrequentHint"),
+                "外部変更あり［高頻度フォルダ］ Ctrl+Rで更新できます。");
         }
     }
     private void TryProcessPendingCurrentDirectoryRefresh(string source)
@@ -736,7 +999,10 @@ public partial class MainForm
         NavigationRefreshBatch batch = execution.Batch;
         string statusBefore = statusLabel?.Text ?? "<null>";
         string reason = execution.Reason;
-        string statusMessage = $"外部変更を反映しました: {reason}";
+        string statusMessage = UiText.Format(
+            "browser.navigation.externalChangesApplied",
+            LocalizeExternalChangeReason(reason));
+        string sourceStatusMessage = $"外部変更を反映しました: {reason}";
         string result = execution.Completion.ReloadSucceeded ? "Success" : "Error";
         string exceptionType = batch.ExceptionType ?? "-";
         string exceptionMessage = batch.ExceptionMessage ?? "-";
@@ -746,7 +1012,7 @@ public partial class MainForm
             {
                 ApplyDirectoryLoadUi(load);
                 ApplyDirectoryPostLoadEffects(execution.PostLoadEffects);
-                ShowStatusMessage(statusMessage);
+                ShowLocalizedStatusMessage(statusMessage, sourceStatusMessage);
             }
             else if (execution.Reload.Error != null)
             {
@@ -842,7 +1108,9 @@ public partial class MainForm
                 if (execution.Applied.Changed)
                 {
                     DirectoryCountAuditResult result = execution.Result!;
-                    ShowStatusMessage("外部変更あり［高頻度フォルダ］ Ctrl+Rで更新できます。");
+                    ShowLocalizedStatusMessage(
+                        UiText.Get("browser.navigation.externalChangesFrequentHint"),
+                        "外部変更あり［高頻度フォルダ］ Ctrl+Rで更新できます。");
                     LogService.Info($"[DirectoryCountAudit] path='{execution.Request.CurrentPath}' rawCount={result.VisibleEntryCount} " +
                         $"enumerated={result.EnumeratedEntryCount} attributeReads={result.AttributeReadCount} " +
                         $"dirty=true nextIntervalMs={_directoryCountAuditTimer.Interval} " +
@@ -897,7 +1165,9 @@ public partial class MainForm
         {
             _browserRefreshWorkflowApplicationCoordinator.CompleteWatcherUpdate(watcherUpdate, materialized: false);
             LogService.Warn($"[DirectoryRefreshWatcher] Watcher init failed. reason={reason}, path={watcherUpdate.Path}, message={ex.Message}");
-            ShowStatusMessage("現在ディレクトリ監視を開始できませんでした。Ctrl+R で再読込してください。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.navigation.watcherStartFailed"),
+                "現在ディレクトリ監視を開始できませんでした。Ctrl+R で再読込してください。");
         }
     }
     private void DisposeCurrentDirectoryWatcher()

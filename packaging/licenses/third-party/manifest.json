@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "deployment": "framework-dependent",
+  "dependencySource": "MidFD.deps.json libraries entries with type=package",
+  "selfContainedRuntimePacksIncluded": false,
+  "packages": [
+    {
+      "id": "ExCSS",
+      "version": "4.2.3",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/excss/4.2.3/LICENSE.txt",
+      "authors": "Tyler Brinks",
+      "licenseSourceUrl": "https://raw.githubusercontent.com/TylerBrinks/ExCSS/v4.2.3/license.txt",
+      "licenseSourceCommit": "fae6c5b37e8dc7320518803aba15f64638100141",
+      "licenseSourceBlobSha": "d216c3c38cc7bcac805efa42cfdbffa88c54c22f",
+      "licenseSha256": "9D245B2667B5CE81FCCA30C4A0001288B4CEF7AFAA9089F960354C718C8B7840",
+      "copyrightNoticeStatus": "Upstream [year] [fullname] placeholder preserved; copyright year and holder not inferred",
+      "projectUrl": "https://github.com/TylerBrinks/ExCSS"
+    },
+    {
+      "id": "Microsoft.Data.Sqlite",
+      "version": "9.0.2",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/mit/LICENSE.txt",
+      "projectUrl": "https://github.com/dotnet/efcore"
+    },
+    {
+      "id": "Microsoft.Data.Sqlite.Core",
+      "version": "9.0.2",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/mit/LICENSE.txt",
+      "projectUrl": "https://github.com/dotnet/efcore"
+    },
+    {
+      "id": "NAudio",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "NAudio.Core",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "NAudio.Midi",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "NAudio.Sampler",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "NAudio.SoundFile",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "NAudio.Wasapi",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "NAudio.WinMM",
+      "version": "3.3.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/naudio/3.3.0/LICENSE",
+      "projectUrl": "https://github.com/naudio/NAudio"
+    },
+    {
+      "id": "SourceGear.sqlite3",
+      "version": "3.50.4.2",
+      "license": "LicenseRef-SQLite-Public-Domain",
+      "licenseFile": "licenses/third-party/sourcegear.sqlite3/3.50.4.2/PUBLIC-DOMAIN.txt",
+      "projectUrl": "https://www.sqlite.org/"
+    },
+    {
+      "id": "SQLitePCLRaw.bundle_e_sqlite3",
+      "version": "3.0.2",
+      "license": "Apache-2.0",
+      "licenseFile": "licenses/third-party/apache-2.0/LICENSE.txt",
+      "projectUrl": "https://github.com/ericsink/SQLitePCL.raw"
+    },
+    {
+      "id": "SQLitePCLRaw.config.e_sqlite3",
+      "version": "3.0.2",
+      "license": "Apache-2.0",
+      "licenseFile": "licenses/third-party/apache-2.0/LICENSE.txt",
+      "projectUrl": "https://github.com/ericsink/SQLitePCL.raw"
+    },
+    {
+      "id": "SQLitePCLRaw.core",
+      "version": "3.0.2",
+      "license": "Apache-2.0",
+      "licenseFile": "licenses/third-party/apache-2.0/LICENSE.txt",
+      "projectUrl": "https://github.com/ericsink/SQLitePCL.raw"
+    },
+    {
+      "id": "SQLitePCLRaw.provider.e_sqlite3",
+      "version": "3.0.2",
+      "license": "Apache-2.0",
+      "licenseFile": "licenses/third-party/apache-2.0/LICENSE.txt",
+      "projectUrl": "https://github.com/ericsink/SQLitePCL.raw"
+    },
+    {
+      "id": "Svg",
+      "version": "3.4.7",
+      "license": "MS-PL",
+      "licenseFile": "licenses/third-party/svg/3.4.7/LICENSE.txt",
+      "projectUrl": "https://github.com/svg-net/SVG"
+    },
+    {
+      "id": "System.Numerics.Tensors",
+      "version": "9.0.0",
+      "license": "MIT",
+      "licenseFile": "licenses/third-party/system.numerics.tensors/9.0.0/LICENSE.TXT",
+      "additionalFiles": [
+        "licenses/third-party/system.numerics.tensors/9.0.0/THIRD-PARTY-NOTICES.TXT"
+      ],
+      "projectUrl": "https://github.com/dotnet/runtime"
+    },
+    {
+      "id": "TagLibSharp",
+      "version": "2.3.0",
+      "license": "LGPL-2.1-only",
+      "licenseFile": "licenses/third-party/taglibsharp/2.3.0/COPYING",
+      "sourceProvisionFile": "licenses/third-party/taglibsharp/2.3.0/SOURCE.txt",
+      "sourceArchiveUrl": "https://github.com/mono/taglib-sharp/archive/refs/tags/TaglibSharp-2.3.0.0.zip",
+      "sourceArchiveFile": "licenses/third-party/taglibsharp/2.3.0/TaglibSharp-2.3.0.0.zip",
+      "additionalFiles": [
+        "licenses/third-party/taglibsharp/2.3.0/TaglibSharp-2.3.0.0.zip"
+      ],
+      "sourceArchiveSizeBytes": 1410765,
+      "sourceArchiveSha256": "C3E2D6A8867AED567EE9142B18EBB423502906973BDD1170F9AA5D4E6CEC4541",
+      "sourceArchiveCommit": "b5ae84f2e84087bf160bb0471420200dd2b5d809",
+      "sourceArchiveKind": "repacked-corresponding-source",
+      "sourceArchiveExcludedPaths": ["src/TaglibSharp.Tests/samples/", "src/TaglibSharp.Tests/raw-samples/"],
+      "upstreamArchiveSha256": "D154D28547EEC98D52EF38838055E0DD716571AAF0E7C18E0DF08A99C6A3DF33",
+      "assemblyIdentity": "TagLibSharp, Version=2.3.0.0, Culture=neutral, PublicKeyToken=db62eba44689b5b0",
+      "projectUrl": "https://github.com/mono/taglib-sharp"
+    }
+  ],
+  "sourceGearNativeEvidence": {
+    "packageId": "SourceGear.sqlite3",
+    "packageVersion": "3.50.4.2",
+    "nativeFile": "e_sqlite3.dll",
+    "nativeFileSha256": "AAE45DF6D47B9CADFC17938763079DCD89F575AF73CA4168BC5D58EE63B400AD",
+    "sqliteVersion": "3.50.4",
+    "sqliteSourceId": "2025-07-30 19:33:53 4d8adfb30e03f9cf27f800a2c1ba3c48fb4ca1b08b0f5ed59a4d5ecbf45e20a3",
+    "upstreamReleaseUrl": "https://www2.sqlite.org/releaselog/3_50_4.html",
+    "copyrightUrl": "https://www.sqlite.org/copyright.html"
+  }
+}

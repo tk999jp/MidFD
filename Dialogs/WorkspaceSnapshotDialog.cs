@@ -1,5 +1,7 @@
 ﻿using MidFD.Models;
 
+using MidFD.Services;
+
 namespace MidFD.Dialogs;
 
 public sealed class WorkspaceSnapshotDialog : Form
@@ -36,7 +38,7 @@ public sealed class WorkspaceSnapshotDialog : Form
         _exportAllSnapshots = exportAllSnapshots;
         _importAllSnapshots = importAllSnapshots;
 
-        Text = "Workspace スナップショット";
+        Text = UiText.Get("dialog.workspace_snapshot.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -49,13 +51,13 @@ public sealed class WorkspaceSnapshotDialog : Form
         _listView.MultiSelect = false;
         _listView.HideSelection = false;
         _listView.SetBounds(12, 12, 836, 330);
-        _listView.Columns.Add("名前", 180);
-        _listView.Columns.Add("作成日時", 130);
-        _listView.Columns.Add("更新日時", 130);
-        _listView.Columns.Add("カテゴリ", 70);
-        _listView.Columns.Add("タブ", 60);
-        _listView.Columns.Add("マーク", 70);
-        _listView.Columns.Add("アクティブパス", 180);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.name"), 180);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.created"), 130);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.updated"), 130);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.categories"), 70);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.tabs"), 60);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.marks"), 70);
+        _listView.Columns.Add(UiText.Get("dialog.workspace_snapshot.column.active_path"), 180);
         _listView.DoubleClick += (_, _) =>
         {
             WorkspaceSnapshotEntry? selected = GetSelectedEntry();
@@ -65,7 +67,7 @@ public sealed class WorkspaceSnapshotDialog : Form
             }
         };
 
-        var saveButton = new Button { Text = "現在のWorkspaceを保存...", Width = 170, Height = 30, Left = 12, Top = 355 };
+        var saveButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.save_current"), Width = 170, Height = 30, Left = 12, Top = 355 };
         saveButton.Click += (_, _) =>
         {
             if (_saveCurrentWorkspace(this))
@@ -74,7 +76,7 @@ public sealed class WorkspaceSnapshotDialog : Form
             }
         };
 
-        var restoreButton = new Button { Text = "復元...", Width = 90, Height = 30, Left = 190, Top = 355 };
+        var restoreButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.restore"), Width = 90, Height = 30, Left = 190, Top = 355 };
         restoreButton.Click += (_, _) =>
         {
             WorkspaceSnapshotEntry? selected = GetSelectedEntry();
@@ -84,7 +86,7 @@ public sealed class WorkspaceSnapshotDialog : Form
             }
         };
 
-        var renameButton = new Button { Text = "名前変更...", Width = 100, Height = 30, Left = 288, Top = 355 };
+        var renameButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.rename"), Width = 100, Height = 30, Left = 288, Top = 355 };
         renameButton.Click += (_, _) =>
         {
             WorkspaceSnapshotEntry? selected = GetSelectedEntry();
@@ -94,7 +96,7 @@ public sealed class WorkspaceSnapshotDialog : Form
             }
         };
 
-        var deleteButton = new Button { Text = "削除...", Width = 90, Height = 30, Left = 396, Top = 355 };
+        var deleteButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.delete"), Width = 90, Height = 30, Left = 396, Top = 355 };
         deleteButton.Click += (_, _) =>
         {
             WorkspaceSnapshotEntry? selected = GetSelectedEntry();
@@ -104,32 +106,32 @@ public sealed class WorkspaceSnapshotDialog : Form
             }
         };
 
-        var exportButton = new Button { Text = "エクスポート...", Width = 110, Height = 30, Left = 12, Top = 400 };
+        var exportButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.export"), Width = 110, Height = 30, Left = 12, Top = 400 };
         exportButton.Click += (_, _) =>
         {
             WorkspaceSnapshotEntry? selected = GetSelectedEntry();
             if (selected != null) _exportSnapshot(this, selected);
         };
 
-        var importButton = new Button { Text = "インポート...", Width = 110, Height = 30, Left = 128, Top = 400 };
+        var importButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.import"), Width = 110, Height = 30, Left = 128, Top = 400 };
         importButton.Click += (_, _) =>
         {
             if (_importSnapshot(this)) RefreshEntries();
         };
 
-        var exportAllButton = new Button { Text = "一括バックアップ...", Width = 140, Height = 30, Left = 246, Top = 400 };
+        var exportAllButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.export_all"), Width = 140, Height = 30, Left = 246, Top = 400 };
         exportAllButton.Click += (_, _) =>
         {
             _exportAllSnapshots(this);
         };
 
-        var importAllButton = new Button { Text = "一括インポート...", Width = 130, Height = 30, Left = 394, Top = 400 };
+        var importAllButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.import_all"), Width = 130, Height = 30, Left = 394, Top = 400 };
         importAllButton.Click += (_, _) =>
         {
             if (_importAllSnapshots(this)) RefreshEntries();
         };
 
-        var closeButton = new Button { Text = "閉じる", Width = 90, Height = 30, Left = 758, Top = 400, DialogResult = DialogResult.Cancel };
+        var closeButton = new Button { Text = UiText.Get("dialog.workspace_snapshot.close"), Width = 90, Height = 30, Left = 758, Top = 400, DialogResult = DialogResult.Cancel };
 
         Controls.AddRange(new Control[] {
             _listView, saveButton, restoreButton, renameButton, deleteButton,

@@ -45,7 +45,7 @@ public class FileListColorSettingsDialog : Form
 
     private void InitializeComponent()
     {
-        this.Text = "一覧表示の色カスタム設定";
+        this.Text = UiText.Get("dialog.file_list_colors.title");
         this.Size = new Size(760, 560);
         this.FormBorderStyle = FormBorderStyle.FixedDialog;
         this.MaximizeBox = false;
@@ -75,7 +75,7 @@ public class FileListColorSettingsDialog : Form
 
         var lblPreset = new Label
         {
-            Text = "プリセット:",
+            Text = UiText.Get("dialog.file_list_colors.preset"),
             Location = new Point(5, 8),
             Size = new Size(70, 20),
             TextAlign = ContentAlignment.MiddleLeft
@@ -88,7 +88,7 @@ public class FileListColorSettingsDialog : Form
             DropDownStyle = ComboBoxStyle.DropDownList
         };
         presetCombo.Items.AddRange(new object[] {
-            "現在の表示色",
+            UiText.Get("dialog.file_list_colors.current_display_colors"),
             "WinFD Classic Dark",
             "WinFD Classic Light",
             "High Contrast Dark",
@@ -100,14 +100,14 @@ public class FileListColorSettingsDialog : Form
 
         var btnLoadPreset = new Button
         {
-            Text = "読み込み",
+            Text = UiText.Get("dialog.file_list_colors.load_preset"),
             Location = new Point(260, 5),
             Size = new Size(80, 26)
         };
 
         _semanticAssistCheckBox = new CheckBox
         {
-            Text = "背景同化時のみ最小補正する",
+            Text = UiText.Get("dialog.file_list_colors.minimal_contrast_assist"),
             Location = new Point(355, 8),
             Size = new Size(210, 20),
             Checked = _enableSemanticColorAssist
@@ -118,7 +118,7 @@ public class FileListColorSettingsDialog : Form
             Location = new Point(80, 36),
             Size = new Size(650, 18),
             AutoEllipsis = true,
-            Text = FileListColorResolver.GetPresetDescription(_themeKey)
+            Text = GetLocalizedPresetDescription(_themeKey)
         };
 
         _assistStatusLabel = new Label
@@ -131,13 +131,13 @@ public class FileListColorSettingsDialog : Form
         presetCombo.SelectedIndexChanged += (s, e) =>
         {
             string selectedPreset = presetCombo.Text;
-            _presetDescriptionLabel.Text = FileListColorResolver.GetPresetDescription(selectedPreset == "現在の表示色" ? _themeKey : selectedPreset);
+            _presetDescriptionLabel.Text = GetLocalizedPresetDescription(presetCombo.SelectedIndex == 0 ? _themeKey : selectedPreset);
         };
 
         btnLoadPreset.Click += (s, e) =>
         {
             string selectedPreset = presetCombo.Text;
-            string targetTheme = selectedPreset == "現在の表示色" ? _themeKey : selectedPreset;
+            string targetTheme = presetCombo.SelectedIndex == 0 ? _themeKey : selectedPreset;
             ApplyPreset(targetTheme);
         };
 
@@ -175,7 +175,7 @@ public class FileListColorSettingsDialog : Form
             OwnerDraw = true,
             MultiSelect = false
         };
-        _previewListView.Columns.Add("Name", 320);
+        _previewListView.Columns.Add(UiText.Get("dialog.file_list_colors.preview_name"), 320);
 
         var items = new[]
         {
@@ -193,14 +193,14 @@ public class FileListColorSettingsDialog : Form
 
         mainLayout.Controls.Add(_previewListView, 1, 1);
 
-        _btnBg = AddColorSelector(colorPanel, "一覧背景色", () => _editingColors.Background, c => _editingColors.Background = c);
-        _btnNormal = AddColorSelector(colorPanel, "通常ファイル文字色", () => _editingColors.NormalFile, c => _editingColors.NormalFile = c);
-        _btnDir = AddColorSelector(colorPanel, "ディレクトリ文字色", () => _editingColors.Directory, c => _editingColors.Directory = c);
-        _btnReadOnly = AddColorSelector(colorPanel, "ReadOnly文字色", () => _editingColors.ReadOnly, c => _editingColors.ReadOnly = c);
-        _btnHidden = AddColorSelector(colorPanel, "Hidden文字色", () => _editingColors.Hidden, c => _editingColors.Hidden = c);
-        _btnSystem = AddColorSelector(colorPanel, "System文字色", () => _editingColors.System, c => _editingColors.System = c);
-        _btnMarked = AddColorSelector(colorPanel, "マーク記号色", () => _editingColors.Marked, c => _editingColors.Marked = c);
-        _btnSelBg = AddColorSelector(colorPanel, "選択行背景色", () => _editingColors.SelectedBackground, c => _editingColors.SelectedBackground = c);
+        _btnBg = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.list_background"), () => _editingColors.Background, c => _editingColors.Background = c);
+        _btnNormal = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.normal_file_text"), () => _editingColors.NormalFile, c => _editingColors.NormalFile = c);
+        _btnDir = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.directory_text"), () => _editingColors.Directory, c => _editingColors.Directory = c);
+        _btnReadOnly = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.read_only_text"), () => _editingColors.ReadOnly, c => _editingColors.ReadOnly = c);
+        _btnHidden = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.hidden_text"), () => _editingColors.Hidden, c => _editingColors.Hidden = c);
+        _btnSystem = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.system_text"), () => _editingColors.System, c => _editingColors.System = c);
+        _btnMarked = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.mark_symbol"), () => _editingColors.Marked, c => _editingColors.Marked = c);
+        _btnSelBg = AddColorSelector(colorPanel, UiText.Get("dialog.file_list_colors.selected_row_background"), () => _editingColors.SelectedBackground, c => _editingColors.SelectedBackground = c);
         // UIから「選択行文字色」を非表示にするため、生成・追加を行わない
         _btnSelFg = null;
 
@@ -213,9 +213,9 @@ public class FileListColorSettingsDialog : Form
         mainLayout.Controls.Add(buttonPanel, 0, 2);
         mainLayout.SetColumnSpan(buttonPanel, 2);
 
-        _btnCancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Size = new Size(85, 28) };
+        _btnCancel = new Button { Text = UiText.Get("dialog.file_list_colors.cancel"), DialogResult = DialogResult.Cancel, Size = new Size(85, 28) };
         _btnOk = new Button { Text = "OK", DialogResult = DialogResult.OK, Size = new Size(85, 28) };
-        _btnReset = new Button { Text = "現在のテーマ色に戻す", Size = new Size(150, 28) };
+        _btnReset = new Button { Text = UiText.Get("dialog.file_list_colors.reset_to_theme"), Size = new Size(150, 28) };
 
         _btnOk.Click += (s, e) => SaveColorsFromUi();
         _btnReset.Click += (s, e) => ResetToDefault();
@@ -334,8 +334,26 @@ public class FileListColorSettingsDialog : Form
             resolved.Marked != noAssistResolved.Marked;
 
         _assistStatusLabel.Text = _enableSemanticColorAssist
-            ? (assistAdjusted ? "補正あり: 背景と同化しやすい色だけ最小補正しています。" : "補正なし: 現在の配色はそのまま表示できます。")
-            : "自動補正は無効です。";
+            ? (assistAdjusted ? UiText.Get("dialog.file_list_colors.assist_adjusted") : UiText.Get("dialog.file_list_colors.assist_no_change"))
+            : UiText.Get("dialog.file_list_colors.assist_disabled");
+    }
+
+    private static string GetLocalizedPresetDescription(string? presetKey)
+    {
+        return FileListColorResolver.CanonicalizePresetKey(presetKey) switch
+        {
+            "Slate" => UiText.Get("dialog.file_list_colors.preset_description.slate"),
+            "Mono Dark" => UiText.Get("dialog.file_list_colors.preset_description.mono_dark"),
+            "Cyber" => UiText.Get("dialog.file_list_colors.preset_description.cyber"),
+            "Violet" => UiText.Get("dialog.file_list_colors.preset_description.violet"),
+            "Sepia" => UiText.Get("dialog.file_list_colors.preset_description.sepia"),
+            "Green" => UiText.Get("dialog.file_list_colors.preset_description.green"),
+            "Amber" => UiText.Get("dialog.file_list_colors.preset_description.amber"),
+            "Light" => UiText.Get("dialog.file_list_colors.preset_description.light"),
+            "MidFdStandard" => UiText.Get("dialog.file_list_colors.preset_description.midfd_standard"),
+            "WinFdCompatible" => UiText.Get("dialog.file_list_colors.preset_description.fd_compatible"),
+            _ => UiText.Get("dialog.file_list_colors.preset_description.default")
+        };
     }
 
     private void PreviewListView_DrawSubItem(object? sender, DrawListViewSubItemEventArgs e)

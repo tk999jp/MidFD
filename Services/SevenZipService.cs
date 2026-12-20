@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using MidFD.Models;
@@ -197,7 +197,8 @@ public static class SevenZipService
         CancellationToken token = default,
         Action<string>? onOutputLine = null,
         Encoding? outputEncoding = null,
-        Encoding? errorEncoding = null)
+        Encoding? errorEncoding = null,
+        Action<int>? onProgressPercent = null)
     {
         using var process = new Process();
         process.StartInfo.FileName = executablePath;
@@ -214,7 +215,7 @@ public static class SevenZipService
 
         process.Start();
 
-        return WaitForProcessExit(process, token, onOutputLine, outputEncoding, errorEncoding);
+        return WaitForProcessExit(process, token, onOutputLine, outputEncoding, errorEncoding, onProgressPercent);
     }
 
     private static (int ExitCode, string Output, string Error) WaitForProcessExit(
@@ -222,7 +223,8 @@ public static class SevenZipService
         CancellationToken token,
         Action<string>? onOutputLine,
         Encoding? outputEncoding,
-        Encoding? errorEncoding)
+        Encoding? errorEncoding,
+        Action<int>? onProgressPercent = null)
     {
         using var registration = token.Register(() =>
         {
@@ -262,15 +264,29 @@ public static class SevenZipService
             }
         });
 
-        // リアルタイムで行を読み取る (標準出力)
-        while (!process.StandardOutput.EndOfStream)
+        if (onProgressPercent is null)
         {
-            string? line = process.StandardOutput.ReadLine();
-            if (line != null)
+            while (!process.StandardOutput.EndOfStream)
+            {
+                string? line = process.StandardOutput.ReadLine();
+                if (line != null)
+                {
+                    outputBuilder.AppendLine(line);
+                    onOutputLine?.Invoke(line);
+                }
+            }
+        }
+        else
+        {
+            var parser = new SevenZipProgressParser(onProgressPercent, line =>
             {
                 outputBuilder.AppendLine(line);
                 onOutputLine?.Invoke(line);
-            }
+            });
+            int character;
+            while ((character = process.StandardOutput.Read()) >= 0)
+                parser.Feed((char)character);
+            parser.Complete();
         }
 
         // 先にプロセス終了を確定する
@@ -291,13 +307,56 @@ public static class SevenZipService
 
         if (token.IsCancellationRequested)
         {
-            return (-1, output, "Canceled by user");
+            token.ThrowIfCancellationRequested();
         }
 
         return (process.ExitCode, output, error);
     }
 
-    public static (int ExitCode, string Output, string Error) Pack(string sevenZipPath, List<string> sourcePaths, PackRequest request, CancellationToken token = default, Action<string>? onOutputLine = null)
+    internal sealed class SevenZipProgressParser(Action<int> onProgress, Action<string> onLine)
+    {
+        private readonly StringBuilder _line = new();
+        private bool _progressRecord;
+
+        internal void Feed(ReadOnlySpan<char> text)
+        {
+            foreach (char character in text) Feed(character);
+        }
+
+        internal void Feed(char character)
+        {
+            if (character is '\r' or '\n')
+            {
+                Flush();
+                return;
+            }
+            if (character == '\b')
+            {
+                if (_line.Length > 0) _line.Length--;
+                if (_line.Length == 0) _progressRecord = false;
+                return;
+            }
+            if (_line.Length >= 8192) return;
+            _line.Append(character);
+            if (character != '%' || _progressRecord) return;
+            string prefix = _line.ToString(0, _line.Length - 1).TrimStart(' ', '\t');
+            if (prefix.Length is < 1 or > 3 || !prefix.All(char.IsAsciiDigit)
+                || !int.TryParse(prefix, out int value) || value > 100) return;
+            _progressRecord = true;
+            onProgress(value);
+        }
+
+        internal void Complete() => Flush();
+
+        private void Flush()
+        {
+            if (_line.Length > 0 && !_progressRecord) onLine(_line.ToString());
+            _line.Clear();
+            _progressRecord = false;
+        }
+    }
+
+    public static (int ExitCode, string Output, string Error) Pack(string sevenZipPath, List<string> sourcePaths, PackRequest request, CancellationToken token = default, Action<string>? onOutputLine = null, Action<int>? onProgressPercent = null)
     {
         if (!File.Exists(sevenZipPath))
         {
@@ -332,11 +391,14 @@ public static class SevenZipService
             var args = new List<string>
             {
                 "a",
+                "-sccUTF-8",
                 formatArgument,
                 compressionArgument,
                 "-y",
                 request.OutputArchivePath
             };
+
+            if (onProgressPercent is not null) args.Add("-bsp1");
 
             if (!string.IsNullOrWhiteSpace(request.SplitSize))
             {
@@ -357,7 +419,14 @@ public static class SevenZipService
                 }
             }
 
-            var result = ExecuteProcess(sevenZipPath, args, token, onOutputLine);
+            var result = ExecuteProcess(
+                sevenZipPath,
+                args,
+                token,
+                onOutputLine,
+                outputEncoding: Encoding.UTF8,
+                errorEncoding: Encoding.UTF8,
+                onProgressPercent: onProgressPercent);
             if (result.ExitCode != 0 && !token.IsCancellationRequested)
             {
                 LogService.Error($"7z Pack Failure (ExitCode: {result.ExitCode})\nError: {result.Error}");
@@ -370,32 +439,89 @@ public static class SevenZipService
         }
     }
 
-    public static (int ExitCode, string Output, string Error) Unpack(string sevenZipPath, string archivePath, string extractToDir, CancellationToken token = default, Action<string>? onOutputLine = null)
+    public static ArchiveCommandResult Unpack(string sevenZipPath, string archivePath, string extractToDir, CancellationToken token = default, Action<string>? onOutputLine = null)
+        => UnpackWithExpectations(sevenZipPath, archivePath, extractToDir, approvedExpectations: null, token, onOutputLine);
+
+    internal static ArchiveCommandResult UnpackWithExpectations(
+        string sevenZipPath,
+        string archivePath,
+        string extractToDir,
+        IReadOnlyDictionary<string, DestinationExpectation>? approvedExpectations,
+        CancellationToken token = default,
+        Action<string>? onOutputLine = null,
+        ArchiveExtractionProgressTracker? tracker = null,
+        ArchiveExtractionPrePublishCancellationTestSeam? prePublishCancellationTestSeam = null)
     {
         if (!File.Exists(sevenZipPath))
         {
             throw new FileNotFoundException("7z.exe が見つかりません。", sevenZipPath);
         }
 
-        // 7z x "archive.zip" -o"destDir" -y
-        // 非対話実行で既存ファイル上書き確認に詰まらないようにする。
-        string args = $"x \"{archivePath}\" -o\"{extractToDir}\" -y";
-
-        var result = ExecuteProcess(sevenZipPath, args, token, onOutputLine);
-        if (result.ExitCode != 0 && !token.IsCancellationRequested)
+        // Non-interactive overwrite and UTF-8 console output/decoder pairing.
+        string fullTargetDir = Path.GetFullPath(extractToDir);
+        string stagingParent = Path.GetDirectoryName(fullTargetDir) ?? fullTargetDir;
+        Directory.CreateDirectory(stagingParent);
+        string stagingDir = Path.Combine(stagingParent, $".midfd-7z-tmp-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDir);
+        VerifiedObjectStamp? stagingStamp = null;
+        bool preserveStagingOnUncertain = false;
+        try
         {
-            LogService.Error($"7z Unpack Failure (ExitCode: {result.ExitCode})\nArgs: {args}\nError: {result.Error}");
+            stagingStamp = VerifiedFileSystemOperations.CaptureRequired(stagingDir);
+            var args = new[] { "x", archivePath, $"-o{stagingDir}", "-y", "-sccUTF-8" };
+            var tuple = ExecuteProcess(sevenZipPath, args, token, onOutputLine, outputEncoding: Encoding.UTF8, errorEncoding: Encoding.UTF8);
+            var result = ToArchiveCommandResult(tuple);
+            if (result.ExitCode == 0 && !token.IsCancellationRequested)
+            {
+                prePublishCancellationTestSeam?.CancelAfterSuccessfulProcess(result);
+            }
+            if (token.IsCancellationRequested)
+            {
+                return new ArchiveCommandResult(
+                    -1,
+                    result.StandardOutput,
+                    result.StandardError,
+                    ArchiveExecutionFailureKind.Canceled);
+            }
+            if (result.ExitCode != 0)
+            {
+                LogService.Error($"7z Unpack Failure (ExitCode: {result.ExitCode})\nArgs: {string.Join(" ", args)}\nError: {result.Error}");
+                return result;
+            }
+            Directory.CreateDirectory(fullTargetDir);
+            ArchiveExtractService.PublishStagingEntries(stagingDir, fullTargetDir, approvedExpectations, token, tracker);
+            return result;
         }
-        return result;
+        catch (ExtractionCommitUncertainException)
+        {
+            preserveStagingOnUncertain = true;
+            throw;
+        }
+        finally
+        {
+            ArchiveExtractService.CleanupOwnedStagingDirectory(stagingDir, stagingStamp, preserveStagingOnUncertain);
+        }
     }
 
-    public static (int ExitCode, string Output, string Error) ExtractSelection(
+    public static ArchiveCommandResult ExtractSelection(
         string sevenZipPath,
         string archivePath,
         string extractToDir,
         IReadOnlyCollection<string> entryPaths,
         CancellationToken token = default,
         Action<string>? onOutputLine = null)
+        => ExtractSelectionWithExpectations(sevenZipPath, archivePath, extractToDir, entryPaths, approvedExpectations: null, token, onOutputLine);
+
+    internal static ArchiveCommandResult ExtractSelectionWithExpectations(
+        string sevenZipPath,
+        string archivePath,
+        string extractToDir,
+        IReadOnlyCollection<string> entryPaths,
+        IReadOnlyDictionary<string, DestinationExpectation>? approvedExpectations,
+        CancellationToken token = default,
+        Action<string>? onOutputLine = null,
+        ArchiveExtractionProgressTracker? tracker = null,
+        ArchiveExtractionPrePublishCancellationTestSeam? prePublishCancellationTestSeam = null)
     {
         if (!File.Exists(sevenZipPath))
         {
@@ -408,26 +534,78 @@ public static class SevenZipService
         }
 
         string? listFilePath = null;
+        string fullTargetDir = Path.GetFullPath(extractToDir);
+        string stagingParent = Path.GetDirectoryName(fullTargetDir) ?? fullTargetDir;
+        Directory.CreateDirectory(stagingParent);
+        string stagingDir = Path.Combine(stagingParent, ".midfd-7z-tmp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stagingDir);
+        VerifiedObjectStamp? stagingStamp = null;
+        bool preserveStagingOnUncertain = false;
         try
         {
+            stagingStamp = VerifiedFileSystemOperations.CaptureRequired(stagingDir);
             listFilePath = CreateTemporaryListFile(entryPaths);
-            var args = new List<string>
+            var args = new List<string> { "x", archivePath, "-o" + stagingDir, "-y", "-sccUTF-8", "-scsUTF-8", "@" + listFilePath };
+            var tuple = ExecuteProcess(sevenZipPath, args, token, onOutputLine, outputEncoding: Encoding.UTF8, errorEncoding: Encoding.UTF8);
+            var result = ToArchiveCommandResult(tuple);
+            if (result.ExitCode == 0 && !token.IsCancellationRequested)
             {
-                "x",
-                archivePath,
-                $"-o{extractToDir}",
-                "-y",
-                "-scsUTF-8",
-                $"@{listFilePath}"
-            };
-
-            var result = ExecuteProcess(sevenZipPath, args, token, onOutputLine);
-            if (result.ExitCode != 0 && !token.IsCancellationRequested)
-            {
-                LogService.Error($"7z ExtractSelection Failure (ExitCode: {result.ExitCode})\nError: {result.Error}");
+                prePublishCancellationTestSeam?.CancelAfterSuccessfulProcess(result);
             }
-
+            if (token.IsCancellationRequested)
+            {
+                return new ArchiveCommandResult(
+                    -1,
+                    result.StandardOutput,
+                    result.StandardError,
+                    ArchiveExecutionFailureKind.Canceled);
+            }
+            if (result.ExitCode != 0)
+            {
+                LogService.Error("7z ExtractSelection Failure (ExitCode: " + result.ExitCode + ")\nError: " + result.Error);
+                return result;
+            }
+            Directory.CreateDirectory(fullTargetDir);
+            ArchiveExtractService.PublishStagingEntries(stagingDir, fullTargetDir, approvedExpectations, token, tracker);
             return result;
+        }
+        catch (ExtractionCommitUncertainException)
+        {
+            preserveStagingOnUncertain = true;
+            throw;
+        }
+        finally
+        {
+            TryDeleteTemporaryListFile(listFilePath);
+            ArchiveExtractService.CleanupOwnedStagingDirectory(stagingDir, stagingStamp, preserveStagingOnUncertain);
+        }
+    }
+
+    internal static ArchiveCommandResult ExtractSelectionToOwnedDirectory(
+        string sevenZipPath,
+        string archivePath,
+        string ownedDirectory,
+        IReadOnlyCollection<string> entryPaths,
+        CancellationToken token = default,
+        Action<string>? onOutputLine = null)
+    {
+        if (!File.Exists(sevenZipPath))
+        {
+            throw new FileNotFoundException("7z.exe が見つかりません。", sevenZipPath);
+        }
+        if (entryPaths == null || entryPaths.Count == 0)
+        {
+            throw new ArgumentException("解凍対象 entry がありません。", nameof(entryPaths));
+        }
+
+        string? listFilePath = null;
+        try
+        {
+            Directory.CreateDirectory(ownedDirectory);
+            listFilePath = CreateTemporaryListFile(entryPaths);
+            var args = new List<string> { "x", archivePath, "-o" + ownedDirectory, "-y", "-sccUTF-8", "-scsUTF-8", "@" + listFilePath };
+            var tuple = ExecuteProcess(sevenZipPath, args, token, onOutputLine, outputEncoding: Encoding.UTF8, errorEncoding: Encoding.UTF8);
+            return ToArchiveCommandResult(tuple);
         }
         finally
         {
@@ -442,11 +620,11 @@ public static class SevenZipService
             throw new FileNotFoundException("7z.exe が見つかりません。", sevenZipPath);
         }
 
-        string args = $"l -slt -ba -sccUTF-8 \"{archivePath}\"";
+        var args = new[] { "l", "-slt", "-ba", "-sccUTF-8", archivePath };
         var result = ExecuteProcess(sevenZipPath, args, token, outputEncoding: Encoding.UTF8, errorEncoding: Encoding.UTF8);
         if (result.ExitCode != 0 && !token.IsCancellationRequested)
         {
-            LogService.Error($"7z List Failure (ExitCode: {result.ExitCode})\nArgs: {args}\nError: {result.Error}");
+            LogService.Error($"7z List Failure (ExitCode: {result.ExitCode})\nArgs: {string.Join(" ", args)}\nError: {result.Error}");
         }
         return result;
     }
@@ -463,7 +641,7 @@ public static class SevenZipService
             throw new FileNotFoundException("7z.exe が見つかりません。", sevenZipPath);
         }
 
-        var args = new List<string> { "h" };
+        var args = new List<string> { "h", "-sccUTF-8" };
         string algoArg = algorithm switch
         {
             SevenZipHashAlgorithm.Crc32 => "-scrcCRC32",
@@ -480,7 +658,24 @@ public static class SevenZipService
             args.Add(path);
         }
 
-        return await Task.Run(() => ExecuteProcess(sevenZipPath, args, token, onOutputLine), token);
+        return await Task.Run(
+            () => ExecuteProcess(
+                sevenZipPath,
+                args,
+                token,
+                onOutputLine,
+                outputEncoding: Encoding.UTF8,
+                errorEncoding: Encoding.UTF8),
+            token);
+    }
+
+    private static ArchiveCommandResult ToArchiveCommandResult((int ExitCode, string Output, string Error) result)
+    {
+        return new ArchiveCommandResult(
+            result.ExitCode,
+            result.Output,
+            result.Error,
+            result.ExitCode == 0 ? ArchiveExecutionFailureKind.None : ArchiveExecutionFailureKind.ProcessFailed);
     }
 
     private static bool IsNumericVolumeSuffix(string suffix)

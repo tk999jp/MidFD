@@ -18,7 +18,8 @@ public enum MarkSlotClipboardImportFailureReason
     MalformedChangeSection,
     NoExplicitFiles,
     NoValidExistingFiles,
-    InvalidEntriesDetected
+    InvalidEntriesDetected,
+    RepositoryRootUnavailable
 }
 
 public sealed record MarkSlotClipboardImportResult(
@@ -64,10 +65,14 @@ public static class MarkSlotClipboardImportService
         CanonicalBlockResult canonical = ExtractCanonicalBlock(text);
         if (canonical.FailureReason.HasValue)
         {
-            return Failure(canonical.FailureReason.Value);
+            return Failure(
+                canonical.FailureReason.Value,
+                canonical.IgnoredEarlierResultCount,
+                new[] { CreateGlobalDiagnostic(canonical.FailureKind!.Value, canonical.FailureRawLine, canonical.FailureLineNumber) });
         }
 
         string[] lines = canonical.Text!.Split('\n');
+        int[] sourceLineNumbers = canonical.SourceLineNumbers!;
         string? root = null;
         if (!string.IsNullOrWhiteSpace(repositoryRoot))
         {
@@ -75,7 +80,7 @@ public static class MarkSlotClipboardImportService
             {
                 root = NormalizeRepositoryRoot(repositoryRoot);
             }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
             {
                 // Keep the change-section diagnostic distinct from an invalid repository root.
             }
@@ -84,15 +89,52 @@ public static class MarkSlotClipboardImportService
         ChangeSection? changeSection = FindChangeSection(lines, root);
         if (changeSection == null)
         {
-            MarkSlotClipboardImportFailureReason reason = lines.Skip(1).Any(IsMalformedChangeHeader)
-                ? MarkSlotClipboardImportFailureReason.MalformedChangeSection
-                : MarkSlotClipboardImportFailureReason.NoChangesDeclared;
-            return Failure(reason, 0, canonical.IgnoredEarlierResultCount);
+            int malformedIndex = Array.FindIndex(lines, 1, IsMalformedChangeHeader);
+            if (malformedIndex >= 0)
+            {
+                return Failure(
+                    MarkSlotClipboardImportFailureReason.MalformedChangeSection,
+                    canonical.IgnoredEarlierResultCount,
+                    new[] { CreateGlobalDiagnostic(
+                        MarkSlotClipboardEntryDiagnosticKind.MalformedChangeSection,
+                        lines[malformedIndex],
+                        sourceLineNumbers[malformedIndex]) });
+            }
+
+            return Failure(
+                MarkSlotClipboardImportFailureReason.NoChangesDeclared,
+                canonical.IgnoredEarlierResultCount,
+                new[] { CreateGlobalDiagnostic(
+                    MarkSlotClipboardEntryDiagnosticKind.ChangeSectionNotFound,
+                    lines[0],
+                    sourceLineNumbers[0]) });
         }
 
         if (root == null)
         {
-            return Failure(MarkSlotClipboardImportFailureReason.NoValidExistingFiles, 0, canonical.IgnoredEarlierResultCount);
+            int listedWithoutRoot = CountListedEntries(lines, changeSection);
+            var diagnostics = new List<MarkSlotClipboardEntryDiagnostic>
+            {
+                CreateGlobalDiagnostic(
+                    MarkSlotClipboardEntryDiagnosticKind.RepositoryRootUnavailable,
+                    changeSection.HeaderRaw,
+                    changeSection.SourceLineNumber)
+            };
+            if (changeSection.DeclaredCount is int declaredWithoutRoot && declaredWithoutRoot != listedWithoutRoot)
+            {
+                diagnostics.Add(CreateCountMismatchDiagnostic(
+                    changeSection.HeaderRaw,
+                    changeSection.SourceLineNumber,
+                    declaredWithoutRoot,
+                    listedWithoutRoot));
+            }
+
+            return Failure(
+                MarkSlotClipboardImportFailureReason.RepositoryRootUnavailable,
+                canonical.IgnoredEarlierResultCount,
+                diagnostics,
+                changeSection.DeclaredCount,
+                listedWithoutRoot);
         }
 
         var paths = new List<string>();
@@ -113,14 +155,20 @@ public static class MarkSlotClipboardImportService
             listedEntryCount++;
             ProcessEntry(inlineEntry, root, paths, seen, unresolvedPaths, entryDiagnostics,
                 ref syntaxInvalidEntryCount, ref missingFileCount, ref outsideRepositoryPathCount,
-                ref directoryPathCount, ref duplicatePathCount);
+                ref directoryPathCount, ref duplicatePathCount,
+                changeSection.SourceLineNumber);
         }
 
         for (int index = changeSection.HeaderIndex + 1; index < lines.Length; index++)
         {
             string rawLine = lines[index];
             string line = rawLine.Trim();
-            if (IsSectionBoundary(rawLine))
+            if (IsChangeMetadataLine(rawLine, root))
+            {
+                continue;
+            }
+
+            if (IsSectionBoundary(rawLine, root))
             {
                 break;
             }
@@ -134,12 +182,31 @@ public static class MarkSlotClipboardImportService
             listedEntryCount++;
             ProcessEntry(rawLine, root, paths, seen, unresolvedPaths, entryDiagnostics,
                 ref syntaxInvalidEntryCount, ref missingFileCount, ref outsideRepositoryPathCount,
-                ref directoryPathCount, ref duplicatePathCount);
+                ref directoryPathCount, ref duplicatePathCount,
+                sourceLineNumbers[index]);
         }
 
         if (!hasAnyEntries)
         {
-            return Failure(MarkSlotClipboardImportFailureReason.NoExplicitFiles, syntaxInvalidEntryCount, canonical.IgnoredEarlierResultCount);
+            return Failure(
+                MarkSlotClipboardImportFailureReason.NoExplicitFiles,
+                canonical.IgnoredEarlierResultCount,
+                new[] { CreateGlobalDiagnostic(
+                    MarkSlotClipboardEntryDiagnosticKind.NoFilesListed,
+                    changeSection.HeaderRaw,
+                    changeSection.SourceLineNumber) },
+                changeSection.DeclaredCount,
+                0,
+                syntaxInvalidEntryCount);
+        }
+
+        if (changeSection.DeclaredCount is int declaredCount && declaredCount != listedEntryCount)
+        {
+            entryDiagnostics.Add(CreateCountMismatchDiagnostic(
+                changeSection.HeaderRaw,
+                changeSection.SourceLineNumber,
+                declaredCount,
+                listedEntryCount));
         }
 
         int fatalCount = syntaxInvalidEntryCount + outsideRepositoryPathCount
@@ -186,7 +253,8 @@ public static class MarkSlotClipboardImportService
         ref int missingFileCount,
         ref int outsideRepositoryPathCount,
         ref int directoryPathCount,
-        ref int duplicatePathCount)
+        ref int duplicatePathCount,
+        int lineNumber)
     {
         EntryResolution resolution = ResolveEntry(rawEntry, repositoryRoot);
         if (resolution.IsRecovered)
@@ -194,7 +262,9 @@ public static class MarkSlotClipboardImportService
             diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                 rawEntry,
                 MarkSlotClipboardEntryDiagnosticKind.RecoveredDescription,
-                resolution.CandidatePath));
+                resolution.CandidatePath,
+                lineNumber,
+                "明示された注釈を除き、既存fileとして一意に解決しました。"));
         }
 
         switch (resolution.Kind)
@@ -213,7 +283,9 @@ public static class MarkSlotClipboardImportService
                     diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                         rawEntry,
                         MarkSlotClipboardEntryDiagnosticKind.Duplicate,
-                        resolution.CandidatePath));
+                        resolution.CandidatePath,
+                        lineNumber,
+                        "同じfileがこの変更欄ですでに列挙されています。"));
                 }
                 break;
             }
@@ -223,7 +295,9 @@ public static class MarkSlotClipboardImportService
                 diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                     rawEntry,
                     MarkSlotClipboardEntryDiagnosticKind.Directory,
-                    resolution.CandidatePath));
+                    resolution.CandidatePath,
+                    lineNumber,
+                    "対象はdirectoryです。Markできる既存fileを指定してください。"));
                 break;
             case EntryResolutionKind.Missing:
                 missingFileCount++;
@@ -231,53 +305,61 @@ public static class MarkSlotClipboardImportService
                 diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                     rawEntry,
                     MarkSlotClipboardEntryDiagnosticKind.MissingFile,
-                    resolution.CandidatePath));
+                    resolution.CandidatePath,
+                    lineNumber,
+                    "repository内にfileが見つかりません。pathまたは削除済みfileか確認してください."));
                 break;
             case EntryResolutionKind.OutsideRepository:
                 outsideRepositoryPathCount++;
                 diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                     rawEntry,
                     MarkSlotClipboardEntryDiagnosticKind.OutsideRepository,
-                    resolution.CandidatePath));
+                    resolution.CandidatePath,
+                    lineNumber,
+                    "repository外または絶対pathです。repository相対pathを指定してください。"));
                 break;
             case EntryResolutionKind.Ambiguous:
                 diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                     rawEntry,
-                    MarkSlotClipboardEntryDiagnosticKind.Ambiguous));
+                    MarkSlotClipboardEntryDiagnosticKind.Ambiguous,
+                    resolution.CandidatePath,
+                    lineNumber,
+                    "pathを一意に判定できません。1行に1fileだけを記載してください。"));
                 break;
             default:
                 syntaxInvalidEntryCount++;
                 diagnostics.Add(new MarkSlotClipboardEntryDiagnostic(
                     rawEntry,
                     MarkSlotClipboardEntryDiagnosticKind.SyntaxInvalid,
-                    resolution.CandidatePath));
+                    resolution.CandidatePath,
+                    lineNumber,
+                    "path形式を解釈できません。repository相対fileを1行に1つ記載してください。"));
                 break;
         }
     }
 
     private static EntryResolution ResolveEntry(string rawEntry, string repositoryRoot)
     {
-        string value = rawEntry.Trim();
-        if (value.StartsWith("- ", StringComparison.Ordinal))
-        {
-            value = value[2..].Trim();
-        }
+        string value = StripMarkdownListPrefix(rawEntry.Trim());
 
         if (value.Length == 0)
         {
             return EntryResolution.Syntax(rawEntry);
         }
 
-        if (value.StartsWith('`'))
+        bool escapedCodeSpan = value.StartsWith("\\`", StringComparison.Ordinal);
+        if (value.StartsWith('`') || escapedCodeSpan)
         {
-            int close = value.IndexOf('`', 1);
-            if (close <= 1)
+            string delimiter = escapedCodeSpan ? "\\`" : "`";
+            int contentStart = delimiter.Length;
+            int close = value.IndexOf(delimiter, contentStart, StringComparison.Ordinal);
+            if (close <= contentStart)
             {
                 return EntryResolution.Syntax(rawEntry);
             }
 
-            string codePath = value[1..close];
-            string suffix = value[(close + 1)..];
+            string codePath = value[contentStart..close];
+            string suffix = value[(close + delimiter.Length)..];
             if (codePath.Contains('`') || suffix.Contains('`') || !HasValidCodeSpanSuffix(suffix))
             {
                 return EntryResolution.Syntax(rawEntry, codePath);
@@ -358,6 +440,41 @@ public static class MarkSlotClipboardImportService
         return outside ?? exact;
     }
 
+    private static string StripMarkdownListPrefix(string value)
+    {
+        int prefixLength = 0;
+        if (value.Length >= 2
+            && value[0] == '\\'
+            && (value[1] is '-' or '*' or '+'))
+        {
+            prefixLength = 2;
+        }
+        else if (value.Length >= 1 && (value[0] is '-' or '*' or '+'))
+        {
+            prefixLength = 1;
+        }
+        else
+        {
+            int index = 0;
+            while (index < value.Length && char.IsDigit(value[index]))
+            {
+                index++;
+            }
+
+            if (index > 0 && index < value.Length && (value[index] is '.' or ')'))
+            {
+                prefixLength = index + 1;
+            }
+        }
+
+        if (prefixLength == 0 || prefixLength >= value.Length || !char.IsWhiteSpace(value[prefixLength]))
+        {
+            return value;
+        }
+
+        return value[(prefixLength + 1)..].TrimStart();
+    }
+
     private static bool HasValidCodeSpanSuffix(string suffix)
     {
         if (string.IsNullOrWhiteSpace(suffix))
@@ -395,11 +512,49 @@ public static class MarkSlotClipboardImportService
     {
         var candidates = new List<string>();
         AddSeparatedCandidates(value, "：", candidates);
+        AddColonExplanationCandidates(value, candidates);
+        AddHashExplanationCandidates(value, candidates);
         AddSpacedSeparatorCandidates(value, " — ", candidates);
         AddSpacedSeparatorCandidates(value, " - ", candidates);
         AddParenthesizedDescriptionCandidates(value, "（", "）", candidates);
         AddParenthesizedDescriptionCandidates(value, "(", ")", candidates);
         return candidates;
+    }
+
+    private static void AddColonExplanationCandidates(string value, List<string> candidates)
+    {
+        for (int index = value.IndexOf(':'); index >= 0; index = value.IndexOf(':', index + 1))
+        {
+            if (index <= 0 || index + 1 >= value.Length || !char.IsWhiteSpace(value[index + 1]))
+            {
+                continue;
+            }
+
+            string prefix = value[..index].TrimEnd();
+            string suffix = value[(index + 1)..].Trim();
+            if (prefix.Length > 0 && suffix.Length > 0)
+            {
+                candidates.Add(prefix);
+            }
+        }
+    }
+
+    private static void AddHashExplanationCandidates(string value, List<string> candidates)
+    {
+        for (int index = value.IndexOf('#'); index >= 0; index = value.IndexOf('#', index + 1))
+        {
+            if (index <= 0 || index + 1 >= value.Length || !char.IsWhiteSpace(value[index - 1]))
+            {
+                continue;
+            }
+
+            string prefix = value[..index].TrimEnd();
+            string suffix = value[(index + 1)..].Trim();
+            if (prefix.Length > 0 && suffix.Length > 0)
+            {
+                candidates.Add(prefix);
+            }
+        }
     }
 
     private static bool HasExistingPathInterpretation(string value, string repositoryRoot)
@@ -521,7 +676,7 @@ public static class MarkSlotClipboardImportService
                 ? EntryResolution.File(candidatePath, fullPath)
                 : EntryResolution.Missing(candidatePath, fullPath);
         }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
         {
             return EntryResolution.Outside(candidatePath);
         }
@@ -532,14 +687,14 @@ public static class MarkSlotClipboardImportService
         for (int index = 1; index < lines.Length; index++)
         {
             string line = lines[index].Trim();
-            if (line is "変更:" or "変更：")
-            {
-                return new ChangeSection(index, null, null);
-            }
-
             if (!TryGetChangeHeaderValue(line, out string value))
             {
                 continue;
+            }
+
+            if (value.Length == 0)
+            {
+                return new ChangeSection(index, null, null, lines[index], index + 1);
             }
 
             if (IsChangeCountHeader(value))
@@ -550,12 +705,7 @@ public static class MarkSlotClipboardImportService
                     return null;
                 }
 
-                if (repositoryRoot != null && HasExplicitEntryAfter(lines, index))
-                {
-                    return new ChangeSection(index, null, declaredCount);
-                }
-
-                continue;
+                return new ChangeSection(index, null, declaredCount, lines[index], index + 1);
             }
 
             if (repositoryRoot != null)
@@ -563,31 +713,37 @@ public static class MarkSlotClipboardImportService
                 EntryResolution inline = ResolveEntry(value, repositoryRoot);
                 if (inline.Kind == EntryResolutionKind.File)
                 {
-                    return new ChangeSection(index, value, null);
+                    return new ChangeSection(index, value, null, lines[index], index + 1);
                 }
+            }
+
+            if (IsRunChangedHeader(value))
+            {
+                int? declaredRunChangedCount = TryParseRunChangedCount(value, out int runChangedCount)
+                    ? runChangedCount
+                    : null;
+                return new ChangeSection(index, null, declaredRunChangedCount, lines[index], index + 1);
             }
         }
 
         return null;
     }
 
-    private static bool HasExplicitEntryAfter(string[] lines, int headerIndex)
-    {
-        for (int index = headerIndex + 1; index < lines.Length; index++)
-        {
-            string line = lines[index].Trim();
-            if (IsSectionBoundary(lines[index]))
-            {
-                break;
-            }
-            if (line.Length == 0 || IsCodeFence(line))
-            {
-                continue;
-            }
-            return true;
-        }
+    private static bool IsRunChangedHeader(string value)
+        => Regex.IsMatch(
+            value,
+            @"^RunChanged(?:\b|\s|[（(:：])",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        return false;
+    private static bool TryParseRunChangedCount(string value, out int count)
+    {
+        count = 0;
+        Match match = Regex.Match(
+            value,
+            @"(?<!\w)(?<count>\d+)\s*(?:paths?|files?|件)(?!\w)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        return match.Success
+            && int.TryParse(match.Groups["count"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out count);
     }
 
     private static bool TryGetChangeHeaderValue(string line, out string value)
@@ -655,13 +811,92 @@ public static class MarkSlotClipboardImportService
             new(EntryResolutionKind.Ambiguous, rawEntry);
     }
 
-    private sealed record ChangeSection(int HeaderIndex, string? InlineEntry, int? DeclaredCount);
+    private sealed record ChangeSection(
+        int HeaderIndex,
+        string? InlineEntry,
+        int? DeclaredCount,
+        string HeaderRaw,
+        int SourceLineNumber);
 
     private static MarkSlotClipboardImportResult Failure(
         MarkSlotClipboardImportFailureReason reason,
-        int syntaxInvalidEntryCount = 0,
-        int ignoredEarlierResultCount = 0)
-        => new(Array.Empty<string>(), syntaxInvalidEntryCount, 0, 0, 0, 0, false, reason, ignoredEarlierResultCount);
+        int ignoredEarlierResultCount = 0,
+        IReadOnlyList<MarkSlotClipboardEntryDiagnostic>? diagnostics = null,
+        int? declaredCount = null,
+        int listedEntryCount = 0,
+        int syntaxInvalidEntryCount = 0)
+        => new(
+            Array.Empty<string>(),
+            syntaxInvalidEntryCount,
+            0,
+            0,
+            0,
+            0,
+            false,
+            reason,
+            ignoredEarlierResultCount,
+            EntryDiagnostics: diagnostics,
+            DeclaredCount: declaredCount,
+            ListedEntryCount: listedEntryCount);
+
+    private static MarkSlotClipboardEntryDiagnostic CreateGlobalDiagnostic(
+        MarkSlotClipboardEntryDiagnosticKind kind,
+        string? rawEntry,
+        int? lineNumber)
+    {
+        string message = kind switch
+        {
+            MarkSlotClipboardEntryDiagnosticKind.ResultNotFound => "KDSL_RESULT:がありません。R1形式の結果を貼り付けてください。",
+            MarkSlotClipboardEntryDiagnosticKind.ResultFenceUnclosed => "KDSL_RESULTを囲むコードfenceが閉じていません。閉じfenceを含めて貼り付けてください。",
+            MarkSlotClipboardEntryDiagnosticKind.ChangeSectionNotFound => "最新RESULTに変更欄がありません。変更対象がない場合はそのまま、対象がある場合は変更:の後にfileを列挙してください。",
+            MarkSlotClipboardEntryDiagnosticKind.MalformedChangeSection => "変更欄を認識できません。変更: RunChanged（HEAD …）または変更: <件数> pathの後にfileを列挙してください。",
+            MarkSlotClipboardEntryDiagnosticKind.NoFilesListed => "変更欄にfileがありません。変更:の次行からrepository相対pathを1行に1つ列挙してください。",
+            MarkSlotClipboardEntryDiagnosticKind.RepositoryRootUnavailable => "repository rootを判定できないため照合できません。MidFD repository内から再度取り込んでください。",
+            _ => "入力内容を確認してください。"
+        };
+        return new MarkSlotClipboardEntryDiagnostic(
+            string.IsNullOrWhiteSpace(rawEntry) ? "（入力なし）" : rawEntry,
+            kind,
+            LineNumber: lineNumber,
+            Message: message);
+    }
+
+    private static MarkSlotClipboardEntryDiagnostic CreateCountMismatchDiagnostic(
+        string rawEntry,
+        int lineNumber,
+        int declaredCount,
+        int listedEntryCount)
+        => new(
+            rawEntry,
+            MarkSlotClipboardEntryDiagnosticKind.CountMismatch,
+            LineNumber: lineNumber,
+            Message: $"件数不一致です。宣言{declaredCount}件に対し、変更欄の列挙は{listedEntryCount}entryです。file一覧を確認してください。");
+
+    private static int CountListedEntries(string[] lines, ChangeSection section)
+    {
+        int count = section.InlineEntry == null ? 0 : 1;
+        for (int index = section.HeaderIndex + 1; index < lines.Length; index++)
+        {
+            string rawLine = lines[index];
+            string line = rawLine.Trim();
+            if (IsChangeMetadataLine(rawLine, repositoryRoot: null))
+            {
+                continue;
+            }
+
+            if (IsSectionBoundary(rawLine, repositoryRoot: null))
+            {
+                break;
+            }
+
+            if (line.Length > 0 && !IsCodeFence(line))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
 
     private static string NormalizeRepositoryRoot(string repositoryRoot)
     {
@@ -721,7 +956,15 @@ public static class MarkSlotClipboardImportService
 
         if (markerIndexes.Count == 0)
         {
-            return new CanonicalBlockResult(null, MarkSlotClipboardImportFailureReason.KdslResultNotFound, 0);
+            string rawInput = lines.FirstOrDefault(static line => !string.IsNullOrWhiteSpace(line)) ?? string.Empty;
+            return new CanonicalBlockResult(
+                null,
+                MarkSlotClipboardImportFailureReason.KdslResultNotFound,
+                0,
+                null,
+                MarkSlotClipboardEntryDiagnosticKind.ResultNotFound,
+                rawInput,
+                rawInput.Length == 0 ? 1 : Array.IndexOf(lines, rawInput) + 1);
         }
 
         int ignoredEarlierResultCount = markerIndexes.Count - 1;
@@ -732,16 +975,28 @@ public static class MarkSlotClipboardImportService
         {
             if (containingFence.End >= lines.Length)
             {
-                return new CanonicalBlockResult(null, MarkSlotClipboardImportFailureReason.KdslResultFenceUnclosed, ignoredEarlierResultCount);
+                return new CanonicalBlockResult(
+                    null,
+                    MarkSlotClipboardImportFailureReason.KdslResultFenceUnclosed,
+                    ignoredEarlierResultCount,
+                    null,
+                    MarkSlotClipboardEntryDiagnosticKind.ResultFenceUnclosed,
+                    lines[markerIndex],
+                    markerIndex + 1);
             }
 
+            int[] sourceLineNumbers = Enumerable.Range(markerIndex, containingFence.End - markerIndex)
+                .Select(static index => index + 1)
+                .ToArray();
             return new CanonicalBlockResult(
                 string.Join('\n', lines[markerIndex..containingFence.End]),
                 null,
-                ignoredEarlierResultCount);
+                ignoredEarlierResultCount,
+                sourceLineNumbers);
         }
 
         var blockLines = new List<string>();
+        var blockLineNumbers = new List<int>();
         for (int index = markerIndex; index < lines.Length; index++)
         {
             FenceRange? fence = fences.FirstOrDefault(candidate => index >= candidate.Start && index <= candidate.End);
@@ -751,9 +1006,14 @@ public static class MarkSlotClipboardImportService
             }
 
             blockLines.Add(lines[index]);
+            blockLineNumbers.Add(index + 1);
         }
 
-        return new CanonicalBlockResult(string.Join('\n', blockLines), null, ignoredEarlierResultCount);
+        return new CanonicalBlockResult(
+            string.Join('\n', blockLines),
+            null,
+            ignoredEarlierResultCount,
+            blockLineNumbers.ToArray());
     }
 
     private static bool TryGetOpeningFenceLength(string line, out int length)
@@ -789,14 +1049,18 @@ public static class MarkSlotClipboardImportService
     private sealed record CanonicalBlockResult(
         string? Text,
         MarkSlotClipboardImportFailureReason? FailureReason,
-        int IgnoredEarlierResultCount);
+        int IgnoredEarlierResultCount,
+        int[]? SourceLineNumbers,
+        MarkSlotClipboardEntryDiagnosticKind? FailureKind = null,
+        string? FailureRawLine = null,
+        int? FailureLineNumber = null);
 
     private static readonly HashSet<string> KnownSectionKeys = new(StringComparer.Ordinal)
     {
         "状態", "要約", "理由", "検証", "実機", "未確認", "次", "実行", "危険", "commit", "変更"
     };
 
-    private static bool IsSectionBoundary(string rawLine)
+    private static bool IsSectionBoundary(string rawLine, string? repositoryRoot)
     {
         if (string.IsNullOrWhiteSpace(rawLine))
         {
@@ -804,14 +1068,29 @@ public static class MarkSlotClipboardImportService
         }
 
         string line = rawLine.Trim();
-        if (line.StartsWith("#", StringComparison.Ordinal) || IsCodeFence(line))
-        {
-            return line.StartsWith("#", StringComparison.Ordinal);
-        }
-
-        if (line.StartsWith("-", StringComparison.Ordinal) || line.StartsWith("`", StringComparison.Ordinal))
+        if (IsCodeFence(line))
         {
             return false;
+        }
+
+        string pathCandidate = StripMarkdownListPrefix(line);
+        if (repositoryRoot != null)
+        {
+            EntryResolution exact = EvaluatePath(pathCandidate, repositoryRoot);
+            if (exact.Kind is EntryResolutionKind.File or EntryResolutionKind.Directory)
+            {
+                return false;
+            }
+        }
+
+        if (IsListEntry(line) || line.StartsWith('`') || line.StartsWith("\\`", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (Regex.IsMatch(line, @"^#{1,6}\s+", RegexOptions.CultureInvariant))
+        {
+            return true;
         }
 
         if (KnownSectionKeys.Contains(line))
@@ -831,12 +1110,80 @@ public static class MarkSlotClipboardImportService
             return false;
         }
 
+        if (KnownSectionKeys.Contains(key))
+        {
+            return true;
+        }
+
+        if (repositoryRoot != null
+            && GetExplanationPathCandidates(line)
+                .Distinct(StringComparer.Ordinal)
+                .Select(candidate => EvaluatePath(candidate, repositoryRoot))
+                .Any(static candidate => candidate.Kind is EntryResolutionKind.File or EntryResolutionKind.Directory))
+        {
+            return false;
+        }
+
         if (colon == 1 && char.IsLetter(line[0]) && line.Length > 2 && (line[2] == '\\' || line[2] == '/'))
         {
             return false;
         }
 
         return true;
+    }
+
+    private static bool IsListEntry(string line)
+    {
+        if (line.Length >= 2 && (line[0] is '-' or '*' or '+') && char.IsWhiteSpace(line[1]))
+        {
+            return true;
+        }
+
+        if (line.Length >= 3
+            && line[0] == '\\'
+            && (line[1] is '-' or '*' or '+')
+            && char.IsWhiteSpace(line[2]))
+        {
+            return true;
+        }
+
+        int index = 0;
+        while (index < line.Length && char.IsDigit(line[index]))
+        {
+            index++;
+        }
+
+        return index > 0
+            && index + 1 < line.Length
+            && (line[index] is '.' or ')')
+            && char.IsWhiteSpace(line[index + 1]);
+    }
+
+    private static bool IsChangeMetadataLine(string rawLine, string? repositoryRoot)
+    {
+        string line = rawLine.Trim();
+        if (line.Length == 0)
+        {
+            return false;
+        }
+
+        if (repositoryRoot != null)
+        {
+            EntryResolution exact = EvaluatePath(StripMarkdownListPrefix(line), repositoryRoot);
+            if (exact.Kind is EntryResolutionKind.File or EntryResolutionKind.Directory)
+            {
+                return false;
+            }
+        }
+
+        return Regex.IsMatch(
+                line,
+                @"^RunChanged(?:$|\s|[（(:：])",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+            || Regex.IsMatch(
+                line,
+                @"^(?:InitialHEAD|FinalHEAD|HEAD)(?:$|\s|[:=（(])",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
     private static bool IsCodeFence(string line)
@@ -854,6 +1201,11 @@ public static class MarkSlotClipboardImportService
         if (TryGetChangeHeaderValue(trimmed, out string value)
             && IsChangeCountHeader(value)
             && TryParseChangeCountHeader(value, out _))
+        {
+            return false;
+        }
+
+        if (TryGetChangeHeaderValue(trimmed, out value) && IsRunChangedHeader(value))
         {
             return false;
         }

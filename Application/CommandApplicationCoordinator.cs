@@ -20,6 +20,7 @@ internal interface ICommandApplicationBackgroundResultPort
 internal interface ICommandApplicationBusyStatePort
 {
     bool IsFileOperationBusy { get; }
+    bool HasActiveTransferTasks => false;
 }
 
 internal interface ICommandApplicationExecutionPort
@@ -157,6 +158,82 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         (!origin.Token.IsCancellationRequested && _viewer.CurrentRequestId == origin.ViewerRequestId &&
          _viewerWorkflow.IsLargeFileSearchRequestActive(origin.State, origin.SearchRequestId));
 
+    private static bool IsUncServerRootBlockedCommand(string commandId) => commandId is
+        CommandIds.BrowserMarkAllFiles or
+        CommandIds.BrowserMarkAllItems or
+        CommandIds.BrowserMarkToggle or
+        CommandIds.BrowserMarkRangeAdd or
+        CommandIds.BrowserMarkInvert or
+        CommandIds.BrowserMarkSlotSave or
+        CommandIds.BrowserMarkSlotRestore or
+        CommandIds.BrowserMarkSlotClipboardImport or
+        CommandIds.BrowserMarkSlotSetOperationApply or
+        CommandIds.BrowserChangeAttributes or
+        CommandIds.BrowserDefaultOpen or
+        CommandIds.BrowserOpenPlaybackLocked or
+        CommandIds.BrowserPlaylistAdd or
+        CommandIds.BrowserDefaultOpenMarked or
+        CommandIds.BrowserOpenWith or
+        CommandIds.BrowserSendTo or
+        CommandIds.BrowserDragOut or
+        CommandIds.BrowserOpenWithDiff or
+        CommandIds.BrowserLaunchConfiguredExternalTool or
+        CommandIds.BrowserOpenCommandDialog or
+        CommandIds.BrowserCreateDirectory or
+        CommandIds.BrowserCreateFile or
+        CommandIds.BrowserOpenExplorer or
+        CommandIds.BrowserRevealInExplorer or
+        CommandIds.BrowserOpenShell or
+        CommandIds.BrowserOpenExternalEditor or
+        CommandIds.BrowserOpenCommandPrompt or
+        CommandIds.BrowserPreview or
+        CommandIds.BrowserSearch or
+        CommandIds.BrowserTree or
+        CommandIds.ArchivePack or
+        CommandIds.ArchiveUnpack or
+        CommandIds.ArchiveOpenInSevenZipFileManager or
+        CommandIds.ArchiveHash or
+        CommandIds.ArchiveContentsOpen or
+        CommandIds.BrowserClipboardCopy or
+        CommandIds.BrowserClipboardCopyZip or
+        CommandIds.ClipboardPaste or
+        CommandIds.ClipboardCut or
+        CommandIds.BrowserProperties or
+        CommandIds.FileCopy or
+        CommandIds.FileCopyRegister or
+        CommandIds.FileImportExternalDrop or
+        CommandIds.FileMove or
+        CommandIds.FileRename or
+        CommandIds.FileDelete or
+        CommandIds.FileDeletePermanent or
+        CommandIds.BrowserCreateShortcut or
+        CommandIds.BrowserShellContextInvoke or
+        CommandIds.AppTransferQueueDraftAddBrowserTargets;
+
+    private CommandApplicationResult ExecuteBrowserCopyFullPath(bool allowed, SelectionResult? selectionSnapshot)
+    {
+        if (!allowed)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browser.CurrentPath, out string serverRoot))
+        {
+            CommandApplicationShellState state = _shell.CaptureState();
+            string? candidatePath = selectionSnapshot is { HasMarkedSelection: false, Count: 1 }
+                ? selectionSnapshot.FirstPath
+                : state.CurrentItemPath;
+            string resolvedPath = _browser.TryResolveCurrentServerShareTarget(serverRoot, candidatePath, out UncServerShareEntry share)
+                ? share.FullPath
+                : serverRoot;
+            return Effect(
+                CommandApplicationEffectKind.CopyFullPaths,
+                selection: new SelectionResult([resolvedPath], hasMarkedSelection: false));
+        }
+
+        return Effect(CommandApplicationEffectKind.CopyFullPaths, selection: selectionSnapshot);
+    }
+
     public CommandApplicationResult TryExecute(string commandId, CommandExecutionContext context)
     {
         CommandBusyBehavior busyBehavior = CommandBusyPolicy.GetBehavior(commandId, context);
@@ -165,11 +242,21 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         {
             return CommandApplicationResult.NotHandled;
         }
-        if (busyBehavior == CommandBusyBehavior.Block && busy)
+        bool transferQueueActive = _fileOperations?.HasActiveTransferTasks
+            ?? _busyStatePort?.HasActiveTransferTasks
+            ?? false;
+        bool canQueueTransfer = _fileOperations?.CanAcceptTransferRequests == true;
+        if (!CommandBusyPolicy.CanExecute(
+            commandId,
+            busyBehavior,
+            busy,
+            canQueueTransfer,
+            transferQueueActive))
         {
             return CommandApplicationResult.NotHandled;
         }
-        if ((busyBehavior is CommandBusyBehavior.DelegateToFileOperation or CommandBusyBehavior.Cancel)
+        if ((busyBehavior is CommandBusyBehavior.DelegateToFileOperation or CommandBusyBehavior.Cancel
+                || commandId is CommandIds.AppCancelTransferQueueTask or CommandIds.AppAbortTransferQueueTask or CommandIds.AppRetryTransferQueueTask or CommandIds.AppDiscardStoppedTransfers)
             && _fileOperations is null)
         {
             return CommandApplicationResult.NotHandled;
@@ -209,6 +296,13 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         }
 
         bool browser = _viewer.Mode == ViewerApplicationMode.Browser;
+
+        if (browser &&
+            NetworkPathResolutionPolicy.TryGetUncServerRoot(_browser.CurrentPath, out _) &&
+            IsUncServerRootBlockedCommand(commandId))
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "UNCサーバールートではこの操作を実行できません。");
+        }
 
         if (CommandIds.TryGetBrowserDriveNumber(commandId, out int driveNumber))
         {
@@ -295,9 +389,17 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             case CommandIds.BrowserMarkInvert:
                 return ExecuteBrowserMarkInvert(browser, context.BrowserBulkMark);
             case CommandIds.BrowserMarkClear:
-                return ExecuteBrowserMarkClear(browser && !busy, context.BrowserMarkClear);
+                return ExecuteBrowserMarkClear(browser, context.BrowserMarkClear);
             case CommandIds.BrowserNamePrefixJump:
-                return EffectIf(browser, CommandApplicationEffectKind.BeginNamePrefixJump);
+                if (_browser.IsShiftIncrementalSearchModeEnabled)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return BeginBrowserIncrementalSearchAtSign(browser, context.BrowserIncrementalSearch);
+            case CommandIds.BrowserToggleIncrementalSearchShiftRoute:
+                return ToggleBrowserShiftRoutePriority(browser);
+            case CommandIds.BrowserIncrementalSearch:
+                return ExecuteBrowserIncrementalSearch(browser, context.BrowserIncrementalSearch);
             case CommandIds.BrowserChangeAttributes:
                 if (!browser) return CommandApplicationResult.NotHandled;
                 return TryStartFileOperation(
@@ -309,12 +411,12 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 return ExecuteDefaultOpen(browser, context.SelectionSnapshot);
             case CommandIds.BrowserOpenPlaybackLocked:
                 return ExecutePlaybackLockedOpen(browser && !busy, context.SelectionSnapshot);
+            case CommandIds.BrowserPlaylistAdd:
+                return ExecuteBrowserPlaylistAdd(browser && !busy, context.BrowserPlaylistAdd);
             case CommandIds.BrowserDefaultOpenMarked:
                 return ExecuteDefaultOpenMarked(browser, context.SelectionSnapshot);
             case CommandIds.BrowserOpenWith:
                 return ExecuteOpenWith(browser, context.SelectionSnapshot);
-            case CommandIds.BrowserAudioCtrlEnter:
-                return ExecuteBrowserAudioCtrlEnter(browser, context.ContextTargetPath);
             case CommandIds.BrowserSendTo:
                 return !browser || context.SelectionSnapshot is not { Count: > 0 }
                     || string.IsNullOrWhiteSpace(context.ContextTargetPath)
@@ -409,11 +511,14 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             case CommandIds.BrowserLogdisk:
                 return BeginLogdiskInteraction(browser);
             case CommandIds.ArchivePack:
-                if (!browser) return CommandApplicationResult.NotHandled;
+                if (!browser || _fileOperations is not { } archivePackOperations)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
                 if (context.QuickPackExistingArchive)
                 {
                     return new CommandApplicationResult(context.SelectionSnapshot is { Count: > 0 } quickSelection &&
-                        _fileOperations.TryStartQuickPack(quickSelection, _fileOperationUi));
+                        archivePackOperations.TryStartQuickPack(quickSelection, _fileOperationUi));
                 }
                 return TryStartFileOperation(
                     new FileOperationCommandRequest(
@@ -422,10 +527,13 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                         ForcePackEachFolderIndividually: context.ForcePackEachFolderIndividually),
                     _fileOperationUi);
             case CommandIds.ArchiveUnpack:
-                if (!browser) return CommandApplicationResult.NotHandled;
+                if (!browser || _fileOperations is not { } archiveUnpackOperations)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
                 if (context.ArchiveExtract is { } extractRequest)
                 {
-                    return new CommandApplicationResult(_fileOperations.TryStartArchiveExtract(extractRequest, _fileOperationUi));
+                    return new CommandApplicationResult(archiveUnpackOperations.TryStartArchiveExtract(extractRequest, _fileOperationUi));
                 }
                 return TryStartFileOperation(
                     new FileOperationCommandRequest(FileOperationCommandKind.Unpack, context.SelectionSnapshot),
@@ -454,8 +562,11 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             case CommandIds.BrowserClipboardCopy:
                 if (!browser) return CommandApplicationResult.NotHandled;
                 return TryStartFileOperation(CreateClipboardCopyRequest(context), _fileOperationUi);
+            case CommandIds.BrowserClipboardCopyZip:
+                if (!browser) return CommandApplicationResult.NotHandled;
+                return TryStartFileOperation(new FileOperationCommandRequest(FileOperationCommandKind.ClipboardCopyZip), _fileOperationUi);
             case CommandIds.BrowserCopyFullPath:
-                return EffectIf(browser, CommandApplicationEffectKind.CopyFullPaths, selection: context.SelectionSnapshot);
+                return ExecuteBrowserCopyFullPath(browser, context.SelectionSnapshot);
             case CommandIds.BrowserCopyCurrentPath:
                 return EffectIf(browser && !string.IsNullOrWhiteSpace(_browser.CurrentPath), CommandApplicationEffectKind.CopyCurrentPath);
             case CommandIds.BrowserCopyItemName:
@@ -589,24 +700,58 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 return EffectIf(browser, CommandApplicationEffectKind.Properties, selection: context.SelectionSnapshot);
             case CommandIds.FileCopy:
                 if (!browser) return CommandApplicationResult.NotHandled;
-                FileOperationCommandContext? copyContext = context.FileOperation;
                 return TryStartFileOperation(
                     new FileOperationCommandRequest(
                         FileOperationCommandKind.Copy,
                         context.SelectionSnapshot,
-                        DestinationDirectory: copyContext?.DestinationDirectory,
-                        CompletionCallback: copyContext?.CompletionCallback,
-                        RecordDragCopyUndo: copyContext?.RecordDragCopyUndo == true),
+                        DestinationDirectory: context.FileOperation?.DestinationDirectory,
+                        CompletionCallback: context.FileOperation?.CompletionCallback,
+                        RecordDragCopyUndo: context.FileOperation?.RecordDragCopyUndo ?? false,
+                        CommandOrigin: context.FileOperation?.Origin ?? FileOperationCommandOrigin.Ordinary),
                     _fileOperationUi);
+            case CommandIds.FileCopyRegister:
+                if (_fileOperations is not { } copyRegistrationOperations)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                if (context.Scope == CommandScope.Global
+                    && context.TransferQueueDraft is { CreateNewDraft: true } managerCopyDraftContext)
+                {
+                    return new CommandApplicationResult(copyRegistrationOperations.CreateManagerTransferDraft(
+                        FileOperationCommandKind.Copy,
+                        managerCopyDraftContext.Paths,
+                        _fileOperationUi));
+                }
+                if (!browser) return CommandApplicationResult.NotHandled;
+                if (context.TransferQueueDraft is { TaskId: { } explicitCopyTargetId } explicitCopyTarget)
+                {
+                    return new CommandApplicationResult(copyRegistrationOperations.AddBrowserSelectionToRegisteredDraft(
+                        explicitCopyTargetId,
+                        _fileOperationUi,
+                        context.SelectionSnapshot,
+                        explicitCopyTarget.DraftGeneration));
+                }
+                if (context.TransferQueueDraft is { CreateNewDraft: true } copyDraftContext)
+                {
+                    return new CommandApplicationResult(copyRegistrationOperations.CreateManagerTransferDraft(
+                        FileOperationCommandKind.Copy,
+                        copyDraftContext.Paths,
+                        _fileOperationUi));
+                }
+                return new CommandApplicationResult(copyRegistrationOperations.RegisterTransferDraft(
+                    new FileOperationCommandRequest(FileOperationCommandKind.Copy, context.SelectionSnapshot),
+                    _fileOperationUi));
             case CommandIds.FileImportExternalDrop:
-                if (!browser || context.BrowserExternalDropImport is not { } externalDrop)
+                if (!browser
+                    || _fileOperations is not { } externalDropOperations
+                    || context.BrowserExternalDropImport is not { } externalDrop)
                 {
                     return CommandApplicationResult.NotHandled;
                 }
                 if (!externalDrop.ProcessAsync)
                 {
                     return new CommandApplicationResult(
-                        _fileOperations.TryProcessExternalDropInline(externalDrop, _fileOperationUi));
+                        externalDropOperations.TryProcessExternalDropInline(externalDrop, _fileOperationUi));
                 }
                 return TryStartFileOperation(
                     new FileOperationCommandRequest(
@@ -616,13 +761,14 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                     _fileOperationUi);
             case CommandIds.FileMove:
                 if (!browser) return CommandApplicationResult.NotHandled;
-                FileOperationCommandContext? moveContext = context.FileOperation;
                 return TryStartFileOperation(
                     new FileOperationCommandRequest(
                         FileOperationCommandKind.Move,
                         context.SelectionSnapshot,
-                        DestinationDirectory: moveContext?.DestinationDirectory,
-                        CompletionCallback: moveContext?.CompletionCallback),
+                        DestinationDirectory: context.FileOperation?.DestinationDirectory,
+                        CompletionCallback: context.FileOperation?.CompletionCallback,
+                        RecordDragCopyUndo: context.FileOperation?.RecordDragCopyUndo ?? false,
+                        CommandOrigin: context.FileOperation?.Origin ?? FileOperationCommandOrigin.Ordinary),
                     _fileOperationUi);
             case CommandIds.FileRename:
                 if (!browser) return CommandApplicationResult.NotHandled;
@@ -639,6 +785,13 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 return TryStartFileOperation(
                     new FileOperationCommandRequest(FileOperationCommandKind.Delete, context.SelectionSnapshot, PermanentDelete: true),
                     _fileOperationUi);
+            case CommandIds.BrowserCreateShortcut:
+                if (!browser) return CommandApplicationResult.NotHandled;
+                return TryStartFileOperation(
+                    new FileOperationCommandRequest(FileOperationCommandKind.CreateShortcut, context.SelectionSnapshot),
+                    _fileOperationUi);
+            case CommandIds.BrowserShellContextInvoke:
+                return ExecuteBrowserShellContextInvoke(browser && !busy, context.ShellContextInvocation);
             case CommandIds.EditUndo:
                 return ExecuteUnifiedHistory(browser, redo: false);
             case CommandIds.EditRedo:
@@ -672,6 +825,192 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 return Effect(
                     CommandApplicationEffectKind.OpenSettings,
                     intValue: (int)(context.SettingsInitialPage ?? SettingsInitialPage.Display));
+            case CommandIds.AppOpenTransferQueue:
+                return Effect(CommandApplicationEffectKind.OpenTransferQueue,
+                    intValue: context.TransferQueueInitialSection is { } initialSection ? (int)initialSection : -1,
+                    boolValue: context.OpenTransferHistoryDetails,
+                    transferQueueTaskId: context.TransferQueueTaskId);
+            case CommandIds.AppTransferQueueDraftAddBrowserTargets:
+                if (_fileOperations is not { } addBrowserTargetOperations
+                    || context.TransferQueueDraft is not { TaskId: { } addBrowserTaskId } addBrowserContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(addBrowserTargetOperations.AddBrowserSelectionToRegisteredDraft(
+                    addBrowserTaskId,
+                    _fileOperationUi,
+                    context.SelectionSnapshot,
+                    addBrowserContext.DraftGeneration));
+            case CommandIds.AppTransferQueueDraftAddExternalTargets:
+                if (_fileOperations is not { } addExternalTargetOperations
+                    || context.TransferQueueDraft is not { TaskId: { } addExternalTaskId, Paths: { } paths } addExternalContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(addExternalTargetOperations.AddExternalTargetsToRegisteredDraft(
+                    addExternalTaskId,
+                    paths,
+                    _fileOperationUi,
+                    addExternalContext.DraftGeneration));
+            case CommandIds.AppTransferQueueDraftRemoveTargets:
+                if (_fileOperations is not { } removeDraftTargetsOperations
+                    || context.TransferQueueDraft is not { TaskId: { } removeTaskId, Paths: { } removePaths })
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(removeDraftTargetsOperations.RemoveRegisteredDraftTargets(
+                    removeTaskId, removePaths, _fileOperationUi));
+            case CommandIds.AppTransferQueueDraftSetDestination:
+                if (_fileOperations is not { } setDraftDestinationOperations
+                    || context.TransferQueueDraft is not { TaskId: { } destinationTaskId, DestinationDirectory: { } destinationPath })
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(setDraftDestinationOperations.SetRegisteredDraftDestination(
+                    destinationTaskId, destinationPath, _fileOperationUi));
+            case CommandIds.AppTransferQueueDraftRequestDestination:
+                if (_fileOperations is not { } requestDraftDestinationOperations
+                    || context.TransferQueueDraft is not { TaskId: { } requestDestinationTaskId } requestDestinationContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(requestDraftDestinationOperations.RequestRegisteredDraftDestination(
+                    requestDestinationTaskId,
+                    requestDestinationContext.DestinationDirectory,
+                    _fileOperationUi));
+            case CommandIds.AppTransferQueueDraftSetKind:
+                if (_fileOperations is not { } setDraftKindOperations
+                    || context.TransferQueueDraft is not { TaskId: { } kindTaskId, Kind: { } transferKind })
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(setDraftKindOperations.SetRegisteredDraftKind(
+                    kindTaskId, transferKind, _fileOperationUi));
+            case CommandIds.AppDiscardStoppedTransfers:
+                if (_fileOperations is not { } discardStoppedOperations
+                    || context.TransferQueueDraft is not { StoppedAttempts: { Count: > 0 } stopped } discardContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(discardStoppedOperations.DeleteRegisteredDrafts(
+                    discardContext.TaskIds ?? Array.Empty<Guid>(), discardContext.DraftGenerations, _fileOperationUi, stopped));
+            case CommandIds.AppTransferQueueDraftDelete:
+                if (_fileOperations is not { } deleteDraftOperations)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                if (context.TransferQueueDraft is not { } deleteContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                if (deleteContext.TaskIds is { } deleteTaskIds)
+                {
+                    return new CommandApplicationResult(deleteDraftOperations.DeleteRegisteredDrafts(
+                        deleteTaskIds, deleteContext.DraftGenerations, _fileOperationUi));
+                }
+                return deleteContext.TaskId is { } deleteTaskId
+                    ? new CommandApplicationResult(deleteDraftOperations.DeleteRegisteredDraft(deleteTaskId, _fileOperationUi))
+                    : CommandApplicationResult.NotHandled;
+            case CommandIds.AppTransferQueueDraftMove:
+                if (_fileOperations is not { } moveDraftOperations
+                    || context.TransferQueueDraft is not { TaskId: { } moveTaskId } draftMoveContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(moveDraftOperations.MoveRegisteredDraft(
+                    moveTaskId, draftMoveContext.OrderOffset, _fileOperationUi));
+            case CommandIds.AppTransferQueueDraftExecute:
+                if (_fileOperations is not { } executeDraftOperations)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                if (context.TransferQueueDraft is not { } executeContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                if (executeContext.DraftExecutionInputs is { } executionInputs)
+                {
+                    return new CommandApplicationResult(executeDraftOperations.ExecuteRegisteredDrafts(
+                        executeContext.TaskIds
+                            ?? (executeContext.TaskId is { } inputTaskId ? new[] { inputTaskId } : Array.Empty<Guid>()),
+                        _fileOperationUi,
+                        executionInputs));
+                }
+                if (executeContext.TaskId is { } dialogTaskId
+                    && executeContext.DraftGeneration is { } draftGeneration
+                    && executeContext.DestinationDirectory is { } destination)
+                {
+                    return new CommandApplicationResult(executeDraftOperations.ExecuteRegisteredDraftFromDialog(
+                        dialogTaskId, draftGeneration, destination, _fileOperationUi));
+                }
+                return new CommandApplicationResult(executeDraftOperations.ExecuteRegisteredDrafts(executeContext.TaskIds
+                    ?? (executeContext.TaskId is { } executeTaskId ? new[] { executeTaskId } : Array.Empty<Guid>()), _fileOperationUi));
+            case CommandIds.AppTransferQueueDraftExecuteAll:
+                if (_fileOperations is not { } transferQueueOperations
+                    || _fileOperationUi is not { } transferQueueUi)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                Guid[] allRegisteredTaskIds = transferQueueOperations.TransferQueueSnapshot
+                    .Where(task => task.Status == TransferQueueTaskStatus.Registered)
+                    .Select(task => task.Id)
+                    .ToArray();
+                if (!transferQueueUi.TryReadTransferQueueDraftExecutionInputs(
+                        allRegisteredTaskIds,
+                        out IReadOnlyList<TransferQueueDraftExecutionInput> allDraftInputs))
+                {
+                    return new CommandApplicationResult(false);
+                }
+                return new CommandApplicationResult(transferQueueOperations.ExecuteRegisteredDrafts(
+                    null,
+                    transferQueueUi,
+                    allDraftInputs));
+            case CommandIds.AppTransferQueueDraftHold:
+                if (_fileOperations is not { } holdDraftOperations
+                    || context.TransferQueueDraft is not { TaskId: { } holdTaskId } holdContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(holdContext.DraftGeneration is { } holdGeneration
+                    ? holdDraftOperations.HoldRegisteredDraftFromDialog(
+                        holdTaskId, holdGeneration, holdContext.DestinationDirectory, _fileOperationUi)
+                    : holdDraftOperations.HoldRegisteredDraft(holdTaskId, _fileOperationUi));
+            case CommandIds.AppTransferQueueDraftCommit:
+                return context.TransferQueueDraft?.RegistrationInput is { } registrationInput
+                    ? new CommandApplicationResult(_fileOperations?.CommitTransferRegistration(registrationInput, _fileOperationUi) == true)
+                    : CommandApplicationResult.NotHandled;
+            case CommandIds.AppTransferQueueDraftCancelInput:
+                return context.TransferQueueDraft?.RegistrationInput is { } canceledInput
+                    ? new CommandApplicationResult(_fileOperations?.CancelTransferRegistration(canceledInput, _fileOperationUi) == true)
+                    : CommandApplicationResult.NotHandled;
+            case CommandIds.AppTransferQueueDraftEdit:
+                if (_fileOperations is not { } editDraftOperations
+                    || context.TransferQueueDraft is not { TaskId: { } editTaskId } editContext)
+                {
+                    return CommandApplicationResult.NotHandled;
+                }
+                return new CommandApplicationResult(editDraftOperations.OpenRegisteredDraftEditor(
+                    editTaskId,
+                    editContext.DraftGeneration,
+                    editContext.ReturnTarget,
+                    _fileOperationUi));
+            case CommandIds.AppCancelTransferQueueTask:
+                return context.TransferQueueTaskId is { } cancelTaskId
+                    ? Effect(CommandApplicationEffectKind.CancelTransferQueueTask,
+                        transferQueueTaskId: cancelTaskId,
+                        transferQueueAttempt: context.TransferQueueAttempt,
+                        boolValue: context.TransferQueueStopRequiresDecision)
+                    : CommandApplicationResult.NotHandled;
+            case CommandIds.AppAbortTransferQueueTask:
+                return context.TransferQueueTaskId is { } abortTaskId && context.TransferQueueAttempt is { } abortAttempt
+                    ? Effect(CommandApplicationEffectKind.AbortTransferQueueTask,
+                        transferQueueTaskId: abortTaskId, transferQueueAttempt: abortAttempt)
+                    : CommandApplicationResult.NotHandled;
+            case CommandIds.AppRetryTransferQueueTask:
+                return context.TransferQueueTaskId is { } retryTaskId
+                    ? Effect(CommandApplicationEffectKind.RetryTransferQueueTask,
+                        transferQueueTaskId: retryTaskId, transferQueueAttempt: context.TransferQueueAttempt)
+                    : CommandApplicationResult.NotHandled;
             case CommandIds.FileOperationCancel:
                 return ExecuteFileOperationCancel();
             case CommandIds.AppSettingsImport:
@@ -1441,24 +1780,6 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             settingsSaveResult: result);
     }
 
-    private CommandApplicationResult ExecuteBrowserAudioCtrlEnter(bool allowed, string? fullPath)
-    {
-        if (!allowed || string.IsNullOrWhiteSpace(fullPath))
-        {
-            return CommandApplicationResult.NotHandled;
-        }
-
-        ViewerAudioCtrlEnterDecision decision = _viewerWorkflow.ResolveAudioCtrlEnter(fullPath);
-        if (!decision.Handled)
-        {
-            return CommandApplicationResult.NotHandled;
-        }
-        return Effect(
-            CommandApplicationEffectKind.LaunchExternalMediaPlayback,
-            textValue: fullPath,
-            boolValue: decision.UseExternalMediaPlayback);
-    }
-
     private CommandApplicationResult ExecutePreviewLaunch(bool allowed)
     {
         if (!allowed)
@@ -1906,9 +2227,13 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             return CommandApplicationResult.NotHandled;
         }
 
+        if (!string.Equals(request.SourceCategoryId, request.DestinationCategoryId, StringComparison.OrdinalIgnoreCase))
+        {
+            return ExecuteBrowserTabCrossCategoryDrop(request, context);
+        }
+
         if (string.IsNullOrWhiteSpace(request.SourceCategoryId)
             || request.SourceTabId == Guid.Empty
-            || !string.Equals(request.SourceCategoryId, request.DestinationCategoryId, StringComparison.OrdinalIgnoreCase)
             || _browser.Workspace.FindCategorySnapshot(request.SourceCategoryId) is not { } category
             || !TryGetBrowserTabTreeDropTabIds(category.Id, out IReadOnlyList<Guid> tabIds)
             || tabIds.Count(id => id == request.SourceTabId) != 1)
@@ -2050,6 +2375,139 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 ReorderAttempted: true,
                 ReorderApplied: reorderApplied),
             membershipMessage);
+    }
+
+    private CommandApplicationResult ExecuteBrowserTabCrossCategoryDrop(
+        BrowserTabTreeDropCommandContext request,
+        CommandExecutionContext context)
+    {
+        if (string.IsNullOrWhiteSpace(request.SourceCategoryId)
+            || string.IsNullOrWhiteSpace(request.DestinationCategoryId)
+            || request.SourceTabId == Guid.Empty
+            || _browser.Workspace.FindCategorySnapshot(request.SourceCategoryId) is not { } sourceCategory
+            || _browser.Workspace.FindCategorySnapshot(request.DestinationCategoryId) is not { } destinationCategory
+            || string.Equals(sourceCategory.Id, destinationCategory.Id, StringComparison.OrdinalIgnoreCase)
+            || !TryGetBrowserTabTreeDropTabIds(sourceCategory.Id, out IReadOnlyList<Guid> sourceTabIds)
+            || sourceTabIds.Count(id => id == request.SourceTabId) != 1
+            || !TryGetBrowserTabTreeDropTabIds(destinationCategory.Id, out IReadOnlyList<Guid> destinationTabIds)
+            || destinationTabIds.Contains(request.SourceTabId)
+            || CountBrowserTabIdOccurrences(request.SourceTabId) != 1)
+        {
+            return Effect(CommandApplicationEffectKind.NoOp);
+        }
+
+        int maxTabCount = _tabs.MaxTabCount;
+        if (destinationTabIds.Count >= maxTabCount)
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "移動先カテゴリのタブ上限に達しています。");
+        }
+
+        IReadOnlySet<Guid> sourceBlockedTabIds = GetCurrentBrowserTabGroupBlockedTabIds(
+            sourceCategory.Id,
+            context.BrowserTabGroupBlockedTabIds);
+        IReadOnlySet<Guid> destinationBlockedTabIds = GetCurrentBrowserTabGroupBlockedTabIds(
+            destinationCategory.Id,
+            context.BrowserTabGroupBlockedTabIds);
+        if (sourceBlockedTabIds.Contains(request.SourceTabId))
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "検索結果を表示中はタブを別カテゴリへ移動できません。検索を閉じると利用できます。");
+        }
+
+        BrowserTabGroup? sourceGroup = null;
+        if (!TryFindUniqueBrowserTabGroupMembership(sourceCategory.Id, request.SourceTabId, out sourceGroup))
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "移動元タブのグループ所属を確認できません。");
+        }
+
+        BrowserTabGroup? destinationGroup = null;
+        if (request.DestinationGroupId is { } destinationGroupId)
+        {
+            destinationGroup = _persistence.FindBrowserTabGroup(destinationGroupId);
+            if (destinationGroup == null
+                || !string.Equals(destinationGroup.CategoryId, destinationCategory.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "移動先グループが更新されています。");
+            }
+        }
+
+        int destinationIndex;
+        switch (request.Placement)
+        {
+            case BrowserTabTreeDropPlacement.AppendToCategory:
+                if (request.DestinationGroupId.HasValue || request.AnchorTabId.HasValue)
+                {
+                    return Effect(CommandApplicationEffectKind.NoOp);
+                }
+                destinationIndex = destinationTabIds.Count;
+                break;
+            case BrowserTabTreeDropPlacement.AppendToGroup:
+                if (destinationGroup == null || request.AnchorTabId.HasValue)
+                {
+                    return Effect(CommandApplicationEffectKind.NoOp);
+                }
+                Guid? lastGroupMember = FindLastBrowserTabTreeDropAnchor(
+                    destinationCategory.Id,
+                    destinationTabIds,
+                    Guid.Empty,
+                    destinationGroup.Id,
+                    destinationBlockedTabIds);
+                if (lastGroupMember == null)
+                {
+                    return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "移動先グループの順序を確認できません。");
+                }
+                destinationIndex = destinationTabIds.ToList().IndexOf(lastGroupMember.Value) + 1;
+                break;
+            case BrowserTabTreeDropPlacement.Before:
+            case BrowserTabTreeDropPlacement.After:
+                if (request.AnchorTabId is not { } anchorTabId
+                    || anchorTabId == request.SourceTabId
+                    || destinationBlockedTabIds.Contains(anchorTabId)
+                    || destinationTabIds.Count(id => id == anchorTabId) != 1
+                    || !TryFindUniqueBrowserTabGroupMembership(destinationCategory.Id, anchorTabId, out BrowserTabGroup? anchorGroup)
+                    || anchorGroup?.Id != request.DestinationGroupId)
+                {
+                    return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "移動先のタブ位置を確認できません。");
+                }
+                int anchorIndex = destinationTabIds.ToList().IndexOf(anchorTabId);
+                destinationIndex = anchorIndex + (request.Placement == BrowserTabTreeDropPlacement.After ? 1 : 0);
+                break;
+            default:
+                return Effect(CommandApplicationEffectKind.NoOp);
+        }
+
+        CommandApplicationShellState shellState = _shell.CaptureState();
+        BrowserTabCrossCategoryMoveWorkflowResult move = _tabs.MoveTabAcrossCategories(
+            sourceCategory.Id,
+            request.SourceTabId,
+            destinationCategory.Id,
+            destinationIndex,
+            sourceGroup?.Id,
+            destinationGroup?.Id,
+            shellState.CurrentTab,
+            shellState.CurrentPath,
+            shellState.DirectoryLoadOptions,
+            shellState.ColumnCount,
+            shellState.RefreshShellState);
+        if (!move.Applied)
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: move.FailureReason);
+        }
+
+        return Effect(
+            CommandApplicationEffectKind.ApplyBrowserTabCrossCategoryMove,
+            textValue: move.FailureReason,
+            browserTabCrossCategoryMove: move);
+    }
+
+    private int CountBrowserTabIdOccurrences(Guid tabId)
+    {
+        int count = 0;
+        foreach (BrowserTabCategoryDefinition category in _browser.Workspace.CategoryStates)
+        {
+            if (!TryGetBrowserTabTreeDropTabIds(category.Id, out IReadOnlyList<Guid> ids)) continue;
+            count += ids.Count(id => id == tabId);
+        }
+        return count;
     }
 
     private bool IsBrowserTabTreeDropPlacementValid(
@@ -3050,7 +3508,7 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         }
 
         BrowserPathEntryNavigationResult target = _browser.ResolvePathEntry(path);
-        if (target.TargetKind != BrowserPathEntryTargetKind.Directory)
+        if (target.TargetKind is not (BrowserPathEntryTargetKind.Directory or BrowserPathEntryTargetKind.UncServerRoot))
         {
             return Effect(CommandApplicationEffectKind.ApplyLogdisk, pathEntry: target);
         }
@@ -3156,8 +3614,208 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             "現在ディレクトリを再読込しました。",
             state.DirectoryLoadOptions,
             state.ColumnCount,
-            state.RefreshShellState);
+            state.RefreshShellState,
+            forceFreshServerShareEnumeration: true);
         return Effect(CommandApplicationEffectKind.ApplyManualRefresh, manualRefresh: execution);
+    }
+
+    private CommandApplicationResult BeginBrowserIncrementalSearchAtSign(
+        bool allowed,
+        BrowserIncrementalSearchCommandContext? context)
+    {
+        if (!allowed)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        CommandApplicationShellState state = _shell.CaptureState();
+        if (state.IsBusy)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        long tick = context?.InputTick is > 0 ? context.InputTick : Environment.TickCount64;
+        _browser.IncrementalSearch.BeginAtSign(tick);
+        var execution = new BrowserIncrementalSearchExecution(
+            BrowserIncrementalSearchMode.AtSign,
+            BrowserIncrementalSearchAction.AppendCharacter,
+            IsActive: true,
+            Matched: true,
+            IsCycle: false,
+            Buffer: string.Empty,
+            TimeoutMilliseconds: null);
+        return new CommandApplicationResult(
+            true,
+            new CommandApplicationEffect(CommandApplicationEffectKind.BeginNamePrefixJump)
+            {
+                IncrementalSearch = execution
+            });
+    }
+
+    private CommandApplicationResult ToggleBrowserShiftRoutePriority(bool allowed)
+    {
+        if (!allowed || !_browser.TryToggleShiftRoutePriority(out bool searchPriority))
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        return new CommandApplicationResult(
+            true,
+            new CommandApplicationEffect(CommandApplicationEffectKind.ApplyBrowserShiftRoutePriority)
+            {
+                BoolValue = searchPriority
+            });
+    }
+
+    private CommandApplicationResult ExecuteBrowserIncrementalSearch(
+        bool allowed,
+        BrowserIncrementalSearchCommandContext? context)
+    {
+        if (!allowed || context == null)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        if (context.Action == BrowserIncrementalSearchAction.Cancel)
+        {
+            _browser.IncrementalSearch.Reset();
+            var cancelExecution = new BrowserIncrementalSearchExecution(
+                context.Mode,
+                BrowserIncrementalSearchAction.Cancel,
+                IsActive: false,
+                Matched: false,
+                IsCycle: false,
+                Buffer: string.Empty,
+                TimeoutMilliseconds: null);
+            return new CommandApplicationResult(
+                true,
+                new CommandApplicationEffect(CommandApplicationEffectKind.ApplyIncrementalSearch)
+                {
+                    IncrementalSearch = cancelExecution
+                });
+        }
+
+        CommandApplicationShellState state = _shell.CaptureState();
+        if (state.IsBusy)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        long tick = context.InputTick > 0 ? context.InputTick : Environment.TickCount64;
+        if (context.Action == BrowserIncrementalSearchAction.Backspace)
+        {
+            if (context.Mode != BrowserIncrementalSearchMode.AtSign ||
+                !_browser.IncrementalSearch.TryBackspaceAtSign(tick, out BrowserIncrementalSearchQuery backQuery))
+            {
+                return new CommandApplicationResult(
+                    true,
+                    new CommandApplicationEffect(CommandApplicationEffectKind.ApplyIncrementalSearch)
+                    {
+                        IncrementalSearch = new BrowserIncrementalSearchExecution(
+                            BrowserIncrementalSearchMode.AtSign,
+                            BrowserIncrementalSearchAction.Cancel,
+                            IsActive: false,
+                            Matched: false,
+                            IsCycle: false,
+                            Buffer: string.Empty,
+                            TimeoutMilliseconds: null)
+                    });
+            }
+
+            BrowserCursorNavigationExecution? backNav = null;
+            bool backMatched = true;
+            if (!backQuery.IsEmpty)
+            {
+                backMatched = _browser.Directory.TryFindCurrentSnapshotPrefixIndex(
+                    state.CurrentPath,
+                    backQuery.Buffer,
+                    startIndex: 0,
+                    wrap: false,
+                    out int backIndex);
+                if (backMatched)
+                {
+                    backNav = _navigation.ExecuteCursorNavigation(
+                        backIndex,
+                        state.ItemsPerPage,
+                        state.IsBusy,
+                        state.DirectoryLoadOptions,
+                        state.ColumnCount,
+                        state.RefreshShellState);
+                }
+            }
+
+            return new CommandApplicationResult(
+                true,
+                new CommandApplicationEffect(CommandApplicationEffectKind.ApplyIncrementalSearch)
+                {
+                    IncrementalSearch = new BrowserIncrementalSearchExecution(
+                        BrowserIncrementalSearchMode.AtSign,
+                        BrowserIncrementalSearchAction.Backspace,
+                        IsActive: true,
+                        Matched: backMatched,
+                        IsCycle: false,
+                        Buffer: backQuery.Buffer,
+                        TimeoutMilliseconds: backQuery.IsEmpty ? null : (int)BrowserIncrementalSearchSession.AtSignTimeoutMilliseconds,
+                        CursorNavigation: backNav)
+                });
+        }
+
+        if (context.Action != BrowserIncrementalSearchAction.AppendCharacter)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        BrowserIncrementalSearchQuery query;
+        if (context.Mode == BrowserIncrementalSearchMode.AtSign)
+        {
+            if (!_browser.IncrementalSearch.TryAppendAtSign(context.Character, tick, out query))
+            {
+                return CommandApplicationResult.NotHandled;
+            }
+        }
+        else if (context.Mode == BrowserIncrementalSearchMode.ShiftHold)
+        {
+            query = _browser.IncrementalSearch.AppendShiftLetter(context.Character, tick);
+        }
+        else
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        int startIndex = query.IsCycle ? _browser.CursorIndex + 1 : 0;
+        bool matched = _browser.Directory.TryFindCurrentSnapshotPrefixIndex(
+            state.CurrentPath,
+            query.SearchPrefix,
+            startIndex,
+            wrap: query.IsCycle,
+            out int targetIndex);
+        BrowserCursorNavigationExecution? nav = matched
+            ? _navigation.ExecuteCursorNavigation(
+                targetIndex,
+                state.ItemsPerPage,
+                state.IsBusy,
+                state.DirectoryLoadOptions,
+                state.ColumnCount,
+                state.RefreshShellState)
+            : null;
+        int? timeoutMs = context.Mode == BrowserIncrementalSearchMode.AtSign && !query.IsEmpty
+            ? (int)BrowserIncrementalSearchSession.AtSignTimeoutMilliseconds
+            : null;
+
+        return new CommandApplicationResult(
+            true,
+            new CommandApplicationEffect(CommandApplicationEffectKind.ApplyIncrementalSearch)
+            {
+                IncrementalSearch = new BrowserIncrementalSearchExecution(
+                    context.Mode,
+                    BrowserIncrementalSearchAction.AppendCharacter,
+                    IsActive: true,
+                    Matched: matched,
+                    IsCycle: query.IsCycle,
+                    Buffer: query.Buffer,
+                    TimeoutMilliseconds: timeoutMs,
+                    CursorNavigation: nav)
+            });
     }
 
     private CommandApplicationResult ExecuteCursorNavigation(bool allowed, bool top)
@@ -3230,7 +3888,8 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         BrowserSelectionMarkExecution? markExecution = null;
         if (path != null)
         {
-            bool adding = context.RequestedMarkedState ?? !_browser.Selection.Contains(path);
+            bool isRegisteredMark = _browser.Selection.Contains(path) || _tabs.ActiveTabHasPendingOfflineMark(path);
+            bool adding = context.RequestedMarkedState ?? !isRegisteredMark;
             if (adding &&
                 context.SkipMissingTargetWhenAdding &&
                 !File.Exists(path) &&
@@ -3803,6 +4462,22 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         }
 
         CommandApplicationShellState state = _shell.CaptureState();
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_browser.CurrentPath, out string serverRoot))
+        {
+            string? candidatePath = selectionSnapshot is { Count: 1 }
+                ? selectionSnapshot.FirstPath
+                : state.CurrentItemPath;
+            if (_browser.TryResolveCurrentServerShareTarget(serverRoot, candidatePath, out UncServerShareEntry share))
+            {
+                return ExecuteDirectoryCommandNavigation(
+                    _browser.CreateNavigationRequest(share.FullPath),
+                    state,
+                    clearPreview: true);
+            }
+
+            return Effect(CommandApplicationEffectKind.NoOp);
+        }
+
         BrowserOpenSelection selection = BrowserOpenSelectionResolver.Resolve(
             selectionSnapshot,
             state.CurrentItemName,
@@ -3833,14 +4508,6 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
 
         string selectedPath = selection.Paths[0];
         ViewerEnterDecision decision = _viewerWorkflow.ResolveEnter(selectedPath);
-        if (decision.UseExternalMediaPlayback)
-        {
-            return Effect(
-                CommandApplicationEffectKind.LaunchExternalMediaPlayback,
-                textValue: selectedPath,
-                boolValue: decision.IsAudio);
-        }
-
         if (decision.OpenRequest is not { } openRequest)
         {
             return CommandApplicationResult.NotHandled;
@@ -3848,6 +4515,9 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
 
         return openRequest.Route switch
         {
+            ViewerOpenRoute.DefaultOpen => Effect(
+                CommandApplicationEffectKind.ApplyDefaultOpen,
+                textValue: openRequest.FullPath),
             ViewerOpenRoute.ExecuteTarget => Effect(
                 CommandApplicationEffectKind.ConfirmExecuteTarget,
                 textValue: openRequest.FullPath),
@@ -3856,6 +4526,9 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 CommandApplicationEffectKind.OpenMediaViewer,
                 intValue: (int)openRequest.ViewerKind,
                 textValue: openRequest.FullPath),
+            ViewerOpenRoute.MediaPlayback => Effect(
+                CommandApplicationEffectKind.ApplyViewerOpenRequest,
+                viewerOpenRequest: openRequest),
             ViewerOpenRoute.InternalViewer => ExecuteInternalViewerLaunch(openRequest.ViewerKind),
             _ => CommandApplicationResult.NotHandled
         };
@@ -4009,7 +4682,15 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         ViewerOpenRequest? request = _viewerWorkflow.CreatePlaybackLockedOpenRequest(selection.Paths[0]);
         return request is { } openRequest
             ? Effect(CommandApplicationEffectKind.ApplyViewerOpenRequest, viewerOpenRequest: openRequest)
-            : Effect(CommandApplicationEffectKind.NoOp, messageValue: "再生モードで開ける画像または動画を選択してください。");
+            : Effect(CommandApplicationEffectKind.NoOp, messageValue: "再生モードで開ける音楽・MIDI・画像または動画を選択してください。");
+    }
+
+    private static CommandApplicationResult ExecuteBrowserPlaylistAdd(
+        bool allowed, BrowserPlaylistAddCommandContext? request)
+    {
+        if (!allowed || request is not { Selection.Count: > 0 }) return CommandApplicationResult.NotHandled;
+        return Effect(CommandApplicationEffectKind.AppendBrowserSelectionToMidPlayerPlaylist,
+            selection: request.Selection, boolValue: request.IncludeSubfolders);
     }
 
     private CommandApplicationResult ExecuteToggleMediaViewerPresentationMode(CommandExecutionContext context)
@@ -4862,6 +5543,226 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
             : CommandApplicationResult.NotHandled;
     }
 
+    private static string? ResolveCommandApplicationPresentationText(string? sourceText)
+    {
+        if (string.IsNullOrWhiteSpace(sourceText))
+        {
+            return null;
+        }
+
+        string? key = sourceText switch
+        {
+            "UNCサーバールートではこの操作を実行できません。" => "commandapplication.effect.unc_server_root_operation_unavailable",
+            "外部Diffはちょうど 2 件選択時のみ使えます。" => "commandapplication.effect.external_diff_requires_two_items",
+            "7-Zip File Manager が見つかりません。" => "commandapplication.effect.seven_zip_missing",
+            "エクスポートするスナップショットがありません。" => "commandapplication.effect.workspace_no_snapshots_to_export",
+            "Viewer内検索に失敗しました。" => "commandapplication.effect.viewer_search_failed",
+            "対象のBrowserタブが見つかりません。" => "commandapplication.effect.browser_tab_target_missing",
+            "Browserモードではありません。" => "commandapplication.effect.shell_browser_mode_required",
+            "ファイル操作中のため利用できません。" => "commandapplication.effect.shell_menu_blocked_busy",
+            "読み取り専用タブのため利用できません。" => "commandapplication.effect.shell_menu_blocked_read_only",
+            "UNCサーバールートでは利用できません。" => "commandapplication.effect.shell_menu_blocked_unc_root",
+            "対象項目がありません。" => "commandapplication.effect.shell_menu_no_items",
+            "対象項目が見つかりません。" => "commandapplication.effect.shell_menu_items_missing",
+            "親フォルダを持たない項目は対象外です。" => "commandapplication.effect.shell_menu_parent_folder_required",
+            "異なるフォルダの項目を一括処理できません。" => "commandapplication.effect.shell_menu_same_parent_required",
+            "元に戻せる操作がありません。" => "commandapplication.effect.undo_unavailable",
+            "やり直せる操作がありません。" => "commandapplication.effect.redo_unavailable",
+            "検索結果を表示中はタブをグループへ移動できません。検索を閉じると利用できます。" => "commandapplication.effect.browser_group_blocked_during_search",
+            "タブをグループから外しました。" => "commandapplication.effect.browser_group_removed",
+            "タブをグループへ移動しました。" => "commandapplication.effect.browser_group_moved",
+            "移動先カテゴリのタブ上限に達しています。" => "commandapplication.effect.browser_category_tab_limit_reached",
+            "検索結果を表示中はタブを別カテゴリへ移動できません。検索を閉じると利用できます。" => "commandapplication.effect.browser_category_move_blocked_during_search",
+            "移動元タブのグループ所属を確認できません。" => "commandapplication.effect.browser_group_membership_unknown",
+            "移動先グループが更新されています。" => "commandapplication.effect.browser_group_target_updated",
+            "移動先グループの順序を確認できません。" => "commandapplication.effect.browser_group_order_unknown",
+            "移動先のタブ位置を確認できません。" => "commandapplication.effect.browser_tab_position_unknown",
+            "空でないグループ名を入力してください。" => "commandapplication.effect.browser_group_name_required",
+            "同じカテゴリのタブグループを選択してください。" => "commandapplication.effect.browser_same_category_group_required",
+            "既定カテゴリは削除できません。" => "commandapplication.effect.browser_default_category_delete_blocked",
+            "タブ操作の履歴を同期できませんでした。" => "commandapplication.effect.browser_tab_history_sync_failed",
+            "画面状態が変化したため、Windows拡張メニューの実行を取り消しました。" => "commandapplication.effect.shell_menu_cancelled_state_changed",
+            "Windows拡張メニューを実行できません。" => "commandapplication.effect.shell_menu_unavailable",
+            "再生モードで開ける画像または動画を選択してください。" => "commandapplication.effect.playback_selection_required",
+            "固定タブのルートが見つかりません。通常のルートへ移動します。" => "commandapplication.effect.browser_locked_root_missing",
+            "対象フォルダが見つかりません。" => "commandapplication.effect.browser_directory_missing",
+            "Workspace スナップショットの保存先を初期化できません。" => "commandapplication.effect.workspace_storage_unavailable",
+            "スナップショット名を入力してください。" => "commandapplication.effect.workspace_name_required",
+            "スナップショットを削除できませんでした。" => "commandapplication.effect.workspace_delete_failed",
+            "中断処理中です。完了までお待ちください。" => "commandapplication.effect.file_operation_cancel_in_progress",
+            "処理中のためこの操作は実行できません。" => "commandapplication.effect.file_operation_busy",
+            "処理中のためこの操作は実行できません。 Esc で中断できます。" => "commandapplication.effect.file_operation_busy_cancellable",
+            "ファイル操作中はマークを変更できません。" => "commandapplication.effect.mark_slot_clipboard_import_busy",
+            "0件の演算結果は現在タブへ適用できません。" => "commandapplication.effect.mark_slot_set_result_empty",
+            "選択範囲をコピーしました。" => "commandapplication.effect.selection_copied",
+            "タブ順を入れ替えました。" => "commandapplication.effect.browser_tab_order_changed",
+            "カテゴリ順を入れ替えました。" => "commandapplication.effect.browser_category_order_changed",
+            "グループ所属の変更結果を確認できませんでした。タブ順は変更していません。" => "commandapplication.effect.browser_group_drop_membership_unconfirmed",
+            "グループ所属を変更しましたが、タブ順の変更を完了できませんでした。" => "commandapplication.effect.browser_group_drop_reorder_failed",
+            "タブを別カテゴリへ移動しました。" => "commandapplication.effect.browser_cross_category_move_completed",
+            "移動元または移動先のカテゴリが見つかりません。" => "commandapplication.effect.browser_cross_category_move_categories_missing",
+            "移動対象タブが更新されています。" => "commandapplication.effect.browser_cross_category_move_tab_updated",
+            "移動後に表示するタブを準備できませんでした。" => "commandapplication.effect.browser_cross_category_move_fallback_unavailable",
+            "タブは移動しましたが、表示先の切替を完了できませんでした。" => "commandapplication.effect.browser_cross_category_move_switch_failed",
+            "タブは移動しましたが、表示先の状態を切り替えられませんでした。" => "commandapplication.effect.browser_cross_category_move_state_failed",
+            "タブのグループ所属が更新されています。" => "commandapplication.effect.browser_cross_category_group_membership_updated",
+            "タブグループの状態を確認できません。" => "commandapplication.effect.browser_cross_category_group_state_unknown",
+            "タブのグループ所属を移動できません。" => "commandapplication.effect.browser_cross_category_group_membership_move_failed",
+            _ => null
+        };
+        if (key is not null)
+        {
+            return UiText.Get(key);
+        }
+
+        if (TryGetDelimitedValue(sourceText, "タブグループを作成しました: ", string.Empty, out string groupCreatedName))
+        {
+            return UiText.Format("commandapplication.effect.browser_group_created", groupCreatedName);
+        }
+        if (TryGetDelimitedValue(sourceText, "タブグループ名を変更しました: ", string.Empty, out string groupRenamedName))
+        {
+            return UiText.Format("commandapplication.effect.browser_group_renamed", groupRenamedName);
+        }
+        if (TryGetDelimitedValue(sourceText, "カテゴリを削除しました: ", " 件", out string categoryDeletedCount) &&
+            int.TryParse(categoryDeletedCount, out int deletedCount))
+        {
+            return UiText.Format("commandapplication.effect.browser_category_deleted", deletedCount);
+        }
+        const string categoryMarkClearPrefix = "カテゴリ '";
+        const string categoryMarkClearMiddle = "' のマークをすべて解除しました (";
+        const string markClearSuffix = "件)。";
+        if (sourceText.StartsWith(categoryMarkClearPrefix, StringComparison.Ordinal) &&
+            sourceText.EndsWith(markClearSuffix, StringComparison.Ordinal))
+        {
+            int middleIndex = sourceText.IndexOf(categoryMarkClearMiddle, categoryMarkClearPrefix.Length, StringComparison.Ordinal);
+            if (middleIndex >= 0 && int.TryParse(sourceText.Substring(middleIndex + categoryMarkClearMiddle.Length, sourceText.Length - middleIndex - categoryMarkClearMiddle.Length - markClearSuffix.Length), out int categoryClearedCount))
+            {
+                string categoryId = sourceText.Substring(categoryMarkClearPrefix.Length, middleIndex - categoryMarkClearPrefix.Length);
+                return UiText.Format("commandapplication.effect.browser_marks_cleared_category", categoryId, categoryClearedCount);
+            }
+        }
+        if (TryGetDelimitedValue(sourceText, "現在タブのマークをすべて解除しました (", markClearSuffix, out string currentTabClearedCount) &&
+            int.TryParse(currentTabClearedCount, out int currentTabCount))
+        {
+            return UiText.Format("commandapplication.effect.browser_marks_cleared_current_tab", currentTabCount);
+        }
+        if (TryGetDelimitedValue(sourceText, "Workspace 全域の全マークを解除しました (", markClearSuffix, out string workspaceClearedCount) &&
+            int.TryParse(workspaceClearedCount, out int workspaceCount))
+        {
+            return UiText.Format("commandapplication.effect.browser_marks_cleared_workspace", workspaceCount);
+        }
+        if (TryGetDelimitedValue(sourceText, "マークスロット ", " をエクスポートしました", out string exportedSlot) &&
+            int.TryParse(exportedSlot, out int slotNumber))
+        {
+            return UiText.Format("commandapplication.effect.mark_slot_exported", slotNumber);
+        }
+        if (TryGetDelimitedValue(sourceText, "全マークスロットをエクスポートしました (", "スロット)", out string exportedSlotCount) &&
+            int.TryParse(exportedSlotCount, out int allExportedSlotCount))
+        {
+            return UiText.Format("commandapplication.effect.mark_slots_exported", allExportedSlotCount);
+        }
+        if (TryGetDelimitedValue(sourceText, "全マークスロットをインポートしました (", "スロット置換)", out string importedSlotCount) &&
+            int.TryParse(importedSlotCount, out int allImportedSlotCount))
+        {
+            return UiText.Format("commandapplication.effect.mark_slots_imported", allImportedSlotCount);
+        }
+        if (TryGetDelimitedValue(sourceText, "Workspace スナップショットを保存しました: ", string.Empty, out string savedSnapshotName))
+        {
+            return UiText.Format("commandapplication.effect.workspace_saved", savedSnapshotName);
+        }
+        if (TryGetDelimitedValue(sourceText, "Workspace スナップショットを復元しました: ", string.Empty, out string restoredSnapshotName))
+        {
+            return UiText.Format("commandapplication.effect.workspace_restored", restoredSnapshotName);
+        }
+        if (TryGetDelimitedValue(sourceText, "Workspace スナップショット名を変更しました: ", string.Empty, out string renamedSnapshotName))
+        {
+            return UiText.Format("commandapplication.effect.workspace_renamed", renamedSnapshotName);
+        }
+        if (TryGetDelimitedValue(sourceText, "Workspace スナップショットを削除しました: ", string.Empty, out string deletedSnapshotName))
+        {
+            return UiText.Format("commandapplication.effect.workspace_deleted", deletedSnapshotName);
+        }
+        string workspaceRestoreFailurePrefix = "Workspace スナップショットの復元に失敗しました。" + Environment.NewLine;
+        if (sourceText.StartsWith(workspaceRestoreFailurePrefix, StringComparison.Ordinal))
+        {
+            string errorText = sourceText.Substring(workspaceRestoreFailurePrefix.Length);
+            if (string.Equals(errorText, "原因を特定できないエラーが発生しました。", StringComparison.Ordinal))
+            {
+                errorText = UiText.Get("commandapplication.effect.workspace_error_unknown");
+            }
+            return UiText.Format("commandapplication.effect.workspace_restore_failed", errorText);
+        }
+        if (TryGetDelimitedValue(sourceText, "スナップショットをエクスポートしました: ", string.Empty, out string exportedSnapshotFileName))
+        {
+            return UiText.Format("commandapplication.effect.workspace_exported", exportedSnapshotFileName);
+        }
+        if (TryGetDelimitedValue(sourceText, "スナップショットをインポートしました: ", string.Empty, out string importedSnapshotName))
+        {
+            return UiText.Format("commandapplication.effect.workspace_imported", importedSnapshotName);
+        }
+        if (TryGetDelimitedValue(sourceText, "全 ", " 件のスナップショットを一括エクスポートしました。", out string exportedSnapshotCount) &&
+            int.TryParse(exportedSnapshotCount, out int totalExportedSnapshotCount))
+        {
+            return UiText.Format("commandapplication.effect.workspace_exported_all", totalExportedSnapshotCount);
+        }
+        if (TryGetDelimitedValue(sourceText, "Drive ", ": を利用できません。", out string unavailableDrive) && unavailableDrive.Length == 1)
+        {
+            return UiText.Format("commandapplication.effect.drive_unavailable", unavailableDrive);
+        }
+        const string importAllSnapshotSuffix = " 件のスナップショットを一括インポートしました。";
+        int importAllSnapshotCountEnd = sourceText.IndexOf(importAllSnapshotSuffix, StringComparison.Ordinal);
+        if (importAllSnapshotCountEnd > 0 &&
+            importAllSnapshotCountEnd + importAllSnapshotSuffix.Length == sourceText.Length &&
+            int.TryParse(sourceText.Substring(0, importAllSnapshotCountEnd), out int totalImportedSnapshotCount))
+        {
+            return UiText.Format("commandapplication.effect.workspace_imported_all", totalImportedSnapshotCount);
+        }
+
+        const string cancelRequestSuffix = "の中断を要求しました。完了までお待ちください。";
+        if (sourceText.EndsWith(cancelRequestSuffix, StringComparison.Ordinal))
+        {
+            string operationLabel = sourceText[..^cancelRequestSuffix.Length];
+            string? localizedOperation = operationLabel switch
+            {
+                "コピー" => UiText.Get("commandapplication.effect.file_operation_copy"),
+                "移動" => UiText.Get("commandapplication.effect.file_operation_move"),
+                "貼り付け" => UiText.Get("commandapplication.effect.file_operation_paste"),
+                "削除" => UiText.Get("commandapplication.effect.file_operation_delete"),
+                "リネーム" => UiText.Get("commandapplication.effect.file_operation_rename"),
+                "復元" => UiText.Get("commandapplication.effect.file_operation_restore"),
+                "処理" => UiText.Get("commandapplication.effect.file_operation_label_default"),
+                _ => null
+            };
+            if (localizedOperation is not null)
+            {
+                return UiText.Format("commandapplication.effect.file_operation_cancel_requested", localizedOperation);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryGetDelimitedValue(string sourceText, string prefix, string suffix, out string value)
+    {
+        value = string.Empty;
+        if (!sourceText.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int valueStart = prefix.Length;
+        int valueEnd = suffix.Length == 0
+            ? sourceText.Length
+            : sourceText.IndexOf(suffix, valueStart, StringComparison.Ordinal);
+        if (valueEnd < valueStart || (suffix.Length > 0 && valueEnd + suffix.Length != sourceText.Length))
+        {
+            return false;
+        }
+
+        value = sourceText.Substring(valueStart, valueEnd - valueStart);
+        return true;
+    }
+
     private static CommandApplicationResult Effect(
         CommandApplicationEffectKind kind,
         int intValue = 0,
@@ -4928,8 +5829,14 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
         ArchiveTextPreviewExecution? archiveTextPreview = null,
         BrowserDragOutPreparation? browserDragOutPreparation = null,
         BrowserTabTreeDropExecution? browserTabTreeDrop = null,
+        BrowserTabCrossCategoryMoveWorkflowResult? browserTabCrossCategoryMove = null,
         ViewerSearchResultOrigin? viewerSearchOrigin = null,
-        long longValue = 0)
+        long longValue = 0,
+        Guid? transferQueueTaskId = null,
+        int? transferQueueAttempt = null,
+        ShellContextInvocationCommandContext? shellContextInvocation = null,
+        string? presentationTextValue = null,
+        string? presentationMessageValue = null)
     {
         return new CommandApplicationResult(
             true,
@@ -5001,8 +5908,51 @@ internal sealed class CommandApplicationCoordinator : ICommandApplicationExecuti
                 ArchiveTextPreview = archiveTextPreview,
                 BrowserDragOutPreparation = browserDragOutPreparation,
                 BrowserTabTreeDrop = browserTabTreeDrop,
-                LongValue = longValue
+                BrowserTabCrossCategoryMove = browserTabCrossCategoryMove,
+                LongValue = longValue,
+                TransferQueueTaskId = transferQueueTaskId,
+                TransferQueueAttempt = transferQueueAttempt,
+                ShellContextInvocation = shellContextInvocation,
+                PresentationTextValue = presentationTextValue ??
+                    ResolveCommandApplicationPresentationText(textValue) ??
+                    ResolveCommandApplicationPresentationText(markSlotAction?.Message) ??
+                    ResolveCommandApplicationPresentationText(markSlotClipboardAction?.Message),
+                PresentationMessageValue = presentationMessageValue ?? ResolveCommandApplicationPresentationText(messageValue)
             });
+    }
+
+    private CommandApplicationResult ExecuteBrowserShellContextInvoke(
+        bool allowed,
+        ShellContextInvocationCommandContext? invocation)
+    {
+        if (!allowed || invocation == null)
+        {
+            return CommandApplicationResult.NotHandled;
+        }
+
+        CommandApplicationShellState state = _shell.CaptureState();
+        long currentGeneration = _refresh?.DirectoryNavigationGeneration ?? 0;
+        if (state.CurrentTab.Id != invocation.CapturedTabId ||
+            !string.Equals(_browser.Workspace.ActiveCategoryId, invocation.CapturedCategoryId, StringComparison.OrdinalIgnoreCase) ||
+            !QuickAccessService.PathsEqual(state.CurrentPath, invocation.CapturedPath) ||
+            currentGeneration != invocation.CapturedNavigationGeneration)
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: "画面状態が変化したため、Windows拡張メニューの実行を取り消しました。");
+        }
+
+        ShellContextAdmissionResult admission = ShellContextAdmissionPolicy.Evaluate(
+            state.IsBrowserMode,
+            state.IsBusy,
+            state.IsReadOnlyBrowserTab,
+            state.CurrentPath,
+            invocation.IsBlankTarget,
+            invocation.SelectionSnapshot);
+        if (!admission.Allowed)
+        {
+            return Effect(CommandApplicationEffectKind.ShowMessage, textValue: admission.DisabledReason ?? "Windows拡張メニューを実行できません。");
+        }
+
+        return Effect(CommandApplicationEffectKind.InvokeShellContextMenu, shellContextInvocation: invocation);
     }
 
     private bool TryResolveTabTarget(CommandExecutionContext context, out int tabIndex)
@@ -5108,6 +6058,8 @@ internal enum CommandApplicationEffectKind
     ApplyManualRefresh,
     ApplyCursorNavigation,
     BeginNamePrefixJump,
+    ApplyIncrementalSearch,
+    ApplyBrowserShiftRoutePriority,
     ApplyBulkMarks,
     ApplyTabCreation,
     ApplyTabCreationBatch,
@@ -5120,8 +6072,8 @@ internal enum CommandApplicationEffectKind
     ApplyTabLayout,
     ApplyBrowserTabGroupMutation,
     ApplyBrowserTabTreeDrop,
+    ApplyBrowserTabCrossCategoryMove,
     ViewerCommandCompleted,
-    LaunchExternalMediaPlayback,
     ConfirmExecuteTarget,
     OpenMediaViewer,
     OpenArchiveFallback,
@@ -5176,6 +6128,7 @@ internal enum CommandApplicationEffectKind
     ApplyTextViewerLargeSearchResult,
     ApplyTextViewerNavigation,
     ApplyViewerOpenRequest,
+    AppendBrowserSelectionToMidPlayerPlaylist,
     SettingsTransferCompleted,
     SettingsSaveCompleted,
     CloseApplication,
@@ -5204,11 +6157,99 @@ internal enum CommandApplicationEffectKind
     OpenNewInstance,
     OpenControlPanel,
     OpenSettings,
+    OpenTransferQueue,
     ApplyBrowserToolbarVisibility,
     OpenCommandLauncher,
     ShowCommandList,
     OpenManagedTrash,
-    FileOperationCancellationRequested
+    FileOperationCancellationRequested,
+    CancelTransferQueueTask,
+    AbortTransferQueueTask,
+    RetryTransferQueueTask,
+    InvokeShellContextMenu
+}
+
+internal readonly record struct ShellContextAdmissionResult(
+    bool Allowed,
+    string? DisabledReason,
+    IReadOnlyList<string> ValidatedPaths);
+
+internal static class ShellContextAdmissionPolicy
+{
+    public static ShellContextAdmissionResult Evaluate(
+        bool isBrowserMode,
+        bool isBusy,
+        bool isReadOnly,
+        string? currentPath,
+        bool isBlankTarget,
+        SelectionResult? selection)
+    {
+        if (!isBrowserMode)
+        {
+            return new ShellContextAdmissionResult(false, "Browserモードではありません。", Array.Empty<string>());
+        }
+
+        if (isBusy)
+        {
+            return new ShellContextAdmissionResult(false, "ファイル操作中のため利用できません。", Array.Empty<string>());
+        }
+
+        if (isReadOnly)
+        {
+            return new ShellContextAdmissionResult(false, "読み取り専用タブのため利用できません。", Array.Empty<string>());
+        }
+
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out _))
+        {
+            return new ShellContextAdmissionResult(false, "UNCサーバールートでは利用できません。", Array.Empty<string>());
+        }
+
+        if (isBlankTarget)
+        {
+            if (string.IsNullOrWhiteSpace(currentPath) || !Directory.Exists(currentPath))
+            {
+                return new ShellContextAdmissionResult(false, "対象フォルダが見つかりません。", Array.Empty<string>());
+            }
+
+            return new ShellContextAdmissionResult(true, null, [currentPath]);
+        }
+
+        if (selection is not { Count: > 0 })
+        {
+            return new ShellContextAdmissionResult(false, "対象項目がありません。", Array.Empty<string>());
+        }
+
+        var validated = new List<string>(selection.FullPaths.Count);
+        string? commonParent = null;
+        foreach (string rawPath in selection.FullPaths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath) ||
+                (!File.Exists(rawPath) && !Directory.Exists(rawPath)))
+            {
+                return new ShellContextAdmissionResult(false, "対象項目が見つかりません。", Array.Empty<string>());
+            }
+
+            string trimmed = rawPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? parent = Path.GetDirectoryName(trimmed);
+            if (string.IsNullOrWhiteSpace(parent))
+            {
+                return new ShellContextAdmissionResult(false, "親フォルダを持たない項目は対象外です。", Array.Empty<string>());
+            }
+
+            if (commonParent == null)
+            {
+                commonParent = parent;
+            }
+            else if (!string.Equals(commonParent, parent, StringComparison.OrdinalIgnoreCase))
+            {
+                return new ShellContextAdmissionResult(false, "異なるフォルダの項目を一括処理できません。", Array.Empty<string>());
+            }
+
+            validated.Add(rawPath);
+        }
+
+        return new ShellContextAdmissionResult(true, null, validated);
+    }
 }
 
 internal abstract record CommandApplicationInteractionRequest;
@@ -5471,14 +6512,31 @@ internal sealed record CommandApplicationEffect(
     UnifiedSearchResultActivationExecution? UnifiedSearchResultActivation = null,
     ArchiveListNavigationExecution? ArchiveListNavigation = null)
 {
+    public string? PresentationTextValue { get; init; }
+    public string? PresentationMessageValue { get; init; }
     public long LongValue { get; init; }
+    public Guid? TransferQueueTaskId { get; init; }
+    public int? TransferQueueAttempt { get; init; }
     public UnifiedSearchResultsFilterCommandContext? UnifiedSearchResultsFilter { get; init; }
     public UnifiedSearchHitEditorExecution? UnifiedSearchHitEditor { get; init; }
     public ArchiveTextPreviewExecution? ArchiveTextPreview { get; init; }
     public BrowserDragOutPreparation? BrowserDragOutPreparation { get; init; }
     public BrowserTabTreeDropExecution? BrowserTabTreeDrop { get; init; }
+    public BrowserTabCrossCategoryMoveWorkflowResult? BrowserTabCrossCategoryMove { get; init; }
     public ViewerSearchResultOrigin? ViewerSearchOrigin { get; init; }
+    public BrowserIncrementalSearchExecution? IncrementalSearch { get; init; }
+    public ShellContextInvocationCommandContext? ShellContextInvocation { get; init; }
 }
+
+internal sealed record BrowserIncrementalSearchExecution(
+    BrowserIncrementalSearchMode Mode,
+    BrowserIncrementalSearchAction Action,
+    bool IsActive,
+    bool Matched,
+    bool IsCycle,
+    string Buffer,
+    int? TimeoutMilliseconds,
+    BrowserCursorNavigationExecution? CursorNavigation = null);
 
 internal sealed record ViewerSearchResultOrigin(
     LargeFilePreviewState State, int ViewerRequestId, int SearchRequestId, CancellationToken Token);

@@ -1,0 +1,46 @@
+Third-party notices — MidFD framework-dependent ZIP
+
+This file covers the NuGet package libraries listed in MidFD.deps.json for the Standard framework-dependent ZIP. The list is not the self-contained deployment package list; self-contained .NET runtime packs are not included in this FDD package. The application's existing LICENSE and the existing ripgrep notice remain separate and unchanged.
+
+ExCSS 4.2.3
+License: MIT. The ExCSS 4.2.3 NuGet nuspec identifies Tyler Brinks in its authors field.
+License text: licenses/third-party/excss/4.2.3/LICENSE.txt (verbatim from the v4.2.3 source tag).
+The upstream text contains the literal copyright placeholder "[year] [fullname]". It is preserved as published; neither a copyright year nor holder is inferred from package authorship.
+Project: https://github.com/TylerBrinks/ExCSS
+
+Microsoft.Data.Sqlite 9.0.2 and Microsoft.Data.Sqlite.Core 9.0.2
+License: MIT. Copyright © Microsoft Corporation. All rights reserved.
+License text: licenses/third-party/mit/LICENSE.txt
+Project: https://github.com/dotnet/efcore
+
+NAudio 3.3.0, NAudio.Core 3.3.0, NAudio.Midi 3.3.0, NAudio.Sampler 3.3.0, NAudio.SoundFile 3.3.0, NAudio.Wasapi 3.3.0, and NAudio.WinMM 3.3.0
+License: MIT. Copyright 2008-2026 Mark Heath.
+License text: licenses/third-party/naudio/3.3.0/LICENSE
+Project: https://github.com/naudio/NAudio
+
+SourceGear.sqlite3 3.50.4.2
+The FDD payload includes e_sqlite3.dll, which identifies as SQLite 3.50.4 by its runtime version and source ID. SQLite deliverable code is Public Domain. The package's NuGet nuspec does not declare a license expression; the version-specific binary evidence and upstream references are recorded in licenses/third-party/sourcegear.sqlite3/3.50.4.2/PUBLIC-DOMAIN.txt.
+License basis: licenses/third-party/sourcegear.sqlite3/3.50.4.2/PUBLIC-DOMAIN.txt
+
+SQLitePCLRaw.bundle_e_sqlite3 3.0.2, SQLitePCLRaw.config.e_sqlite3 3.0.2, SQLitePCLRaw.core 3.0.2, and SQLitePCLRaw.provider.e_sqlite3 3.0.2
+License: Apache-2.0. Copyright 2014-2025 SourceGear, LLC.
+License text: licenses/third-party/apache-2.0/LICENSE.txt
+Project: https://github.com/ericsink/SQLitePCL.raw
+
+Svg 3.4.7
+License: Microsoft Public License (MS-PL). Copyright © vvvv.org.
+License text: licenses/third-party/svg/3.4.7/LICENSE.txt
+Project: https://github.com/svg-net/SVG
+
+System.Numerics.Tensors 9.0.0
+License: MIT. Copyright © Microsoft Corporation. All rights reserved.
+The package-provided LICENSE.TXT and THIRD-PARTY-NOTICES.TXT are included at licenses/third-party/system.numerics.tensors/9.0.0/.
+Project: https://github.com/dotnet/runtime
+
+TagLibSharp 2.3.0
+License: GNU Lesser General Public License, version 2.1 only (LGPL-2.1-only). Copyright (c) 2006-2007 Brian Nickel; Copyright (c) 2009-2020 Other contributors.
+The exact-version COPYING and source provision instructions are at licenses/third-party/taglibsharp/2.3.0/.
+The matching corresponding source archive (repacked from upstream, omitting only src/TaglibSharp.Tests/samples/ and src/TaglibSharp.Tests/raw-samples/ test media) is included at licenses/third-party/taglibsharp/2.3.0/TaglibSharp-2.3.0.0.zip. Tag: TaglibSharp-2.3.0.0; commit: b5ae84f2e84087bf160bb0471420200dd2b5d809; size: 1410765 bytes; SHA-256: C3E2D6A8867AED567EE9142B18EBB423502906973BDD1170F9AA5D4E6CEC4541.
+Project and source archive: https://github.com/mono/taglib-sharp/tree/TaglibSharp-2.3.0.0
+
+The corresponding package IDs, versions, SPDX identifiers, license paths, and provenance are machine-readable in licenses/third-party/manifest.json.

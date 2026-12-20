@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using MidFD.Configuration;
 using MidFD.Models;
 
 namespace MidFD.Services;
@@ -42,6 +43,23 @@ public static class BrowserItemDataFactory
             LastWriteTime: directory.LastWriteTime);
     }
 
+    public static BrowserItemData CreateNetworkShare(string shareName, string fullPath, bool showDirectoryMarker)
+    {
+        return new BrowserItemData(
+            DisplayName: shareName,
+            FullPath: fullPath,
+            IsDirectory: true,
+            IsParent: false,
+            TypeText: showDirectoryMarker ? "<DIR>" : string.Empty,
+            SizeText: string.Empty,
+            DateText: string.Empty,
+            AttributesText: string.Empty,
+            Attributes: 0,
+            Length: 0,
+            LastWriteTime: default,
+            IsNetworkShare: true);
+    }
+
     public static BrowserItemData CreateFile(FileInfo file, string? dateFormat, string? sizeFormat)
     {
         return new BrowserItemData(
@@ -60,6 +78,11 @@ public static class BrowserItemDataFactory
 
     public static string FormatDisplayDate(DateTime dateTime, string? dateFormat)
     {
+        if (string.Equals(dateFormat, AppearanceSettings.SystemDefaultDateFormat, StringComparison.Ordinal))
+        {
+            return dateTime.ToString(CultureInfo.CurrentCulture);
+        }
+
         string format = dateFormat switch
         {
             "yyyy/MM/dd HH:mm:ss" => "yyyy/MM/dd HH:mm:ss",
@@ -67,14 +90,14 @@ public static class BrowserItemDataFactory
             _ => "yyyy-MM-dd HH:mm"
         };
 
-        return dateTime.ToString(format);
+        return dateTime.ToString(format, CultureInfo.CurrentCulture);
     }
 
     public static string FormatDisplaySize(long length, string? sizeFormat)
     {
         return sizeFormat switch
         {
-            "Bytes" => $"{length.ToString("#,0", CultureInfo.InvariantCulture)} B",
+            "Bytes" => $"{length.ToString("#,0", CultureInfo.CurrentCulture)} B",
             "KB/MB" => FormatCompactSize(length),
             _ => FileOperationService.FormatSize(length)
         };
@@ -86,10 +109,10 @@ public static class BrowserItemDataFactory
         const double mb = kb * 1024d;
         const double gb = mb * 1024d;
 
-        if (length >= gb) return $"{length / gb:0.0} GB";
-        if (length >= mb) return $"{length / mb:0.0} MB";
-        if (length >= kb) return $"{length / kb:0.0} KB";
-        return $"{length:#,0} B";
+        if (length >= gb) return string.Format(CultureInfo.CurrentCulture, "{0:0.0} GB", length / gb);
+        if (length >= mb) return string.Format(CultureInfo.CurrentCulture, "{0:0.0} MB", length / mb);
+        if (length >= kb) return string.Format(CultureInfo.CurrentCulture, "{0:0.0} KB", length / kb);
+        return string.Format(CultureInfo.CurrentCulture, "{0:#,0} B", length);
     }
 
     private static string FormatAttributes(FileAttributes attributes)

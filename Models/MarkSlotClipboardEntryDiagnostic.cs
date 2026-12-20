@@ -8,10 +8,19 @@ public enum MarkSlotClipboardEntryDiagnosticKind
     Duplicate,
     SyntaxInvalid,
     OutsideRepository,
-    Ambiguous
+    Ambiguous,
+    ResultNotFound,
+    ResultFenceUnclosed,
+    ChangeSectionNotFound,
+    MalformedChangeSection,
+    NoFilesListed,
+    RepositoryRootUnavailable,
+    CountMismatch
 }
 
 public sealed record MarkSlotClipboardEntryDiagnostic(
     string RawEntry,
     MarkSlotClipboardEntryDiagnosticKind Kind,
-    string? CandidatePath = null);
+    string? CandidatePath = null,
+    int? LineNumber = null,
+    string? Message = null);

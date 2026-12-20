@@ -6,7 +6,8 @@ public enum FileOperationItemProgressKind
     Move,
     Delete,
     Restore,
-    Other
+    Other,
+    Pack
 }
 
 public sealed record FileOperationItemProgressState(
@@ -14,4 +15,9 @@ public sealed record FileOperationItemProgressState(
     int CurrentItems,
     int TotalItems,
     bool IsIndeterminate,
-    bool IsActive);
+    bool IsActive,
+    string CurrentFileName = "",
+    string? OperationDisplayName = null)
+{
+    public PackProgress? PackProgress { get; init; }
+}

@@ -289,15 +289,17 @@ internal sealed class ViewerPreviewApplicationCoordinator
 
             case PreviewKind.Markdown:
                 await DelayOpenAsync(path, token).ConfigureAwait(true);
-                string markdown = await _contentCoordinator.LoadMarkdownAsync(
+                TextPreviewContent markdownContent = await _contentCoordinator.LoadTextAsync(
                     path,
                     PreviewService.LargeTextThresholdBytes,
+                    ui.GetTextPreviewEncodingOverride(),
                     token).ConfigureAwait(true);
+                string markdown = markdownContent.Text;
                 if (ui.IsLatestRequest(requestId, path, token) && ui.IsViewerMode)
                 {
                     _state.CurrentKind = PreviewKind.Markdown;
                     _state.MarkdownSource = markdown;
-                    _state.DetectedEncodingLabel = "Markdown";
+                    _state.DetectedEncodingLabel = markdownContent.EncodingLabel;
                     ui.ApplyMarkdownPreview(
                         markdown,
                         path,
@@ -329,11 +331,12 @@ internal sealed class ViewerPreviewApplicationCoordinator
                 DelimitedTextTable table = await _contentCoordinator.LoadDelimitedAsync(
                     path,
                     PreviewService.LargeTextThresholdBytes,
+                    ui.GetTextPreviewEncodingOverride(),
                     token).ConfigureAwait(true);
                 if (ui.IsLatestRequest(requestId, path, token) && ui.IsViewerMode)
                 {
                     _state.CurrentKind = PreviewKind.CsvTsv;
-                    _state.DetectedEncodingLabel = "CSV/TSV";
+                    _state.DetectedEncodingLabel = table.EncodingLabel;
                     ui.ApplyDelimitedPreview(table);
                     SetDisplayedPreview(path, PreviewKind.CsvTsv);
                     ui.ApplyViewerChromeState();
@@ -395,8 +398,8 @@ internal sealed class ViewerPreviewApplicationCoordinator
         await DelayOpenAsync(path, token).ConfigureAwait(true);
         TextPreviewProbeResult detected = probe
             ?? await Task.Run(() => PreviewService.ProbeTextPreview(path), token).ConfigureAwait(true);
-        state.DetectedEncoding = detected.Encoding;
-        state.DetectedEncodingLabel = detected.EncodingLabel;
+        TextPreviewEncodingOverride encodingOverride = ui.GetTextPreviewEncodingOverride();
+        (state.DetectedEncoding, state.DetectedEncodingLabel) = ResolveLargeTextEncoding(detected, encodingOverride);
         state.HasBom = detected.HasBom;
         state.IsBinaryLike = detected.IsBinaryLike;
         state.IsLongLineDetected = detected.HasLongLine;
@@ -431,6 +434,33 @@ internal sealed class ViewerPreviewApplicationCoordinator
         {
             await ui.ApplyLargeTextInitialDisplayAsync(state, requestId, token).ConfigureAwait(true);
         }
+    }
+
+    private static (System.Text.Encoding Encoding, string Label) ResolveLargeTextEncoding(
+        TextPreviewProbeResult detected,
+        TextPreviewEncodingOverride encodingOverride)
+    {
+        if (encodingOverride == TextPreviewEncodingOverride.Auto)
+        {
+            return (detected.Encoding, TextPreviewContentService.GetAutoEncodingLabel(detected));
+        }
+
+        if (encodingOverride == TextPreviewEncodingOverride.Utf8) return (new System.Text.UTF8Encoding(false, false), "UTF-8 (manual)");
+        if (encodingOverride == TextPreviewEncodingOverride.Utf16Le) return (new System.Text.UnicodeEncoding(false, false, false), "UTF-16 LE (manual)");
+        if (encodingOverride == TextPreviewEncodingOverride.Utf16Be) return (new System.Text.UnicodeEncoding(true, false, false), "UTF-16 BE (manual)");
+
+        int codePage = encodingOverride switch
+        {
+            TextPreviewEncodingOverride.ShiftJis => TextEncodingCatalog.Cp932,
+            TextPreviewEncodingOverride.Windows1252 => TextEncodingCatalog.Windows1252,
+            TextPreviewEncodingOverride.Windows1251 => TextEncodingCatalog.Windows1251,
+            TextPreviewEncodingOverride.Gbk => TextEncodingCatalog.Gbk,
+            TextPreviewEncodingOverride.Gb18030 => TextEncodingCatalog.Gb18030,
+            TextPreviewEncodingOverride.Big5 => TextEncodingCatalog.Big5,
+            TextPreviewEncodingOverride.Cp949 => TextEncodingCatalog.Cp949,
+            _ => throw new ArgumentOutOfRangeException(nameof(encodingOverride))
+        };
+        return (TextEncodingCatalog.GetCodePage(codePage, strict: false), $"{TextEncodingCatalog.DisplayName(codePage)} (manual)");
     }
 
     private Task DelayOpenAsync(string path, CancellationToken token)

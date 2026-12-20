@@ -23,38 +23,88 @@ public sealed class SqliteWorkspaceStateStore : IWorkspaceStateStore
 
     public WorkspaceState? Load()
     {
-        if (!File.Exists(_dbPath)) return null;
-        using var read = WorkspaceReadConnection.Open(_dbPath);
-        SqliteConnection connection = read.Connection;
-        // All tables/meta belong to one committed WAL snapshot, including concurrent saves.
-        using SqliteTransaction transaction = connection.BeginTransaction(deferred: true);
-
-        string? activeCategoryId = ReadMeta(connection, "active_category_id");
-        string? savedAtValue = ReadMeta(connection, "saved_at_utc");
-        DateTime savedAtUtc = DateTime.TryParse(savedAtValue, out DateTime parsedSavedAt)
-            ? parsedSavedAt.ToUniversalTime()
-            : DateTime.MinValue;
-
-        List<BrowserTabRestoreCategoryState> categories = LoadCategories(connection);
-        if (categories.Count == 0)
+        WorkspaceStateLoadResult result = LoadWithStatus();
+        if (result.Status == WorkspaceStateLoadStatus.Failed)
         {
-            return null;
+            if (result.Error is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(result.Error).Throw();
+            }
+
+            throw new IOException(result.FailureReason ?? "Workspace state load failed.");
         }
 
-        var snapshot = new BrowserTabRestoreSnapshot
-        {
-            ActiveCategoryId = string.IsNullOrWhiteSpace(activeCategoryId)
-                ? BrowserTabSettings.DefaultCategoryId
-                : activeCategoryId
-        };
-        snapshot.Categories.AddRange(categories);
-        snapshot.UserTabGroups = LoadUserTabGroups(connection);
+        return result.State;
+    }
 
-        return new WorkspaceState
+    public WorkspaceStateLoadResult LoadWithStatus()
+    {
+        try
         {
-            RestoreSnapshot = snapshot,
-            SavedAtUtc = savedAtUtc
-        };
+            FileAttributes attributes;
+            try
+            {
+                attributes = File.GetAttributes(_dbPath);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return WorkspaceStateLoadResult.NotFound();
+            }
+
+            if ((attributes & FileAttributes.Directory) != 0)
+            {
+                return WorkspaceStateLoadResult.Failed(reason: $"Workspace DB path points to a directory: {_dbPath}");
+            }
+
+            using var read = WorkspaceReadConnection.Open(_dbPath);
+            SqliteConnection connection = read.Connection;
+            // All tables/meta belong to one committed WAL snapshot, including concurrent saves.
+            using SqliteTransaction transaction = connection.BeginTransaction(deferred: true);
+
+            if (CheckWorkspaceSchemaBeforeLoad(connection, transaction) is { } schemaResult)
+            {
+                return schemaResult;
+            }
+
+            string? schemaVersion = ReadMeta(connection, "schema_version");
+            if (!string.IsNullOrWhiteSpace(schemaVersion)
+                && !string.Equals(schemaVersion, SchemaVersion, StringComparison.Ordinal))
+            {
+                return WorkspaceStateLoadResult.Failed(
+                    reason: $"Unsupported workspace schema version: {schemaVersion}");
+            }
+
+            string? activeCategoryId = ReadMeta(connection, "active_category_id");
+            string? savedAtValue = ReadMeta(connection, "saved_at_utc");
+            DateTime savedAtUtc = DateTime.TryParse(savedAtValue, out DateTime parsedSavedAt)
+                ? parsedSavedAt.ToUniversalTime()
+                : DateTime.MinValue;
+
+            List<BrowserTabRestoreCategoryState> categories = LoadCategories(connection);
+            if (categories.Count == 0)
+            {
+                return WorkspaceStateLoadResult.NotFound();
+            }
+
+            var snapshot = new BrowserTabRestoreSnapshot
+            {
+                ActiveCategoryId = string.IsNullOrWhiteSpace(activeCategoryId)
+                    ? BrowserTabSettings.DefaultCategoryId
+                    : activeCategoryId
+            };
+            snapshot.Categories.AddRange(categories);
+            snapshot.UserTabGroups = LoadUserTabGroups(connection);
+
+            return WorkspaceStateLoadResult.Loaded(new WorkspaceState
+            {
+                RestoreSnapshot = snapshot,
+                SavedAtUtc = savedAtUtc
+            });
+        }
+        catch (Exception ex)
+        {
+            return WorkspaceStateLoadResult.Failed(ex);
+        }
     }
 
     public void Save(WorkspaceState state)
@@ -391,6 +441,54 @@ public sealed class SqliteWorkspaceStateStore : IWorkspaceStateStore
             command.Parameters.AddWithValue("$marked_order", markOrder++);
             command.ExecuteNonQuery();
         }
+    }
+
+    private static readonly string[] RequiredWorkspaceTables =
+    [
+        "workspace_meta",
+        "workspace_categories",
+        "workspace_tabs",
+        "workspace_marks"
+    ];
+
+    private static WorkspaceStateLoadResult? CheckWorkspaceSchemaBeforeLoad(
+        SqliteConnection connection,
+        SqliteTransaction transaction)
+    {
+        var userTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';";
+            using SqliteDataReader reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    userTables.Add(reader.GetString(0));
+                }
+            }
+        }
+
+        if (userTables.Count == 0)
+        {
+            return WorkspaceStateLoadResult.NotFound();
+        }
+
+        List<string> missingTables = RequiredWorkspaceTables
+            .Where(table => !userTables.Contains(table))
+            .ToList();
+        if (missingTables.Count > 0)
+        {
+            bool hasAnyWorkspaceTable = userTables.Any(table =>
+                table.StartsWith("workspace_", StringComparison.OrdinalIgnoreCase));
+            string reason = hasAnyWorkspaceTable
+                ? $"Workspace database is missing required tables: {string.Join(", ", missingTables)}"
+                : "SQLite database does not contain MidFD workspace tables.";
+            return WorkspaceStateLoadResult.Failed(reason: reason);
+        }
+
+        return null;
     }
 
     private static string? ReadMeta(SqliteConnection connection, string key)

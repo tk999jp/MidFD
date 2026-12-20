@@ -16,7 +16,7 @@ public sealed class ImageQuantizationDialog : Form
 
     public ImageQuantizationDialog()
     {
-        Text = "減色";
+        Text = UiText.Get("dialog.image_quantization.title");
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
@@ -35,9 +35,16 @@ public sealed class ImageQuantizationDialog : Form
         int top = 22;
         int rowH = 42;
 
-        Controls.Add(new Label { Text = "色数:", Left = labelX, Top = top + 4, Width = 90 });
+        Controls.Add(new Label { Text = UiText.Get("dialog.image_quantization.color_count"), Left = labelX, Top = top + 4, Width = 90 });
         _colorCountCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-        _colorCountCombo.Items.AddRange(new object[] { "65536色", "256色", "16色", "2色", "色数指定" });
+        _colorCountCombo.Items.AddRange(new object[]
+        {
+            UiText.Format("dialog.image_quantization.color_count_fixed", 65536),
+            UiText.Format("dialog.image_quantization.color_count_fixed", 256),
+            UiText.Format("dialog.image_quantization.color_count_fixed", 16),
+            UiText.Format("dialog.image_quantization.color_count_fixed", 2),
+            UiText.Get("dialog.image_quantization.color_count_custom")
+        });
         _colorCountCombo.SelectedIndex = 1;
         _colorCountCombo.Left = inputX;
         _colorCountCombo.Top = top;
@@ -54,14 +61,14 @@ public sealed class ImageQuantizationDialog : Form
         Controls.Add(_customColorCount);
         top += rowH;
 
-        Controls.Add(new Label { Text = "ディザ:", Left = labelX, Top = top + 4, Width = 90 });
+        Controls.Add(new Label { Text = UiText.Get("dialog.image_quantization.dither"), Left = labelX, Top = top + 4, Width = 90 });
         _ditherCombo.DropDownStyle = ComboBoxStyle.DropDownList;
         _ditherCombo.Items.AddRange(new object[]
         {
-            "なし",
-            "自然",
-            "階調優先",
-            "レトロ"
+            UiText.Get("dialog.image_quantization.dither_none"),
+            UiText.Get("dialog.image_quantization.dither_natural"),
+            UiText.Get("dialog.image_quantization.dither_tone_priority"),
+            UiText.Get("dialog.image_quantization.dither_retro")
         });
         _ditherCombo.SelectedIndex = 0;
         _ditherCombo.Left = inputX;
@@ -78,9 +85,15 @@ public sealed class ImageQuantizationDialog : Form
         Controls.Add(_ditherHint);
         top += rowH + 18;
 
-        Controls.Add(new Label { Text = "色の統合:", Left = labelX, Top = top + 4, Width = 90 });
+        Controls.Add(new Label { Text = UiText.Get("dialog.image_quantization.merge"), Left = labelX, Top = top + 4, Width = 90 });
         _mergeCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-        _mergeCombo.Items.AddRange(new object[] { "なし", "弱", "中", "強" });
+        _mergeCombo.Items.AddRange(new object[]
+        {
+            UiText.Get("dialog.image_quantization.merge_none"),
+            UiText.Get("dialog.image_quantization.merge_weak"),
+            UiText.Get("dialog.image_quantization.merge_medium"),
+            UiText.Get("dialog.image_quantization.merge_strong")
+        });
         _mergeCombo.SelectedIndex = 0;
         _mergeCombo.Left = inputX;
         _mergeCombo.Top = top;
@@ -89,7 +102,7 @@ public sealed class ImageQuantizationDialog : Form
 
         var runButton = new Button
         {
-            Text = "実行",
+            Text = UiText.Get("dialog.image_quantization.run"),
             DialogResult = DialogResult.OK,
             Left = ClientSize.Width - 188,
             Top = ClientSize.Height - 48,
@@ -101,7 +114,7 @@ public sealed class ImageQuantizationDialog : Form
 
         var cancelButton = new Button
         {
-            Text = "Cancel",
+            Text = UiText.Get("dialog.image_quantization.cancel"),
             DialogResult = DialogResult.Cancel,
             Left = ClientSize.Width - 98,
             Top = ClientSize.Height - 48,
@@ -136,10 +149,10 @@ public sealed class ImageQuantizationDialog : Form
     {
         _ditherHint.Text = _ditherCombo.SelectedIndex switch
         {
-            1 => "自然: 粒を控えめに散らします。イラスト向き。",
-            2 => "階調優先: 写真やグラデーション向き。階調を高品質に保持します。",
-            3 => "レトロ (Bayer): 古いPC風の網点パターンで表現します。",
-            _ => "なし: ディザを行わず最も近い色へ置換します。256色ではこちらを推奨。"
+            1 => UiText.Get("dialog.image_quantization.dither_hint_natural"),
+            2 => UiText.Get("dialog.image_quantization.dither_hint_tone_priority"),
+            3 => UiText.Get("dialog.image_quantization.dither_hint_retro"),
+            _ => UiText.Get("dialog.image_quantization.dither_hint_none")
         };
     }
 
@@ -178,6 +191,6 @@ public sealed class ImageQuantizationDialog : Form
             Dither = useRgb565 ? QuantizationDitherMode.None : dither,
             MergeLevel = useRgb565 ? QuantizationMergeLevel.None : merge
         };
-        ResultLabel = useRgb565 ? "65536色" : $"{Math.Clamp(colorCount, 2, 256)}色";
+        ResultLabel = UiText.Format("dialog.image_quantization.result_color_count", useRgb565 ? 65536 : Math.Clamp(colorCount, 2, 256));
     }
 }

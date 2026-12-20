@@ -8,7 +8,7 @@ internal sealed class VideoBackendSelector
 
     internal VideoBackendSelector(IVideoCodecProbe? codecProbe = null, IVideoBackendCapabilityProbe? capabilityProbe = null)
     {
-        _codecProbe = codecProbe ?? FullVideoPlaybackExtensionLoader.CreateCodecProbe();
+        _codecProbe = codecProbe;
         _ = capabilityProbe;
     }
 
@@ -20,10 +20,6 @@ internal sealed class VideoBackendSelector
     {
         string mode = VideoPlaybackBackendKind.Normalize(requestedMode);
         cancel.ThrowIfCancellationRequested();
-        if (!FullVideoPlaybackExtensionLoader.IsAvailable)
-            return Task.FromResult(VideoBackendSelection.MediaFoundationOnly(mode));
-        return Task.FromResult(mode == VideoPlaybackBackendKind.Auto
-            ? VideoBackendSelection.DirectAutoLibVlc()
-            : VideoBackendSelection.Manual(mode));
+        return Task.FromResult(VideoBackendSelection.MediaFoundationOnly(mode));
     }
 }

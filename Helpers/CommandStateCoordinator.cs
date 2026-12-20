@@ -38,7 +38,9 @@ internal sealed class CommandStateCoordinator
         string FilterPattern = "",
         bool FilterDetailActive = false,
         bool CanUndo = false,
-        bool CanRedo = false);
+        bool CanRedo = false,
+        bool CanQueueTransfers = false,
+        bool TransferQueueActive = false);
 
     internal readonly record struct CommandHintState(
         bool CanShowOverlay,
@@ -56,7 +58,9 @@ internal sealed class CommandStateCoordinator
         string filterPattern = "",
         bool filterDetailActive = false,
         bool canUndo = false,
-        bool canRedo = false)
+        bool canRedo = false,
+        bool canQueueTransfers = false,
+        bool transferQueueActive = false)
     {
         bool hasSelection = selectionCount > 0;
         bool hasExactlyTwoSelection = selectionCount == 2;
@@ -80,7 +84,9 @@ internal sealed class CommandStateCoordinator
             FilterPattern: filterPattern ?? string.Empty,
             FilterDetailActive: filterDetailActive,
             CanUndo: canUndo,
-            CanRedo: canRedo);
+            CanRedo: canRedo,
+            CanQueueTransfers: canQueueTransfers,
+            TransferQueueActive: transferQueueActive);
     }
 
     internal bool UsesBrowserFunctionBar(CommandUiSnapshot snapshot)
@@ -90,8 +96,14 @@ internal sealed class CommandStateCoordinator
 
     internal bool IsCommandEnabled(string commandId, CommandUiSnapshot snapshot)
     {
-        if (!snapshot.IsBrowserMode) return false;
-        if (!CommandBusyPolicy.CanExecute(CommandBusyPolicy.GetBehavior(commandId), !snapshot.IsIdle)) return false;
+        if (!snapshot.IsBrowserMode && commandId != CommandIds.AppOpenTransferQueue
+            && !commandId.StartsWith("app.transfer_queue.draft.", System.StringComparison.OrdinalIgnoreCase)) return false;
+        if (!CommandBusyPolicy.CanExecute(
+                commandId,
+                CommandBusyPolicy.GetBehavior(commandId),
+                !snapshot.IsIdle,
+                snapshot.CanQueueTransfers,
+                snapshot.TransferQueueActive)) return false;
 
         switch (commandId)
         {
@@ -114,6 +126,7 @@ internal sealed class CommandStateCoordinator
             case CommandIds.FileRename:
             case CommandIds.FileCopy:
             case CommandIds.FileMove:
+            case CommandIds.FileCopyRegister:
             case CommandIds.FileDelete:
             case CommandIds.FileDeletePermanent:
                 case CommandIds.BrowserCopyFullPath:

@@ -1,5 +1,8 @@
-using MidFD.Models;
+using System.Drawing;
+using System.Text.RegularExpressions;
 using MidFD.Helpers;
+using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -10,13 +13,22 @@ public enum PackExistingArchiveAction
     Cancel
 }
 
+public enum PackIndividualTargetMode
+{
+    FoldersOnly,
+    FoldersAndFiles,
+    FilesOnly
+}
+
+public sealed record PackDialogSubmission(
+    PackRequest Request,
+    PackIndividualTargetMode IndividualTargetMode);
+
 public sealed class PackDialog : Form
 {
     private const string CustomSplitValue = "__custom__";
-
     private static PackArchiveFormat _lastFormat = PackArchiveFormat.Zip;
     private static PackCompressionLevel _lastCompressionLevel = PackCompressionLevel.Normal;
-    private static string? _lastOutputDirectory;
 
     private readonly TextBox _outputDirectoryTextBox;
     private readonly TextBox _outputFileNameTextBox;
@@ -24,13 +36,29 @@ public sealed class PackDialog : Form
     private readonly ComboBox _compressionComboBox;
     private readonly ComboBox _splitComboBox;
     private readonly TextBox _customSplitTextBox;
+    private readonly ListBox _targetListBox;
     private readonly Label _targetSummaryLabel;
-    private readonly CheckBox _packEachFolderIndividuallyCheckBox;
+    private readonly TextBox _outputPreviewTextBox;
+    private readonly Label _hintLabel;
+    private readonly string _baseHintText;
+    private readonly Label _outputFileNameLabel;
+    private readonly Label _outputExtensionLabel;
+    private readonly RadioButton _packTogetherRadio;
+    private readonly RadioButton _packIndividuallyRadio;
+    private readonly RadioButton _includeFilesRadio;
+    private readonly RadioButton _foldersOnlyRadio;
+    private readonly RadioButton _filesOnlyRadio;
+    private readonly FlowLayoutPanel _individualTargetsPanel;
     private readonly string _initialDirectory;
+    private readonly QuickAccessStore? _quickAccessStore;
+    private readonly IReadOnlyList<string>? _targetPaths;
     private readonly Func<IWin32Window, string, PackExistingArchiveAction>? _confirmExistingArchiveOverwrite;
-    private bool _updatingOutputExtension;
+    private readonly bool _supportsAdvancedOptions;
+    private readonly bool _hasMixedIndividualTargetTypes;
+    private readonly PackIndividualTargetMode _defaultIndividualTargetMode;
 
     public PackRequest? Result { get; private set; }
+    public PackDialogSubmission? Submission { get; private set; }
 
     public PackDialog(
         string initialDirectory,
@@ -40,290 +68,488 @@ public sealed class PackDialog : Form
         bool defaultPackEachFolderIndividually,
         IReadOnlyList<PackArchiveFormat> availableFormats,
         string hintText,
-        Func<IWin32Window, string, PackExistingArchiveAction>? confirmExistingArchiveOverwrite = null)
+        Func<IWin32Window, string, PackExistingArchiveAction>? confirmExistingArchiveOverwrite = null,
+        QuickAccessStore? quickAccessStore = null,
+        IReadOnlyList<string>? targetPaths = null,
+        bool supportsAdvancedOptions = true)
     {
         _initialDirectory = initialDirectory;
+        _quickAccessStore = quickAccessStore;
+        _targetPaths = targetPaths;
         _confirmExistingArchiveOverwrite = confirmExistingArchiveOverwrite;
-        string initialOutputDirectory = initialDirectory;
-        string initialFileName = BuildInitialFileName(defaultArchiveName);
+        _supportsAdvancedOptions = supportsAdvancedOptions;
+        _baseHintText = hintText;
+        (bool hasFiles, bool hasFolders) = ClassifyTargets(_targetPaths);
+        _hasMixedIndividualTargetTypes = hasFiles && hasFolders;
+        _defaultIndividualTargetMode = hasFolders && !hasFiles
+            ? PackIndividualTargetMode.FoldersOnly
+            : hasFiles && !hasFolders
+                ? PackIndividualTargetMode.FilesOnly
+                : PackIndividualTargetMode.FoldersAndFiles;
 
-        Text = "Pack";
-        ClientSize = new Size(604, 386);
-        FormBorderStyle = FormBorderStyle.FixedDialog;
+        Text = UiText.Get("dialog.pack.title");
+        ClientSize = new Size(900, 660);
+        MinimumSize = new Size(720, 620);
+        FormBorderStyle = FormBorderStyle.Sizable;
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
-        MaximizeBox = false;
+        MaximizeBox = true;
         AutoScaleMode = AutoScaleMode.Font;
 
-        int sideMargin = 16;
-        int currentTop = 16;
-        int labelToControlGap = 24;
-        int rowGap = 36;
+        string initialOutputDirectory = initialDirectory;
 
-        var targetSummaryTitleLabel = new Label
+        var root = new TableLayoutPanel
         {
-            Left = sideMargin,
-            Top = currentTop,
-            Width = 56,
-            Text = "対象:"
+            Name = "PackDialogRoot",
+            Dock = DockStyle.Fill,
+            Padding = new Padding(12),
+            ColumnCount = 1,
+            RowCount = 5
         };
-        string displaySummary = targetSummary ?? string.Empty;
-        if (displaySummary.StartsWith("対象:"))
-        {
-            displaySummary = displaySummary.Substring(3).TrimStart();
-        }
-        else if (displaySummary.StartsWith("対象："))
-        {
-            displaySummary = displaySummary.Substring(3).TrimStart();
-        }
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, Math.Max(52, Font.Height + 28)));
+        Controls.Add(root);
 
+        var targetGroup = new GroupBox
+        {
+            Text = UiText.Get("dialog.pack.targets"),
+            Dock = DockStyle.Fill,
+            TabIndex = 0,
+            Padding = new Padding(10)
+        };
+        var targetLayout = new TableLayoutPanel
+        {
+            Name = "PackTargetLayout",
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        targetLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        targetLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        targetLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        string normalizedSummary = NormalizeTargetSummary(targetSummary);
         _targetSummaryLabel = new Label
         {
-            Left = sideMargin + 56,
-            Top = currentTop,
-            Width = 532,
+            Name = "TargetSummaryLabel",
+            Dock = DockStyle.Fill,
             AutoEllipsis = true,
-            Text = string.IsNullOrWhiteSpace(displaySummary) ? "不明" : displaySummary
+            TextAlign = ContentAlignment.MiddleLeft,
+            Text = normalizedSummary
         };
-        currentTop += 24;
-
-        var outputDirectoryLabel = new Label
+        _targetListBox = new ListBox
         {
-            Left = sideMargin,
-            Top = currentTop,
-            Width = 160,
-            Text = "出力先フォルダ(&D):"
+            Name = "TargetPathsListBox",
+            Dock = DockStyle.Fill,
+            HorizontalScrollbar = true,
+            IntegralHeight = false,
+            SelectionMode = SelectionMode.None,
+            TabStop = false,
+            MinimumSize = new Size(0, Math.Max(Font.Height, 1) * 3 + SystemInformation.BorderSize.Height * 2 + 4)
         };
-
-        _outputDirectoryTextBox = new TextBox
+        if (_targetPaths is { Count: > 0 })
         {
-            Left = sideMargin,
-            Top = currentTop + labelToControlGap,
-            Width = 322,
-            Text = initialOutputDirectory,
-            TabIndex = 0
-        };
-
-        var browseFolderButton = new Button
-        {
-            Left = 346,
-            Top = currentTop + labelToControlGap - 2,
-            Width = 118,
-            Height = 28,
-            Text = "フォルダを選ぶ...",
-            TabStop = false
-        };
-        browseFolderButton.Click += (_, _) => BrowseOutputDirectory();
-
-        var browseTreeButton = new Button
-        {
-            Left = 470,
-            Top = currentTop + labelToControlGap - 2,
-            Width = 118,
-            Height = 28,
-            Text = "ツリーから選択...",
-            TabStop = false
-        };
-        browseTreeButton.Click += (_, _) => BrowseOutputDirectoryFromTree();
-
-        currentTop += rowGap + outputDirectoryLabel.Height;
-
-        var outputFileNameLabel = new Label
-        {
-            Left = sideMargin,
-            Top = currentTop,
-            Width = 160,
-            Text = "archive ファイル名(&N):"
-        };
-
-        _outputFileNameTextBox = new TextBox
-        {
-            Left = sideMargin,
-            Top = currentTop + labelToControlGap,
-            Width = 572,
-            Text = initialFileName,
-            TabIndex = 1
-        };
-
-        currentTop += rowGap + outputFileNameLabel.Height + 12;
-
-        var formatLabel = new Label
-        {
-            Left = sideMargin,
-            Top = currentTop,
-            Width = 120,
-            Text = "形式(&F):"
-        };
-
-        int comboTop = currentTop + 24;
-
-        _formatComboBox = new ComboBox
-        {
-            Left = sideMargin,
-            Top = comboTop,
-            Width = 150,
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            TabIndex = 2
-        };
-        foreach (var format in availableFormats)
-        {
-            string label = format.ToString().ToLowerInvariant();
-            if (format == PackArchiveFormat.SevenZip) label = "7z";
-            _formatComboBox.Items.Add(new ComboItem<PackArchiveFormat>(label, format));
-        }
-
-        int selectedIndex = 0;
-        for (int i = 0; i < _formatComboBox.Items.Count; i++)
-        {
-            if (_formatComboBox.Items[i] is ComboItem<PackArchiveFormat> item && item.Value == _lastFormat)
+            string[] normalizedPaths = _targetPaths.Select(Path.GetFullPath).ToArray();
+            string? commonParent = GetCommonParentDirectory(normalizedPaths);
+            bool duplicateNames = normalizedPaths
+                .Select(Path.GetFileName)
+                .GroupBy(static name => name, StringComparer.OrdinalIgnoreCase)
+                .Any(static group => group.Count() > 1);
+            if (commonParent is not null)
             {
-                selectedIndex = i;
-                break;
+                _targetSummaryLabel.Text = UiText.Format("dialog.pack.target_summary_common_parent", normalizedPaths.Length, commonParent);
+                foreach (string path in normalizedPaths)
+                {
+                    _targetListBox.Items.Add(duplicateNames ? path : Path.GetFileName(path));
+                }
+            }
+            else
+            {
+                _targetSummaryLabel.Text = UiText.Format("dialog.pack.target_summary", normalizedPaths.Length, normalizedSummary);
+                foreach (string path in normalizedPaths)
+                {
+                    _targetListBox.Items.Add(path);
+                }
             }
         }
-        _formatComboBox.SelectedIndex = selectedIndex;
-        _formatComboBox.SelectedIndexChanged += (_, _) => SyncOutputExtension();
-        SyncOutputExtension();
-
-        var compressionLabel = new Label
+        else if (!string.IsNullOrWhiteSpace(normalizedSummary))
         {
-            Left = 188,
-            Top = currentTop,
-            Width = 160,
-            Text = "圧縮率(&C):"
-        };
-
-        _compressionComboBox = new ComboBox
+            _targetListBox.Items.Add(normalizedSummary);
+        }
+        else
         {
-            Left = 188,
-            Top = comboTop,
-            Width = 160,
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            TabIndex = 3
+            _targetSummaryLabel.Text = UiText.Get("dialog.pack.target_info_missing");
+        }
+        targetLayout.Controls.Add(_targetSummaryLabel, 0, 0);
+        targetLayout.Controls.Add(_targetListBox, 0, 1);
+        targetGroup.MinimumSize = new Size(
+            0,
+            _targetListBox.MinimumSize.Height
+                + Math.Max(_targetSummaryLabel.Font.Height, 18)
+                + targetLayout.Margin.Vertical
+                + targetGroup.Padding.Vertical
+                + targetGroup.Font.Height
+                + SystemInformation.BorderSize.Height * 2);
+        targetGroup.Controls.Add(targetLayout);
+        root.Controls.Add(targetGroup, 0, 0);
+
+        var outputGroup = new GroupBox
+        {
+            Name = "PackOutputGroup",
+            Text = UiText.Get("dialog.pack.output_group"),
+            Dock = DockStyle.Fill,
+            TabIndex = 0,
+            Padding = new Padding(10)
         };
-        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>("store", PackCompressionLevel.Store));
-        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>("fast", PackCompressionLevel.Fast));
-        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>("normal", PackCompressionLevel.Normal));
-        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>("maximum", PackCompressionLevel.Maximum));
-        _compressionComboBox.SelectedIndex = _lastCompressionLevel switch
+        var outputLayout = new TableLayoutPanel
+        {
+            Name = "PackOutputLayout",
+            Dock = DockStyle.Fill,
+            ColumnCount = 4,
+            RowCount = 6
+        };
+        outputLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        outputLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108));
+        outputLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
+        outputLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+        outputLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        outputLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        outputLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        outputLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        outputLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        outputLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var directoryLabel = new Label
+        {
+            Text = UiText.Get("dialog.pack.output_directory"),
+            AutoSize = true,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        outputLayout.Controls.Add(directoryLabel, 0, 0);
+        outputLayout.SetColumnSpan(directoryLabel, 4);
+        _outputDirectoryTextBox = new TextBox
+        {
+            Name = "OutputDirectoryTextBox",
+            Dock = DockStyle.Fill,
+            Text = initialOutputDirectory,
+            TabIndex = 0,
+            MinimumSize = new Size(0, Math.Max(24, Font.Height + SystemInformation.BorderSize.Height * 2))
+        };
+        outputLayout.Controls.Add(_outputDirectoryTextBox, 0, 1);
+        outputLayout.SetColumnSpan(_outputDirectoryTextBox, 1);
+        var quickAccessButton = CreateButton("QuickAccessButton", UiText.Get("dialog.pack.quick_access"), UiText.Get("dialog.pack.quick_access_description"), _quickAccessStore is not null);
+        quickAccessButton.Click += (_, _) => SelectQuickAccessDestination();
+        outputLayout.Controls.Add(quickAccessButton, 1, 1);
+        var browseButton = CreateButton("BrowseFolderButton", UiText.Get("dialog.pack.browse"), UiText.Get("dialog.pack.browse_description"), true);
+        browseButton.Click += (_, _) => BrowseOutputDirectory();
+        outputLayout.Controls.Add(browseButton, 2, 1);
+        var treeButton = CreateButton("BrowseTreeButton", UiText.Get("dialog.pack.tree"), UiText.Get("dialog.pack.tree_description"), true);
+        treeButton.Click += (_, _) => BrowseOutputDirectoryFromTree();
+        outputLayout.Controls.Add(treeButton, 3, 1);
+
+        _outputFileNameLabel = new Label
+        {
+            Text = UiText.Get("dialog.pack.archive_name"),
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        outputLayout.Controls.Add(_outputFileNameLabel, 0, 2);
+        outputLayout.SetColumnSpan(_outputFileNameLabel, 4);
+        _outputFileNameTextBox = new TextBox
+        {
+            Name = "OutputFileNameTextBox",
+            Dock = DockStyle.Fill,
+            Text = BuildInitialBaseName(defaultArchiveName),
+            TabIndex = 1
+        };
+        outputLayout.Controls.Add(_outputFileNameTextBox, 0, 3);
+        outputLayout.SetColumnSpan(_outputFileNameTextBox, 3);
+        _outputExtensionLabel = new Label
+        {
+            Name = "OutputExtensionLabel",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = SystemColors.GrayText
+        };
+        outputLayout.Controls.Add(_outputExtensionLabel, 3, 3);
+        var previewCaption = new Label
+        {
+            Name = "OutputPreviewCaption",
+            Text = UiText.Get("dialog.pack.output_preview"),
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        outputLayout.Controls.Add(previewCaption, 0, 4);
+        outputLayout.SetColumnSpan(previewCaption, 4);
+        _outputPreviewTextBox = new TextBox
+        {
+            Name = "OutputPreviewTextBox",
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            WordWrap = true,
+            BorderStyle = BorderStyle.None,
+            TabStop = false,
+            ForeColor = SystemColors.GrayText,
+            BackColor = SystemColors.Control,
+            MinimumSize = new Size(0, Math.Max(Font.Height * 3 + 8, SystemInformation.BorderSize.Height * 2 + Font.Height))
+        };
+        outputLayout.Controls.Add(_outputPreviewTextBox, 0, 5);
+        outputLayout.SetColumnSpan(_outputPreviewTextBox, 4);
+        outputGroup.Controls.Add(outputLayout);
+        root.Controls.Add(outputGroup, 0, 1);
+
+        var optionsGroup = new GroupBox
+        {
+            Name = "PackOptionsGroup",
+            Text = UiText.Get("dialog.pack.compression_group"),
+            Dock = DockStyle.Fill,
+            TabIndex = 1,
+            Padding = new Padding(10)
+        };
+        var optionsLayout = new TableLayoutPanel
+        {
+            Name = "PackOptionsLayout",
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 4
+        };
+        for (int i = 0; i < 3; i++)
+        {
+            optionsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333f));
+        }
+        optionsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        optionsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        optionsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        optionsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _formatComboBox = CreateComboBox("FormatComboBox", 0);
+        foreach (PackArchiveFormat format in availableFormats)
+        {
+            string label = format switch
+            {
+                PackArchiveFormat.SevenZip => "7z",
+                PackArchiveFormat.GZip => "GZip",
+                PackArchiveFormat.BZip2 => "BZip2",
+                _ => format.ToString()
+            };
+            _formatComboBox.Items.Add(new ComboItem<PackArchiveFormat>(label, format));
+        }
+        SelectPreviousFormat();
+        _formatComboBox.SelectedIndexChanged += (_, _) =>
+        {
+            UpdateFormatCapabilities();
+            UpdateOutputPreview();
+        };
+        Control formatInput = CreateLabeledControl(UiText.Get("dialog.pack.format"), _formatComboBox);
+        formatInput.TabIndex = 0;
+        optionsLayout.Controls.Add(formatInput, 0, 0);
+
+        _compressionComboBox = CreateComboBox("CompressionComboBox", 1);
+        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>(UiText.Get("dialog.pack.level_store"), PackCompressionLevel.Store));
+        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>(UiText.Get("dialog.pack.level_fast"), PackCompressionLevel.Fast));
+        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>(UiText.Get("dialog.pack.level_normal"), PackCompressionLevel.Normal));
+        _compressionComboBox.Items.Add(new ComboItem<PackCompressionLevel>(UiText.Get("dialog.pack.level_maximum"), PackCompressionLevel.Maximum));
+        _compressionComboBox.SelectedIndex = !supportsAdvancedOptions ? 2 : _lastCompressionLevel switch
         {
             PackCompressionLevel.Store => 0,
             PackCompressionLevel.Fast => 1,
             PackCompressionLevel.Maximum => 3,
             _ => 2
         };
+        _compressionComboBox.Enabled = supportsAdvancedOptions;
+        Control compressionInput = CreateLabeledControl(UiText.Get("dialog.pack.compression_level"), _compressionComboBox);
+        compressionInput.TabIndex = 1;
+        optionsLayout.Controls.Add(compressionInput, 1, 0);
 
-        var splitLabel = new Label
-        {
-            Left = 370,
-            Top = currentTop,
-            Width = 218,
-            Text = "分割サイズ(&S):"
-        };
-
-        _splitComboBox = new ComboBox
-        {
-            Left = 370,
-            Top = comboTop,
-            Width = 218,
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            TabIndex = 4
-        };
-        _splitComboBox.Items.Add(new SplitComboItem("分割しない", null));
+        _splitComboBox = CreateComboBox("SplitComboBox", 2);
+        _splitComboBox.Items.Add(new SplitComboItem(UiText.Get("dialog.pack.split_none"), null));
         _splitComboBox.Items.Add(new SplitComboItem("10 MB", "10m"));
         _splitComboBox.Items.Add(new SplitComboItem("100 MB", "100m"));
         _splitComboBox.Items.Add(new SplitComboItem("700 MB", "700m"));
-        _splitComboBox.Items.Add(new SplitComboItem("カスタム...", CustomSplitValue));
+        _splitComboBox.Items.Add(new SplitComboItem(UiText.Get("dialog.pack.split_custom"), CustomSplitValue));
         _splitComboBox.SelectedIndex = 0;
-        _splitComboBox.SelectedIndexChanged += (_, _) => UpdateCustomSplitState();
+        _splitComboBox.Enabled = supportsAdvancedOptions;
+        _splitComboBox.SelectedIndexChanged += (_, _) =>
+        {
+            UpdateCustomSplitState();
+            UpdateOutputPreview();
+        };
+        Control splitInput = CreateLabeledControl(UiText.Get("dialog.pack.split_size"), _splitComboBox);
+        splitInput.TabIndex = 2;
+        optionsLayout.Controls.Add(splitInput, 2, 0);
 
         _customSplitTextBox = new TextBox
         {
-            Left = 370,
-            Top = comboTop + 32,
-            Width = 218,
+            Name = "CustomSplitTextBox",
+            Dock = DockStyle.Fill,
             Enabled = false,
-            PlaceholderText = "custom: 10m / 1g",
-            TabIndex = 5,
+            PlaceholderText = UiText.Get("dialog.pack.split_example"),
+            TabIndex = 3,
             TabStop = false
         };
+        optionsLayout.Controls.Add(_customSplitTextBox, 2, 1);
 
-        currentTop = _customSplitTextBox.Bottom + 8;
-
-        _packEachFolderIndividuallyCheckBox = new CheckBox
+        var packModePanel = new FlowLayoutPanel
         {
-            Left = sideMargin,
-            Top = currentTop,
-            Width = 572,
+            Name = "PackModePanel",
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            AutoScroll = false,
             AutoSize = true,
-            Text = "個別圧縮(&I)",
-            Enabled = canPackEachFolderIndividually,
-            Checked = canPackEachFolderIndividually && defaultPackEachFolderIndividually
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            TabIndex = 4,
+            Margin = Padding.Empty
         };
+        var packModeLabel = new Label { Text = UiText.Get("dialog.pack.output_unit"), AutoSize = true, Margin = new Padding(0, 7, 10, 0), TabStop = false };
+        _packTogetherRadio = new RadioButton
+        {
+            Name = "PackTogetherRadio",
+            Text = UiText.Get("dialog.pack.pack_together"),
+            AutoSize = true,
+            Checked = !defaultPackEachFolderIndividually,
+            TabIndex = 0
+        };
+        _packIndividuallyRadio = new RadioButton
+        {
+            Name = "PackIndividuallyRadio",
+            Text = UiText.Get("dialog.pack.pack_individually"),
+            AutoSize = true,
+            Enabled = canPackEachFolderIndividually,
+            Checked = canPackEachFolderIndividually && defaultPackEachFolderIndividually,
+            TabIndex = 1
+        };
+        packModePanel.Controls.AddRange([packModeLabel, _packTogetherRadio, _packIndividuallyRadio]);
+        optionsLayout.Controls.Add(packModePanel, 0, 2);
+        optionsLayout.SetColumnSpan(packModePanel, 3);
 
-        currentTop = _packEachFolderIndividuallyCheckBox.Bottom + 8;
+        _individualTargetsPanel = new FlowLayoutPanel
+        {
+            Name = "IndividualTargetsPanel",
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            AutoScroll = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            TabIndex = 5,
+            Margin = Padding.Empty
+        };
+        var individualTargetsLabel = new Label { Text = UiText.Get("dialog.pack.individual_targets"), AutoSize = true, Margin = new Padding(0, 7, 10, 0), TabStop = false };
+        _includeFilesRadio = new RadioButton
+        {
+            Name = "IncludeFilesRadio",
+            Text = UiText.Get("dialog.pack.all_selected_items"),
+            AutoSize = true,
+            Checked = _defaultIndividualTargetMode == PackIndividualTargetMode.FoldersAndFiles,
+            TabIndex = 0
+        };
+        _foldersOnlyRadio = new RadioButton
+        {
+            Name = "FoldersOnlyRadio",
+            Text = UiText.Get("dialog.pack.folders_only"),
+            AutoSize = true,
+            Checked = _defaultIndividualTargetMode == PackIndividualTargetMode.FoldersOnly,
+            TabIndex = 2
+        };
+        _filesOnlyRadio = new RadioButton
+        {
+            Name = "FilesOnlyRadio",
+            Text = UiText.Get("dialog.pack.files_only"),
+            AutoSize = true,
+            Checked = _defaultIndividualTargetMode == PackIndividualTargetMode.FilesOnly,
+            TabIndex = 1
+        };
+        _individualTargetsPanel.Controls.AddRange([individualTargetsLabel, _includeFilesRadio, _filesOnlyRadio, _foldersOnlyRadio]);
+        optionsLayout.Controls.Add(_individualTargetsPanel, 0, 3);
+        optionsLayout.SetColumnSpan(_individualTargetsPanel, 3);
+        optionsGroup.Controls.Add(optionsLayout);
+        root.Controls.Add(optionsGroup, 0, 2);
 
         var hintLabel = new Label
         {
-            Left = sideMargin,
-            Top = currentTop,
-            Width = 572,
-            Height = 34,
+            Name = "PackHintLabel",
+            Dock = DockStyle.Fill,
             ForeColor = SystemColors.GrayText,
-            Text = hintText
+            TextAlign = ContentAlignment.MiddleLeft,
+            Text = hintText,
+            MinimumSize = new Size(0, Math.Max(Font.Height, 18))
         };
-        hintLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(hintLabel, hintLabel.Width, 34);
+        _hintLabel = hintLabel;
+        root.Controls.Add(hintLabel, 0, 3);
 
-        var okButton = new Button
+        var actionPanel = new FlowLayoutPanel
         {
-            Text = "OK",
-            MinimumSize = new Size(80, 30),
-            DialogResult = DialogResult.None,
-            TabIndex = 6
+            Dock = DockStyle.Fill,
+            TabIndex = 2,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            Padding = new Padding(0, 8, 0, 0)
         };
-        okButton.Click += (_, _) => Confirm();
-
         var cancelButton = new Button
         {
-            Text = "Cancel",
-            MinimumSize = new Size(80, 30),
+            Name = "CancelButton",
+            Text = UiText.Get("dialog.pack.cancel"),
+            AutoSize = true,
+            MinimumSize = new Size(96, 32),
             DialogResult = DialogResult.Cancel,
-            TabIndex = 7
+            TabIndex = 1
         };
+        var okButton = new Button
+        {
+            Name = "ConfirmButton",
+            Text = UiText.Get("dialog.pack.start"),
+            AutoSize = true,
+            MinimumSize = new Size(112, 32),
+            DialogResult = DialogResult.None,
+            TabIndex = 0
+        };
+        okButton.Click += (_, _) => Confirm();
+        actionPanel.Controls.Add(cancelButton);
+        actionPanel.Controls.Add(okButton);
+        root.Controls.Add(actionPanel, 0, 4);
 
-        Controls.Add(targetSummaryTitleLabel);
-        Controls.Add(_targetSummaryLabel);
-        Controls.Add(outputDirectoryLabel);
-        Controls.Add(_outputDirectoryTextBox);
-        Controls.Add(browseFolderButton);
-        Controls.Add(browseTreeButton);
-        Controls.Add(outputFileNameLabel);
-        Controls.Add(_outputFileNameTextBox);
-        Controls.Add(formatLabel);
-        Controls.Add(_formatComboBox);
-        Controls.Add(compressionLabel);
-        Controls.Add(_compressionComboBox);
-        Controls.Add(splitLabel);
-        Controls.Add(_splitComboBox);
-        Controls.Add(_customSplitTextBox);
-        Controls.Add(_packEachFolderIndividuallyCheckBox);
-        Controls.Add(hintLabel);
-        Controls.Add(okButton);
-        Controls.Add(cancelButton);
+        root.PerformLayout();
+        outputGroup.MinimumSize = new Size(0, GetMinimumGroupHeight(outputGroup, outputLayout, root.ClientSize.Width));
+        optionsGroup.MinimumSize = new Size(0, GetMinimumGroupHeight(optionsGroup, optionsLayout, root.ClientSize.Width));
+        int minimumRootHeight = root.Padding.Vertical
+            + targetGroup.MinimumSize.Height + targetGroup.Margin.Vertical
+            + outputGroup.MinimumSize.Height + outputGroup.Margin.Vertical
+            + optionsGroup.MinimumSize.Height + optionsGroup.Margin.Vertical
+            + Math.Max(hintLabel.PreferredSize.Height, Font.Height) + hintLabel.Margin.Vertical
+            + Math.Max(actionPanel.PreferredSize.Height, Math.Max(52, Font.Height + 28)) + actionPanel.Margin.Vertical;
+        Size minimumOuterSize = SizeFromClientSize(new Size(ClientSize.Width, minimumRootHeight));
+        MinimumSize = new Size(MinimumSize.Width, Math.Max(MinimumSize.Height, minimumOuterSize.Height));
 
-        FileOperationDialogLayoutHelper.ApplyModernBottomActionRow(
-            this,
-            new[] { okButton, cancelButton },
-            hintLabel.Bottom,
-            buttonGap: 10,
-            contentGap: 16);
+        _outputDirectoryTextBox.TextChanged += (_, _) => UpdateOutputPreview();
+        _outputFileNameTextBox.TextChanged += (_, _) => UpdateOutputPreview();
+        _packTogetherRadio.CheckedChanged += (_, _) =>
+        {
+            UpdatePackModeControls();
+            UpdateOutputPreview();
+        };
+        _packIndividuallyRadio.CheckedChanged += (_, _) =>
+        {
+            UpdatePackModeControls();
+            UpdateOutputPreview();
+        };
+        _includeFilesRadio.CheckedChanged += (_, _) => UpdateOutputPreview();
+        _filesOnlyRadio.CheckedChanged += (_, _) => UpdateOutputPreview();
+        _foldersOnlyRadio.CheckedChanged += (_, _) => UpdateOutputPreview();
+        UpdateFormatCapabilities();
+        UpdatePackModeControls();
+        UpdateCustomSplitState();
+        UpdateOutputPreview();
 
         AcceptButton = okButton;
         CancelButton = cancelButton;
         DialogKeyboardHelper.AttachOkCancelBindings(this, okButton, cancelButton);
         var completionController = Helpers.DirectoryPathCompletionController.Attach(_outputDirectoryTextBox);
         Disposed += (_, _) => completionController.Dispose();
-
         Shown += (_, _) => BeginInvoke(new Action(FocusInitialControl));
     }
 
@@ -336,7 +562,27 @@ public sealed class PackDialog : Form
         bool defaultPackEachFolderIndividually,
         IReadOnlyList<PackArchiveFormat> availableFormats,
         string hintText,
-        Func<IWin32Window, string, PackExistingArchiveAction>? confirmExistingArchiveOverwrite = null)
+        Func<IWin32Window, string, PackExistingArchiveAction>? confirmExistingArchiveOverwrite = null,
+        QuickAccessStore? quickAccessStore = null,
+        IReadOnlyList<string>? targetPaths = null,
+        bool supportsAdvancedOptions = true)
+        => ShowWithSelection(owner, initialDirectory, defaultArchiveName, targetSummary,
+            canPackEachFolderIndividually, defaultPackEachFolderIndividually, availableFormats,
+            hintText, confirmExistingArchiveOverwrite, quickAccessStore, targetPaths, supportsAdvancedOptions)?.Request;
+
+    public static PackDialogSubmission? ShowWithSelection(
+        IWin32Window owner,
+        string initialDirectory,
+        string defaultArchiveName,
+        string targetSummary,
+        bool canPackEachFolderIndividually,
+        bool defaultPackEachFolderIndividually,
+        IReadOnlyList<PackArchiveFormat> availableFormats,
+        string hintText,
+        Func<IWin32Window, string, PackExistingArchiveAction>? confirmExistingArchiveOverwrite = null,
+        QuickAccessStore? quickAccessStore = null,
+        IReadOnlyList<string>? targetPaths = null,
+        bool supportsAdvancedOptions = true)
     {
         using var dialog = new PackDialog(
             initialDirectory,
@@ -346,81 +592,300 @@ public sealed class PackDialog : Form
             defaultPackEachFolderIndividually,
             availableFormats,
             hintText,
-            confirmExistingArchiveOverwrite);
-        return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.Result : null;
+            confirmExistingArchiveOverwrite,
+            quickAccessStore,
+            targetPaths,
+            supportsAdvancedOptions);
+        return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.Submission : null;
+    }
+
+    internal static string ApplyFormatExtension(string archiveName, PackArchiveFormat format)
+        => PackOutputPathService.ApplyFormatExtension(archiveName, format);
+
+    internal static string StripKnownArchiveSuffix(string fileName)
+    {
+        return PackOutputPathService.StripKnownArchiveSuffix(fileName);
+    }
+
+    private static string GetFormatExtension(PackArchiveFormat format) => PackOutputPathService.GetFormatExtension(format);
+
+    private static string NormalizeTargetSummary(string? summary)
+    {
+        string value = (summary ?? string.Empty).Trim();
+        if (value.StartsWith("対象:", StringComparison.Ordinal)) return value[3..].Trim();
+        if (value.StartsWith("対象：", StringComparison.Ordinal)) return value[3..].Trim();
+        return value;
+    }
+
+    private static Button CreateButton(string name, string text, string description, bool enabled) => new()
+    {
+        Name = name,
+        Text = text,
+        Dock = DockStyle.Fill,
+        Margin = new Padding(3, 2, 0, 2),
+        Enabled = enabled,
+        AccessibleName = text,
+        AccessibleDescription = description,
+        TabStop = false
+    };
+
+    private static ComboBox CreateComboBox(string name, int tabIndex) => new()
+    {
+        Name = name,
+        Dock = DockStyle.Fill,
+        DropDownStyle = ComboBoxStyle.DropDownList,
+        TabIndex = tabIndex,
+        IntegralHeight = false,
+        MinimumSize = new Size(0, 24),
+        Margin = new Padding(3, 2, 3, 2)
+    };
+
+    private static Control CreateLabeledControl(string label, Control control)
+    {
+        var panel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(3),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            TabStop = false
+        };
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        panel.Controls.Add(new Label { Text = label, AutoSize = true, TextAlign = ContentAlignment.MiddleLeft, TabStop = false }, 0, 0);
+        panel.Controls.Add(control, 0, 1);
+        return panel;
+    }
+
+    private static (bool HasFiles, bool HasFolders) ClassifyTargets(IReadOnlyList<string>? paths)
+    {
+        bool hasFiles = false;
+        bool hasFolders = false;
+        if (paths is null) return (false, false);
+        foreach (string path in paths)
+        {
+            if (File.Exists(path)) hasFiles = true;
+            else if (Directory.Exists(path)) hasFolders = true;
+        }
+        return (hasFiles, hasFolders);
+    }
+
+    private static string? GetCommonParentDirectory(IReadOnlyList<string> paths)
+    {
+        string? commonParent = null;
+        foreach (string path in paths)
+        {
+            string? parent = Path.GetDirectoryName(path);
+            if (string.IsNullOrWhiteSpace(parent))
+            {
+                return null;
+            }
+
+            if (commonParent is null)
+            {
+                commonParent = parent;
+                continue;
+            }
+
+            if (!string.Equals(commonParent, parent, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+        }
+
+        return commonParent;
+    }
+
+    private static int GetMinimumGroupHeight(GroupBox group, Control content, int availableWidth)
+    {
+        int width = Math.Max(1, availableWidth - group.Padding.Horizontal - SystemInformation.BorderSize.Width * 2);
+        int contentHeight = content.GetPreferredSize(new Size(width, 0)).Height;
+        return contentHeight
+            + content.Margin.Vertical
+            + group.Padding.Vertical
+            + group.Font.Height
+            + SystemInformation.BorderSize.Height * 2;
+    }
+
+    private void SelectPreviousFormat()
+    {
+        for (int i = 0; i < _formatComboBox.Items.Count; i++)
+        {
+            if (_formatComboBox.Items[i] is ComboItem<PackArchiveFormat> item && item.Value == _lastFormat)
+            {
+                _formatComboBox.SelectedIndex = i;
+                return;
+            }
+        }
+
+        if (_formatComboBox.Items.Count > 0) _formatComboBox.SelectedIndex = 0;
+    }
+
+    private void SelectQuickAccessDestination()
+    {
+        if (_quickAccessStore is null) return;
+        string? selectedPath = QuickAccessDialog.SelectDestination(this, _quickAccessStore, ResolveOutputDirectoryForDialog());
+        if (selectedPath is not null) _outputDirectoryTextBox.Text = selectedPath;
     }
 
     private void BrowseOutputDirectory()
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "出力先フォルダを選択してください",
+            Description = UiText.Get("dialog.pack.folder_picker_description"),
             SelectedPath = ResolveOutputDirectoryForDialog(),
             ShowNewFolderButton = true
         };
-
-        if (dialog.ShowDialog(this) == DialogResult.OK)
-        {
-            ApplyOutputDirectory(dialog.SelectedPath);
-        }
+        if (dialog.ShowDialog(this) == DialogResult.OK) _outputDirectoryTextBox.Text = dialog.SelectedPath;
     }
 
     private void BrowseOutputDirectoryFromTree()
     {
         string? selected = TreeDialog.Show(ResolveOutputDirectoryForDialog());
-        if (!string.IsNullOrWhiteSpace(selected))
+        if (!string.IsNullOrWhiteSpace(selected)) _outputDirectoryTextBox.Text = selected;
+    }
+
+    private void UpdateCustomSplitState()
+    {
+        bool isCustom = _splitComboBox.Enabled
+            && _splitComboBox.SelectedItem is SplitComboItem item
+            && item.Value == CustomSplitValue;
+        _customSplitTextBox.Enabled = isCustom;
+        _customSplitTextBox.TabStop = isCustom;
+        if (!isCustom) return;
+
+        if (IsHandleCreated)
         {
-            ApplyOutputDirectory(selected);
+            BeginInvoke(new Action(() =>
+            {
+                if (!IsDisposed && !_customSplitTextBox.Focused) FocusAndSelect(_customSplitTextBox);
+            }));
         }
     }
 
-    private void ApplyOutputDirectory(string selectedPath)
+    private void UpdateOutputPreview()
     {
-        _outputDirectoryTextBox.Text = selectedPath;
-    }
-
-    private void SyncOutputExtension()
-    {
-        if (_updatingOutputExtension)
+        string directory = _outputDirectoryTextBox.Text.Trim().Trim('"');
+        string fileName = _outputFileNameTextBox.Text.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(directory))
         {
-            return;
-        }
-
-        string currentFileName = _outputFileNameTextBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(currentFileName))
-        {
+            _outputPreviewTextBox.Text = UiText.Get("dialog.pack.preview_enter_output_directory");
             return;
         }
 
         try
         {
-            _updatingOutputExtension = true;
-            _outputFileNameTextBox.Text = ApplyFormatExtension(currentFileName, GetSelectedFormat());
+            string normalizedDirectory = Path.GetFullPath(directory);
+            PackArchiveFormat format = GetSelectedFormat();
+            _outputExtensionLabel.Text = PackOutputPathService.GetFormatExtension(format);
+            if (_packIndividuallyRadio.Checked && _packIndividuallyRadio.Enabled)
+            {
+                string[] targets = GetSelectedIndividualTargets();
+                if (targets.Length == 0)
+                {
+                    _outputPreviewTextBox.Text = UiText.Get("dialog.pack.preview_no_individual_targets");
+                    return;
+                }
+                IReadOnlyList<string> outputs = PackOutputPathService.ResolveIndividualArchivePaths(normalizedDirectory, targets, format);
+                HashSet<string> duplicated = outputs
+                    .GroupBy(path => path, StringComparer.OrdinalIgnoreCase)
+                    .Where(group => group.Count() > 1)
+                    .Select(group => group.Key)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                string[] outputLines = outputs.Select(path =>
+                {
+                    string note = duplicated.Contains(path)
+                        ? UiText.Get("dialog.pack.preview_same_output")
+                        : PackOutputPathService.FindExistingOutputArtifact([path]) is { } existingArtifact
+                            ? existingArtifact.Equals(path, StringComparison.OrdinalIgnoreCase)
+                                ? UiText.Get("dialog.pack.preview_existing")
+                                : UiText.Format("dialog.pack.preview_existing_path", existingArtifact)
+                            : string.Empty;
+                    return path + note;
+                }).ToArray();
+                string splitNote = BuildSplitPreviewNote();
+                _outputPreviewTextBox.Text = string.Join(
+                    Environment.NewLine,
+                    string.IsNullOrWhiteSpace(splitNote) ? outputLines : outputLines.Append(splitNote));
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                _outputPreviewTextBox.Text = UiText.Get("dialog.pack.preview_enter_archive_name");
+                return;
+            }
+            string outputPath = PackOutputPathService.ResolveArchivePath(normalizedDirectory, fileName, format);
+            string? existingOutputArtifact = PackOutputPathService.FindExistingOutputArtifact([outputPath]);
+            string existingNote = existingOutputArtifact is null
+                ? string.Empty
+                : existingOutputArtifact.Equals(outputPath, StringComparison.OrdinalIgnoreCase)
+                ? UiText.Get("dialog.pack.preview_existing")
+                : UiText.Format("dialog.pack.preview_existing_path", existingOutputArtifact);
+            string splitPreviewNote = BuildSplitPreviewNote();
+            _outputPreviewTextBox.Text = outputPath + existingNote
+                + (string.IsNullOrWhiteSpace(splitPreviewNote) ? string.Empty : Environment.NewLine + splitPreviewNote);
         }
-        finally
+        catch
         {
-            _updatingOutputExtension = false;
+            _outputPreviewTextBox.Text = UiText.Get("dialog.pack.preview_check_output_path");
         }
     }
 
-    private void UpdateCustomSplitState()
+    private string BuildSplitPreviewNote()
     {
-        bool isCustom = _splitComboBox.SelectedItem is SplitComboItem item && item.Value == CustomSplitValue;
-        _customSplitTextBox.Enabled = isCustom;
-        _customSplitTextBox.TabStop = isCustom;
-        if (!isCustom)
-        {
-            _customSplitTextBox.Text = string.Empty;
-            return;
-        }
+        string? splitSize = ResolveSplitSize();
+        return splitSize is null
+            ? string.Empty
+            : UiText.Format("dialog.pack.split_preview_note", splitSize);
+    }
 
-        BeginInvoke(new Action(() =>
+    private string[] GetSelectedIndividualTargets()
+    {
+        string[] candidates = _targetPaths?.ToArray() ?? Array.Empty<string>();
+        if (_foldersOnlyRadio.Checked)
         {
-            if (!_customSplitTextBox.Focused)
+            candidates = candidates.Where(Directory.Exists).ToArray();
+        }
+        else if (_filesOnlyRadio.Checked)
+        {
+            candidates = candidates.Where(File.Exists).ToArray();
+        }
+        return candidates.Where(path => File.Exists(path) || Directory.Exists(path)).ToArray();
+    }
+
+    private void UpdatePackModeControls()
+    {
+        bool individual = _packIndividuallyRadio.Checked && _packIndividuallyRadio.Enabled;
+        _outputFileNameTextBox.Enabled = !individual;
+        _outputFileNameLabel.Text = UiText.Get(individual ? "dialog.pack.individual_output_name" : "dialog.pack.archive_name");
+        _individualTargetsPanel.Visible = individual && _hasMixedIndividualTargetTypes;
+    }
+
+    private void UpdateFormatCapabilities()
+    {
+        PackArchiveFormat format = GetSelectedFormat();
+        _compressionComboBox.Enabled = PackCapabilityService.SupportsCompressionLevel(_supportsAdvancedOptions, format);
+        _splitComboBox.Enabled = PackCapabilityService.SupportsSplit(_supportsAdvancedOptions, format);
+        var capabilityReasons = new List<string>();
+        if (_supportsAdvancedOptions)
+        {
+            if (!_compressionComboBox.Enabled)
             {
-                FocusAndSelect(_customSplitTextBox);
+                capabilityReasons.Add(UiText.Format("dialog.pack.format_no_compression_level", format));
             }
-        }));
+            if (!_splitComboBox.Enabled)
+            {
+                capabilityReasons.Add(UiText.Format("dialog.pack.format_no_split", format));
+            }
+        }
+        _hintLabel.Text = string.Join(" ", new[] { _baseHintText.Trim() }
+            .Concat(capabilityReasons)
+            .Where(static text => !string.IsNullOrWhiteSpace(text)));
+        _outputExtensionLabel.Text = PackOutputPathService.GetFormatExtension(format);
+        UpdateCustomSplitState();
     }
 
     private void Confirm()
@@ -428,56 +893,83 @@ public sealed class PackDialog : Form
         string outputDirectory = _outputDirectoryTextBox.Text.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(outputDirectory))
         {
-            ShowValidationError("出力先フォルダを指定してください。", _outputDirectoryTextBox);
+            ShowValidationError(UiText.Get("dialog.pack.validation_output_directory_required"), _outputDirectoryTextBox);
             return;
         }
 
+        bool packIndividually = _packIndividuallyRadio.Checked && _packIndividuallyRadio.Enabled;
         string outputFileName = _outputFileNameTextBox.Text.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(outputFileName))
+        if (!packIndividually && string.IsNullOrWhiteSpace(outputFileName))
         {
-            ShowValidationError("archive ファイル名を指定してください。", _outputFileNameTextBox);
+            ShowValidationError(UiText.Get("dialog.pack.validation_archive_name_required"), _outputFileNameTextBox);
             return;
         }
 
         string normalizedDirectory;
-        try
-        {
-            normalizedDirectory = Path.GetFullPath(outputDirectory);
-        }
+        try { normalizedDirectory = Path.GetFullPath(outputDirectory); }
         catch
         {
-            ShowValidationError("出力先フォルダが不正です。", _outputDirectoryTextBox);
+            ShowValidationError(UiText.Get("dialog.pack.validation_output_directory_invalid"), _outputDirectoryTextBox);
+            return;
+        }
+
+        string[] individualTargets = packIndividually ? GetSelectedIndividualTargets() : Array.Empty<string>();
+        if (packIndividually && individualTargets.Length == 0)
+        {
+            ShowValidationError(UiText.Get("dialog.pack.validation_individual_targets_empty"), _targetListBox, selectAll: false);
             return;
         }
 
         string effectiveOutputPath;
         try
         {
-            effectiveOutputPath = ResolveEffectiveOutputArchivePath(normalizedDirectory, outputFileName, GetSelectedFormat());
+            PackArchiveFormat selectedFormat = GetSelectedFormat();
+            if (packIndividually)
+            {
+                IReadOnlyList<string> individualOutputPaths = PackOutputPathService.ResolveIndividualArchivePaths(
+                    normalizedDirectory,
+                    individualTargets,
+                    selectedFormat);
+                if (PackOutputPathService.HasDuplicateOutputPaths(individualOutputPaths))
+                {
+                    ShowValidationError(UiText.Get("dialog.pack.validation_duplicate_output_paths"), _targetListBox, selectAll: false);
+                    return;
+                }
+                effectiveOutputPath = individualOutputPaths[0];
+            }
+            else
+            {
+                effectiveOutputPath = PackOutputPathService.ResolveArchivePath(normalizedDirectory, outputFileName, selectedFormat);
+            }
         }
         catch
         {
-            ShowValidationError("出力 archive パスが不正です。", _outputFileNameTextBox);
+            ShowValidationError(UiText.Get("dialog.pack.validation_archive_path_invalid"), packIndividually ? _outputDirectoryTextBox : _outputFileNameTextBox);
             return;
         }
 
         string? archiveParentDirectory = Path.GetDirectoryName(effectiveOutputPath);
         if (string.IsNullOrWhiteSpace(archiveParentDirectory) || !Directory.Exists(archiveParentDirectory))
         {
-            ShowValidationError("archive の出力先フォルダが存在しません。", _outputFileNameTextBox);
+            ShowValidationError(UiText.Get("dialog.pack.validation_output_directory_missing"), _outputDirectoryTextBox);
             return;
         }
 
         string? splitSize = ResolveSplitSize();
-        if (_splitComboBox.SelectedItem is SplitComboItem selectedSplit && selectedSplit.Value == CustomSplitValue && splitSize == null)
+        if (_splitComboBox.Enabled
+            && _splitComboBox.SelectedItem is SplitComboItem selectedSplit
+            && selectedSplit.Value == CustomSplitValue
+            && splitSize == null)
         {
-            ShowValidationError("分割サイズは 10m / 700m / 1g のように入力してください。", _customSplitTextBox, selectAll: true);
+            ShowValidationError(UiText.Get("dialog.pack.validation_split_size_invalid"), _customSplitTextBox, selectAll: true);
             return;
         }
 
-        if (!_packEachFolderIndividuallyCheckBox.Checked && File.Exists(effectiveOutputPath) && _confirmExistingArchiveOverwrite != null)
+        if (!packIndividually
+            && _confirmExistingArchiveOverwrite is not null
+            && SevenZipService.GetPackOutputArtifacts(effectiveOutputPath).FirstOrDefault(File.Exists) is { } existingPath)
         {
-            PackExistingArchiveAction action = _confirmExistingArchiveOverwrite(this, effectiveOutputPath);
+            PackExistingArchiveAction action = _confirmExistingArchiveOverwrite(this, existingPath);
             if (action == PackExistingArchiveAction.Cancel)
             {
                 FocusAndSelect(_outputFileNameTextBox);
@@ -489,184 +981,91 @@ public sealed class PackDialog : Form
         {
             OutputArchivePath = effectiveOutputPath,
             Format = GetSelectedFormat(),
-            CompressionLevel = GetSelectedCompressionLevel(),
-            SplitSize = splitSize,
-            PackEachFolderIndividually = _packEachFolderIndividuallyCheckBox.Checked && _packEachFolderIndividuallyCheckBox.Enabled
+            CompressionLevel = _compressionComboBox.Enabled ? GetSelectedCompressionLevel() : PackCompressionLevel.Normal,
+            SplitSize = _splitComboBox.Enabled ? splitSize : null,
+            PackEachFolderIndividually = packIndividually
         };
+        Submission = new PackDialogSubmission(Result, GetSelectedIndividualTargetMode());
 
         _lastFormat = Result.Format;
-        _lastCompressionLevel = Result.CompressionLevel;
-        _lastOutputDirectory = normalizedDirectory;
-
+        if (_supportsAdvancedOptions)
+        {
+            _lastCompressionLevel = Result.CompressionLevel;
+        }
         DialogResult = DialogResult.OK;
         Close();
     }
 
-    private static string ApplyFormatExtension(string archiveName, PackArchiveFormat format)
-    {
-        string extension = format switch
-        {
-            PackArchiveFormat.SevenZip => ".7z",
-            PackArchiveFormat.Tar => ".tar",
-            PackArchiveFormat.GZip => ".gz",
-            PackArchiveFormat.BZip2 => ".bz2",
-            PackArchiveFormat.Xz => ".xz",
-            PackArchiveFormat.Wim => ".wim",
-            _ => ".zip"
-        };
+    internal static string ResolveEffectiveOutputArchivePath(string normalizedDirectory, string outputFileName, PackArchiveFormat format)
+        => PackOutputPathService.ResolveArchivePath(normalizedDirectory, outputFileName, format);
 
-        string? directoryPart = Path.GetDirectoryName(archiveName);
-        string fileNamePart = Path.GetFileName(archiveName);
-        string baseName = Path.GetFileNameWithoutExtension(fileNamePart);
-        if (string.IsNullOrWhiteSpace(baseName))
-        {
-            baseName = "archive";
-        }
-
-        string resolvedFileName = baseName + extension;
-        return string.IsNullOrWhiteSpace(directoryPart)
-            ? resolvedFileName
-            : Path.Combine(directoryPart, resolvedFileName);
-    }
-
-    private static string BuildInitialFileName(string defaultArchiveName)
-    {
-        return ApplyFormatExtension(Path.GetFileName(defaultArchiveName), _lastFormat);
-    }
-
-    private static string ResolveEffectiveOutputArchivePath(string normalizedDirectory, string outputFileName, PackArchiveFormat format)
-    {
-        string effectiveFileName = ApplyFormatExtension(outputFileName, format);
-        if (Path.IsPathRooted(effectiveFileName))
-        {
-            return Path.GetFullPath(effectiveFileName);
-        }
-
-        return Path.GetFullPath(Path.Combine(normalizedDirectory, effectiveFileName));
-    }
+    private static string BuildInitialBaseName(string defaultArchiveName)
+        => PackOutputPathService.StripKnownArchiveSuffix(Path.GetFileName(defaultArchiveName));
 
     private string ResolveOutputDirectoryForDialog()
     {
         string raw = _outputDirectoryTextBox.Text.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return _initialDirectory;
-        }
-
-        try
-        {
-            return Path.GetFullPath(raw);
-        }
-        catch
-        {
-            return _initialDirectory;
-        }
+        if (string.IsNullOrWhiteSpace(raw)) return _initialDirectory;
+        try { return Path.GetFullPath(raw); }
+        catch { return _initialDirectory; }
     }
 
     private PackArchiveFormat GetSelectedFormat()
-    {
-        return (_formatComboBox.SelectedItem as ComboItem<PackArchiveFormat>)?.Value ?? PackArchiveFormat.Zip;
-    }
+        => (_formatComboBox.SelectedItem as ComboItem<PackArchiveFormat>)?.Value ?? PackArchiveFormat.Zip;
+
+    private PackIndividualTargetMode GetSelectedIndividualTargetMode()
+        => _foldersOnlyRadio.Checked
+            ? PackIndividualTargetMode.FoldersOnly
+            : _filesOnlyRadio.Checked
+                ? PackIndividualTargetMode.FilesOnly
+                : PackIndividualTargetMode.FoldersAndFiles;
 
     private PackCompressionLevel GetSelectedCompressionLevel()
-    {
-        return (_compressionComboBox.SelectedItem as ComboItem<PackCompressionLevel>)?.Value ?? PackCompressionLevel.Normal;
-    }
+        => (_compressionComboBox.SelectedItem as ComboItem<PackCompressionLevel>)?.Value ?? PackCompressionLevel.Normal;
 
     private string? ResolveSplitSize()
     {
-        if (_splitComboBox.SelectedItem is not SplitComboItem item)
-        {
-            return null;
-        }
-
-        if (item.Value == null)
-        {
-            return null;
-        }
-
-        if (item.Value != CustomSplitValue)
-        {
-            return item.Value;
-        }
-
+        if (!_splitComboBox.Enabled) return null;
+        if (_splitComboBox.SelectedItem is not SplitComboItem item || item.Value is null) return null;
+        if (item.Value != CustomSplitValue) return PackCapabilityService.IsValidSplitSize(item.Value) ? item.Value : null;
         string raw = _customSplitTextBox.Text.Trim().ToLowerInvariant().Replace(" ", string.Empty);
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        if (raw.EndsWith("kb", StringComparison.Ordinal))
-        {
-            return raw[..^2] + "k";
-        }
-
-        if (raw.EndsWith("mb", StringComparison.Ordinal))
-        {
-            return raw[..^2] + "m";
-        }
-
-        if (raw.EndsWith("gb", StringComparison.Ordinal))
-        {
-            return raw[..^2] + "g";
-        }
-
-        if (System.Text.RegularExpressions.Regex.IsMatch(raw, @"^\d+$"))
-        {
-            return raw + "m";
-        }
-
-        return System.Text.RegularExpressions.Regex.IsMatch(raw, @"^\d+[bkmg]$")
-            ? raw
-            : null;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (raw.EndsWith("kb", StringComparison.Ordinal)) raw = raw[..^2] + "k";
+        else if (raw.EndsWith("mb", StringComparison.Ordinal)) raw = raw[..^2] + "m";
+        else if (raw.EndsWith("gb", StringComparison.Ordinal)) raw = raw[..^2] + "g";
+        else if (Regex.IsMatch(raw, @"^\d+$")) raw += "m";
+        return PackCapabilityService.IsValidSplitSize(raw) ? raw : null;
     }
 
     private void FocusInitialControl()
-    {
-        FocusAndSelect(_outputFileNameTextBox);
-    }
+        => FocusAndSelect(_packIndividuallyRadio.Checked && _packIndividuallyRadio.Enabled
+            ? _outputDirectoryTextBox
+            : _outputFileNameTextBox);
 
     private void FocusAndSelect(Control control, bool selectAll = true)
     {
         ActiveControl = control;
         control.Focus();
-        if (selectAll && control is TextBox textBox)
-        {
-            textBox.SelectAll();
-        }
+        if (selectAll && control is TextBox textBox) textBox.SelectAll();
     }
 
     private void ShowValidationError(string message, Control focusTarget, bool selectAll = true)
     {
-        MessageBox.Show(this, message, "Pack", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        MessageBox.Show(this, message, UiText.Get("dialog.pack.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
         FocusAndSelect(focusTarget, selectAll);
     }
 
-    private sealed class ComboItem<T>
+    private sealed class ComboItem<T>(string text, T value)
     {
-        public ComboItem(string text, T value)
-        {
-            Text = text;
-            Value = value;
-        }
-
-        public string Text { get; }
-        public T Value { get; }
-
+        public string Text { get; } = text;
+        public T Value { get; } = value;
         public override string ToString() => Text;
     }
 
-    private sealed class SplitComboItem
+    private sealed class SplitComboItem(string text, string? value)
     {
-        public SplitComboItem(string text, string? value)
-        {
-            Text = text;
-            Value = value;
-        }
-
-        public string Text { get; }
-        public string? Value { get; }
-
+        public string Text { get; } = text;
+        public string? Value { get; } = value;
         public override string ToString() => Text;
     }
 }

@@ -19,6 +19,7 @@ public partial class MainForm
         public required string FullPath { get; init; }
         public required UnifiedSearchMatch Match { get; init; }
         public required UnifiedSearchResultsView ResultsView { get; init; }
+        public TextPreviewEncodingOverride? EncodingOverride { get; init; }
         public int RequestId { get; set; } = -1;
     }
 
@@ -67,7 +68,9 @@ public partial class MainForm
         int sourceTabIndex = request.TargetTabIndex;
         if (sourceTabIndex < 0 || sourceTabIndex >= _browserApplicationCoordinator.Workspace.TabCount)
         {
-            ShowStatusMessage("検索元のBrowserタブを取得できませんでした。");
+            ShowLocalizedStatusMessage(
+                UiText.Get("browser.search.sourceTabUnavailable"),
+                "検索元のBrowserタブを取得できませんでした。");
             return;
         }
         BrowserTabState source = _browserApplicationCoordinator.Workspace.TabStates[sourceTabIndex];
@@ -121,7 +124,7 @@ public partial class MainForm
             if (!handled && _unifiedSearchSession is { } currentSession &&
                 currentSession.Id == sessionId && !currentSession.View.IsDisposed)
             {
-                currentSession.View.SetActionStatus("検索結果の絞り込みを適用できませんでした。");
+                currentSession.View.SetActionStatus(UiText.Get("browser.search.filterApplyFailed"));
             }
         };
         session.View.CloseRequested += (_, _) =>
@@ -240,7 +243,7 @@ public partial class MainForm
             }
             else
             {
-                failureMessage = "検索結果を完了できませんでした。";
+                failureMessage = UiText.Get("browser.search.resultsCompleteFailed");
                 session.View.CompleteFailed(failureMessage);
             }
             diagnosticTerminal = failureMessage != null ? "failed"
@@ -253,7 +256,7 @@ public partial class MainForm
             LogService.Error("[UnifiedFilterFind] queued search result delivery failed.", ex);
             failureMessage = string.IsNullOrWhiteSpace(failureMessage)
                 ? ex.Message
-                : $"{failureMessage} / UIへの結果反映に失敗しました: {ex.Message}";
+                : UiText.Format("browser.search.resultsUiApplyFailed", failureMessage, ex.Message);
             if (ReferenceEquals(_unifiedSearchSession, session) && !session.View.IsDisposed && !IsDisposed && !Disposing)
             {
                 session.IsFinished = true;
@@ -432,12 +435,14 @@ public partial class MainForm
     private string? ExecuteUnifiedSearchExport(UnifiedFilterFindSearchResult snapshot)
     {
         string? output = UnifiedSearchResultOutputService.Write(snapshot);
-        if (output == null) return "出力する検索結果がありません。";
+        if (output == null) return UiText.Get("browser.search.noResultsToExport");
         var launched = ConfiguredEditorService.Open(
             output,
             _settingsCoordinator.Value.ExternalTools?.ExternalEditorPath,
             _integrationSeam?.ConfiguredEditorLaunchOverride);
-        return launched.Succeeded ? launched.Message : $"一覧出力を開けませんでした: {launched.Message}";
+        return launched.Succeeded
+            ? launched.Message
+            : UiText.Format("browser.search.outputOpenFailed", launched.Message);
     }
 
     private void ActivateUnifiedSearchSession(UnifiedSearchSession session, bool focusResults)
@@ -513,7 +518,9 @@ public partial class MainForm
         if (exists) return true;
         if (ReferenceEquals(_unifiedSearchSession, session))
             CloseUnifiedSearchSession(restoreSource: false, refreshProjection: true);
-        ShowStatusMessage("検索元のBrowserタブが閉じられたため、検索結果を閉じました。");
+        ShowLocalizedStatusMessage(
+            UiText.Get("browser.search.sourceTabClosed"),
+            "検索元のBrowserタブが閉じられたため、検索結果を閉じました。");
         return false;
     }
 
@@ -666,11 +673,19 @@ public partial class MainForm
 
     private BrowserTabStripItem CreateUnifiedSearchTabItem(UnifiedSearchSession session)
     {
-        string label = session.IsFinished ? "検索結果" : "検索中...";
+        string label = UiText.Get(session.IsFinished
+            ? "browser.search.resultsTab.completed"
+            : "browser.search.resultsTab.running");
         string query = string.IsNullOrWhiteSpace(session.Criteria.ContentPattern)
             ? session.Criteria.NamePattern
             : session.Criteria.ContentPattern;
-        string tooltip = $"{(session.Mode == UnifiedFilterFindMode.FindNamesRecursively ? "名前検索" : "内容検索")}: {query}\n{session.RootPath}";
+        string tooltip = UiText.Format(
+            "browser.search.resultsTab.tooltip",
+            UiText.Get(session.Mode == UnifiedFilterFindMode.FindNamesRecursively
+                ? "browser.search.mode.names"
+                : "browser.search.mode.contents"),
+            query,
+            session.RootPath);
         return new BrowserTabStripItem(
             label,
             tooltip,
@@ -771,7 +786,7 @@ public partial class MainForm
         UnifiedSearchSession? session = _unifiedSearchSession;
         if (session == null || session.Id != searchSessionId)
         {
-            return "検索sessionが終了しました。検索結果を開き直してください。";
+            return UiText.Get("browser.search.sessionEnded");
         }
 
         var request = new UnifiedSearchResultActivationCommandContext(
@@ -792,7 +807,7 @@ public partial class MainForm
         };
         bool handled = ExecuteCommandCore(commandId, commandContext, out CommandApplicationResult result);
         return result.Effect?.UnifiedSearchResultActivation?.ErrorMessage ??
-            (handled ? null : "検索結果を開けませんでした。");
+            (handled ? null : UiText.Get("browser.search.resultOpenFailed"));
     }
 
     private string? DispatchUnifiedSearchHitInExternalEditor(
@@ -803,7 +818,7 @@ public partial class MainForm
         UnifiedSearchSession? session = _unifiedSearchSession;
         if (session == null || session.Id != searchSessionId)
         {
-            return "検索sessionが終了しました。検索結果を開き直してください。";
+            return UiText.Get("browser.search.sessionEnded");
         }
 
         var request = new UnifiedSearchHitEditorCommandContext(
@@ -821,7 +836,7 @@ public partial class MainForm
             },
             out CommandApplicationResult result);
         return result.Effect?.UnifiedSearchHitEditor?.ErrorMessage ??
-            (handled ? null : "検索hitを外部Editorで開けませんでした。");
+            (handled ? null : UiText.Get("browser.search.hitOpenInEditorFailed"));
     }
 
     bool IUnifiedSearchResultActivationUiPort.IsSearchSessionCurrent(Guid sessionId) =>
@@ -859,7 +874,8 @@ public partial class MainForm
         {
             FullPath = hit.FullPath,
             Match = hit,
-            ResultsView = session.View
+            ResultsView = session.View,
+            EncodingOverride = ResolveSearchPreviewEncodingOverride(session.Criteria.ContentEncoding, hit.FullPath)
         };
         bool started = ExecuteCommandFromUi(CommandIds.BrowserPreview, new CommandExecutionContext
         {
@@ -876,6 +892,55 @@ public partial class MainForm
         requestId = _viewerApplicationCoordinator.ActiveRequestId;
         _pendingUnifiedSearchHit.RequestId = requestId;
         return true;
+    }
+
+    private static TextPreviewEncodingOverride ResolveSearchPreviewEncodingOverride(
+        ContentSearchEncodingMode mode,
+        string fullPath)
+    {
+        switch (mode)
+        {
+            case ContentSearchEncodingMode.Utf8: return TextPreviewEncodingOverride.Utf8;
+            case ContentSearchEncodingMode.ShiftJis: return TextPreviewEncodingOverride.ShiftJis;
+            case ContentSearchEncodingMode.Utf16Le: return TextPreviewEncodingOverride.Utf16Le;
+            case ContentSearchEncodingMode.Utf16Be: return TextPreviewEncodingOverride.Utf16Be;
+            case ContentSearchEncodingMode.Windows1252: return TextPreviewEncodingOverride.Windows1252;
+            case ContentSearchEncodingMode.Windows1251: return TextPreviewEncodingOverride.Windows1251;
+            case ContentSearchEncodingMode.Gbk: return TextPreviewEncodingOverride.Gbk;
+            case ContentSearchEncodingMode.Gb18030: return TextPreviewEncodingOverride.Gb18030;
+            case ContentSearchEncodingMode.Big5: return TextPreviewEncodingOverride.Big5;
+            case ContentSearchEncodingMode.Cp949: return TextPreviewEncodingOverride.Cp949;
+            default:
+                return DetectSearchAutoEncodingOverride(fullPath);
+        }
+    }
+
+    private static TextPreviewEncodingOverride DetectSearchAutoEncodingOverride(string fullPath)
+    {
+        try
+        {
+            using var stream = File.OpenRead(fullPath);
+            byte[] bom = new byte[3];
+            int count = stream.Read(bom, 0, bom.Length);
+            if (count >= 2 && bom[0] == 0xFF && bom[1] == 0xFE)
+            {
+                return TextPreviewEncodingOverride.Utf16Le;
+            }
+            if (count >= 2 && bom[0] == 0xFE && bom[1] == 0xFF)
+            {
+                return TextPreviewEncodingOverride.Utf16Be;
+            }
+            if (count >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF)
+            {
+                return TextPreviewEncodingOverride.Utf8;
+            }
+
+            return TextPreviewEncodingOverride.Utf8;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return TextPreviewEncodingOverride.Auto;
+        }
     }
 
     void IUnifiedSearchResultActivationUiPort.ClearPendingPreview(Guid sessionId)
@@ -906,7 +971,7 @@ public partial class MainForm
         {
             if (_pendingUnifiedSearchHit is { } unavailable && unavailable.RequestId == _viewerApplicationCoordinator.ActiveRequestId)
             {
-                unavailable.ResultsView.SetActionStatus("プレビューを開きましたが、ヒット位置を表示できませんでした。");
+                unavailable.ResultsView.SetActionStatus(UiText.Get("browser.search.hitPositionUnavailable"));
                 _pendingUnifiedSearchHit = null;
             }
             return false;
@@ -915,7 +980,8 @@ public partial class MainForm
         viewerTextBox.ScrollToCaret();
         RequestSearchActivationForeground(preview: true);
         viewerTextBox.Focus();
-        pending.ResultsView.SetActionStatus($"{pending.Match.LineNumber:N0} 行目の検索箇所を表示しました。");
+        pending.ResultsView.SetActionStatus(
+            UiText.Format("browser.search.hitPositionShown", pending.Match.LineNumber));
         _pendingUnifiedSearchHit = null;
         return true;
     }
@@ -929,7 +995,7 @@ public partial class MainForm
             || !string.Equals(pending.Match.FullPath, state.FilePath, StringComparison.OrdinalIgnoreCase)) return false;
         if (!SearchHitTextLocationHelper.TryGetLargeTextLine(pending.Match.LineNumber, indexedLineCount, out int zeroBasedLine))
         {
-            pending.ResultsView.SetActionStatus("LargeTextプレビューにヒット行がありません。");
+            pending.ResultsView.SetActionStatus(UiText.Get("browser.search.largeTextHitLineMissing"));
             _pendingUnifiedSearchHit = null;
             return false;
         }
@@ -942,7 +1008,8 @@ public partial class MainForm
         if (_pendingUnifiedSearchHit != pending
             || !string.Equals(_viewerApplicationCoordinator.CurrentPreviewTarget, state.FilePath, StringComparison.OrdinalIgnoreCase)) return false;
         _largeFileControl.SetActiveSearchHit(zeroBasedLine, zeroBasedColumn, matchLength);
-        pending.ResultsView.SetActionStatus($"{pending.Match.LineNumber:N0} 行目の検索箇所を表示しました。");
+        pending.ResultsView.SetActionStatus(
+            UiText.Format("browser.search.hitPositionShown", pending.Match.LineNumber));
         RequestSearchActivationForeground(preview: true);
         _largeFileControl.Focus();
         _pendingUnifiedSearchHit = null;
@@ -957,10 +1024,23 @@ public partial class MainForm
         if (result == "Completed" && kind == PreviewKind.LargeText
             && _viewerApplicationCoordinator.LargeFileState is { IsBinaryLike: false, IsEncodingUnsupportedForLargeText: false }) return;
         string message = result == "Completed"
-            ? $"{kind}プレビューではヒット行位置を表示できません。"
-            : $"プレビューが{(result == "Canceled" ? "キャンセル" : "完了せず")}、ヒット行位置を表示できませんでした。";
+            ? UiText.Format("browser.search.hitPositionUnsupportedForPreview", GetSearchPreviewKindDisplayName(kind))
+            : UiText.Get(result == "Canceled"
+                ? "browser.search.hitPositionUnavailableCanceled"
+                : "browser.search.hitPositionUnavailableIncomplete");
         _pendingUnifiedSearchHit?.ResultsView.SetActionStatus(message);
         RequestSearchActivationForeground(preview: true);
         _pendingUnifiedSearchHit = null;
     }
+
+    private static string GetSearchPreviewKindDisplayName(PreviewKind kind) => kind switch
+    {
+        PreviewKind.Text => UiText.Get("browser.search.previewKind.text"),
+        PreviewKind.LargeText => UiText.Get("browser.search.previewKind.largeText"),
+        PreviewKind.Markdown => UiText.Get("browser.search.previewKind.markdown"),
+        PreviewKind.CsvTsv => UiText.Get("browser.search.previewKind.csvTsv"),
+        PreviewKind.Sqlite => UiText.Get("browser.search.previewKind.sqlite"),
+        PreviewKind.Binary => UiText.Get("browser.search.previewKind.binary"),
+        _ => kind.ToString()
+    };
 }

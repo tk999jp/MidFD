@@ -1,10 +1,9 @@
-﻿using MidFD.Models;
+using MidFD.Models;
 
 namespace MidFD.Services;
 
 /// <summary>
-/// current session 限定の file operation Undo / Redo practical subset を扱う。
-/// 今回対象は Rename + Move + recycle-bin delete のみ。
+/// current session 限定の file operation Undo / Redo history を扱う。
 /// </summary>
 public sealed class FileOperationUndoRedoService
 {
@@ -19,24 +18,60 @@ public sealed class FileOperationUndoRedoService
     public bool CanUndo => _undoStack.Count > 0;
     public bool CanRedo => _redoStack.Count > 0;
 
-    public void RecordBatch(FileOperationUndoRedoOperation operation, IEnumerable<FileOperationUndoRedoItem> items, bool isPartialCancellation = false)
+    public void RecordBatch(
+        FileOperationUndoRedoOperation operation,
+        IEnumerable<FileOperationUndoRedoItem> items,
+        bool isPartialCancellation = false,
+        Guid? operationId = null)
     {
         var normalizedItems = NormalizeItems(operation, items);
-        if (normalizedItems.Count == 0)
+        bool isTransfer = operation is FileOperationUndoRedoOperation.TransferCopy or FileOperationUndoRedoOperation.TransferMove;
+        bool hasTransferOutcome = isTransfer && normalizedItems.Count > 0;
+        if (normalizedItems.Count == 0 && !hasTransferOutcome)
         {
+            return;
+        }
+
+        // A new transfer mutation invalidates Redo even when every successful item
+        // overwrote an existing destination and therefore has no inverse action.
+        _redoStack.Clear();
+        if (normalizedItems.Count == 0
+            || (isTransfer && !HasTransferAction(normalizedItems, undo: true)))
+        {
+            HistoryChanged?.Invoke();
             return;
         }
 
         var batch = new FileOperationUndoRedoBatch
         {
+            OperationId = operationId ?? Guid.NewGuid(),
             Operation = operation,
             Items = normalizedItems,
             IsPartialCancellation = isPartialCancellation
         };
         _undoStack.Push(batch);
         TrimStackToMax(_undoStack, MaxBatchCount);
-        _redoStack.Clear();
         BatchRecorded?.Invoke(batch);
+    }
+
+    public void InvalidateRedoForTransferMutation()
+    {
+        if (_redoStack.Count == 0)
+        {
+            return;
+        }
+        _redoStack.Clear();
+        HistoryChanged?.Invoke();
+    }
+
+    public void RecordTransferCopyBatch(IEnumerable<FileOperationUndoRedoItem> items, bool isPartialCancellation = false)
+    {
+        RecordBatch(FileOperationUndoRedoOperation.TransferCopy, items, isPartialCancellation);
+    }
+
+    public void RecordTransferMoveBatch(IEnumerable<FileOperationUndoRedoItem> items, bool isPartialCancellation = false)
+    {
+        RecordBatch(FileOperationUndoRedoOperation.TransferMove, items, isPartialCancellation);
     }
 
     public bool TryPeekUndo(out FileOperationUndoRedoBatch batch)
@@ -63,6 +98,40 @@ public sealed class FileOperationUndoRedoService
         return false;
     }
 
+    internal bool TryDiscardTopPermanentlyUnavailableTransferBatch(
+        bool undo,
+        Guid expectedOperationId,
+        bool hasPendingMoveCheckpoint,
+        out int overwrittenCount,
+        out int unavailableCount)
+    {
+        overwrittenCount = 0;
+        unavailableCount = 0;
+        Stack<FileOperationUndoRedoBatch> stack = undo ? _undoStack : _redoStack;
+        if (hasPendingMoveCheckpoint
+            || stack.Count == 0
+            || stack.Peek().OperationId != expectedOperationId)
+        {
+            return false;
+        }
+
+        FileOperationUndoRedoBatch batch = stack.Peek();
+        if (!IsTransferOperation(batch.Operation)
+            || batch.Items.Count == 0
+            || batch.Items.Any(item => !item.TransferWasOverwritten
+                && !item.TransferUndoUnavailable
+                && !item.TransferUndoSkipped))
+        {
+            return false;
+        }
+
+        batch = stack.Pop();
+        overwrittenCount = batch.Items.Count(item => item.TransferWasOverwritten);
+        unavailableCount = batch.Items.Count(item => !item.TransferWasOverwritten && item.TransferUndoUnavailable);
+        HistoryChanged?.Invoke();
+        return true;
+    }
+
     public void CommitUndo()
     {
         if (_undoStack.Count == 0)
@@ -78,9 +147,17 @@ public sealed class FileOperationUndoRedoService
             return;
         }
 
-        _redoStack.Push(popped);
-        TrimStackToMax(_redoStack, MaxBatchCount);
+        bool canRedo = !IsTransferOperation(popped.Operation) || HasTransferAction(popped.Items, undo: false);
+        if (canRedo)
+        {
+            _redoStack.Push(popped);
+            TrimStackToMax(_redoStack, MaxBatchCount);
+        }
         UndoRedoCommitted?.Invoke(popped, true);
+        if (IsTransferOperation(popped.Operation) && !canRedo)
+        {
+            HistoryChanged?.Invoke();
+        }
     }
 
     public void CommitRedo()
@@ -91,9 +168,17 @@ public sealed class FileOperationUndoRedoService
         }
 
         FileOperationUndoRedoBatch popped = _redoStack.Pop();
-        _undoStack.Push(popped);
-        TrimStackToMax(_undoStack, MaxBatchCount);
+        bool canUndo = !IsTransferOperation(popped.Operation) || HasTransferAction(popped.Items, undo: true);
+        if (canUndo)
+        {
+            _undoStack.Push(popped);
+            TrimStackToMax(_undoStack, MaxBatchCount);
+        }
         UndoRedoCommitted?.Invoke(popped, false);
+        if (IsTransferOperation(popped.Operation) && !canUndo)
+        {
+            HistoryChanged?.Invoke();
+        }
     }
 
     public void Reset()
@@ -138,9 +223,32 @@ public sealed class FileOperationUndoRedoService
                 BeforePath = item.SourcePath,
                 AfterPath = item.DestinationPath,
                 BeforeName = item.SourceName,
-                AfterName = item.DestinationName
+                AfterName = item.DestinationName,
+                ExpectedCurrentObject = TryProbePresent(item.DestinationPath)
             })
             .ToList();
+    }
+
+    internal static IReadOnlyList<FileOperationUndoRedoItem> CreateRenameBatch(
+        IEnumerable<(RenamePreviewItem Item, VerifiedObjectStamp Identity)> items)
+    {
+        return items
+            .Where(pair => pair.Item.WillRename)
+            .Select(pair => new FileOperationUndoRedoItem
+            {
+                BeforePath = pair.Item.SourcePath,
+                AfterPath = pair.Item.DestinationPath,
+                BeforeName = pair.Item.SourceName,
+                AfterName = pair.Item.DestinationName,
+                ExpectedCurrentObject = pair.Identity
+            })
+            .ToList();
+    }
+
+    private static VerifiedObjectStamp? TryProbePresent(string path)
+    {
+        ObjectProbeResult probe = VerifiedFileSystemOperations.Probe(path);
+        return probe.Presence == ObjectPresence.Present ? probe.Stamp : null;
     }
 
     public static IReadOnlyList<FileOperationUndoRedoItem> CreateMoveBatch(IEnumerable<(string SourcePath, string DestinationPath)> items)
@@ -161,31 +269,53 @@ public sealed class FileOperationUndoRedoService
         return NormalizeItems(FileOperationUndoRedoOperation.DeleteToMidFdTrash, items);
     }
 
+    internal static IReadOnlyList<FileOperationUndoRedoItem> CreateCreatedFilesBatch(IEnumerable<CreatedFileResult> createdFiles)
+    {
+        var result = new List<FileOperationUndoRedoItem>();
+        foreach (CreatedFileResult created in createdFiles)
+        {
+            if (string.IsNullOrWhiteSpace(created.Path))
+            {
+                continue;
+            }
+
+            result.Add(new FileOperationUndoRedoItem
+            {
+                BeforePath = created.Path,
+                BeforeName = Path.GetFileName(created.Path),
+                CreatedFileLength = created.Identity.Snapshot.Length,
+                CreatedFileLastWriteTimeUtcTicks = created.Identity.Snapshot.LastWriteUtcTicks,
+                ExpectedCurrentObject = created.Identity
+            });
+        }
+
+        return NormalizeItems(FileOperationUndoRedoOperation.CreateFromPaste, result);
+    }
+
     public static IReadOnlyList<FileOperationUndoRedoItem> CreateCreatedFilesBatch(IEnumerable<string> paths)
     {
         var result = new List<FileOperationUndoRedoItem>();
         foreach (string? path in paths)
         {
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            if (string.IsNullOrWhiteSpace(path))
             {
                 continue;
             }
 
-            try
+            ObjectProbeResult probe = VerifiedFileSystemOperations.Probe(path);
+            if (probe.Presence != ObjectPresence.Present || probe.Stamp is not { } stamp)
             {
-                var info = new FileInfo(path);
-                result.Add(new FileOperationUndoRedoItem
-                {
-                    BeforePath = path,
-                    BeforeName = Path.GetFileName(path),
-                    CreatedFileLength = info.Length,
-                    CreatedFileLastWriteTimeUtcTicks = info.LastWriteTimeUtc.Ticks
-                });
+                continue;
             }
-            catch
+
+            result.Add(new FileOperationUndoRedoItem
             {
-                // 安全側: 状態が取れない項目はUndo記録しない。
-            }
+                BeforePath = path,
+                BeforeName = Path.GetFileName(path),
+                CreatedFileLength = stamp.Snapshot.Length,
+                CreatedFileLastWriteTimeUtcTicks = stamp.Snapshot.LastWriteUtcTicks,
+                ExpectedCurrentObject = stamp
+            });
         }
 
         return NormalizeItems(FileOperationUndoRedoOperation.CreateFromPaste, result);
@@ -211,9 +341,68 @@ public sealed class FileOperationUndoRedoService
                 RecycleBinPath = item.RecycleBinPath,
                 RecycleBinDeletedAtUtc = item.RecycleBinDeletedAtUtc,
                 CreatedFileLength = item.CreatedFileLength,
-                CreatedFileLastWriteTimeUtcTicks = item.CreatedFileLastWriteTimeUtcTicks
+                CreatedFileLastWriteTimeUtcTicks = item.CreatedFileLastWriteTimeUtcTicks,
+                ExpectedCurrentObject = item.ExpectedCurrentObject,
+                TransferIsUndone = item.TransferIsUndone,
+                TransferKind = GetTransferKind(operation, item),
+                TransferIsDirectory = item.TransferIsDirectory,
+                TransferIsCreatedDirectory = item.TransferIsCreatedDirectory,
+                TransferIsRemovedSourceDirectory = item.TransferIsRemovedSourceDirectory,
+                TransferUndoUnavailable = item.TransferUndoUnavailable,
+                TransferUndoSkipped = item.TransferUndoSkipped,
+                TransferUndoSkipReason = item.TransferUndoSkipReason,
+                TransferRemovedSourceDirectoryLastWriteUtcTicks = item.TransferRemovedSourceDirectoryLastWriteUtcTicks,
+                TransferRemovedSourceDirectoryAttributes = item.TransferRemovedSourceDirectoryAttributes,
+                TransferExpectedEvidence = item.TransferExpectedEvidence,
+                TransferSourceEvidence = item.TransferSourceEvidence,
+                TransferQueueTaskId = item.TransferQueueTaskId
             })
             .ToList();
+    }
+
+    internal int SupersedePartialMoveCopyItems(
+        Guid taskId,
+        IEnumerable<FileOperationUndoRedoItem> finalizedMoveItems)
+    {
+        var keys = finalizedMoveItems
+            .Where(item => item.TransferKind == TransferItemKind.Move)
+            .Select(item => (Source: item.BeforePath, Destination: item.AfterPath))
+            .ToHashSet(new TransferUndoPathPairComparer());
+        if (keys.Count == 0) return 0;
+
+        int changed = 0;
+        foreach (Stack<FileOperationUndoRedoBatch> stack in new[] { _undoStack, _redoStack })
+        {
+            foreach (FileOperationUndoRedoBatch batch in stack)
+            {
+                foreach (FileOperationUndoRedoItem item in batch.Items)
+                {
+                    if (item.TransferQueueTaskId == taskId
+                        && item.TransferKind == TransferItemKind.Copy
+                        && keys.Contains((item.BeforePath, item.AfterPath)))
+                    {
+                        item.TransferUndoSkipped = true;
+                        item.TransferUndoSkipReason = "同一転送Taskの再開で移動先がMove履歴へ引き継がれました。";
+                        changed++;
+                    }
+                }
+            }
+        }
+
+        if (changed > 0) HistoryChanged?.Invoke();
+        return changed;
+    }
+
+    private sealed class TransferUndoPathPairComparer : IEqualityComparer<(string Source, string Destination)>
+    {
+        public bool Equals((string Source, string Destination) x, (string Source, string Destination) y)
+            => string.Equals(x.Source, y.Source, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Destination, y.Destination, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Source, string Destination) value)
+            => HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(value.Source),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(value.Destination));
     }
 
     private static bool IsValidUndoRedoItem(FileOperationUndoRedoOperation operation, FileOperationUndoRedoItem item)
@@ -235,6 +424,26 @@ public sealed class FileOperationUndoRedoService
                    item.CreatedFileLastWriteTimeUtcTicks > 0;
         }
 
+        if (operation is FileOperationUndoRedoOperation.TransferMove or FileOperationUndoRedoOperation.TransferCopy)
+        {
+            TransferItemKind kind = GetTransferKind(operation, item);
+            if (item.TransferIsRemovedSourceDirectory)
+            {
+                return !string.IsNullOrWhiteSpace(item.BeforePath);
+            }
+            if (kind == TransferItemKind.Overwrite || item.TransferUndoUnavailable)
+            {
+                return !string.IsNullOrWhiteSpace(item.AfterPath)
+                    && !string.Equals(item.BeforePath, item.AfterPath, StringComparison.OrdinalIgnoreCase);
+            }
+            return !string.IsNullOrWhiteSpace(item.AfterPath)
+                && !string.Equals(item.BeforePath, item.AfterPath, StringComparison.OrdinalIgnoreCase)
+                && item.TransferExpectedEvidence is { Objects.Count: > 0 }
+                && (kind != TransferItemKind.Copy
+                    || item.TransferIsCreatedDirectory
+                    || item.TransferSourceEvidence is { Objects.Count: > 0 });
+        }
+
         return
             !string.IsNullOrWhiteSpace(item.AfterPath) &&
             !string.Equals(item.BeforePath, item.AfterPath, StringComparison.OrdinalIgnoreCase);
@@ -243,6 +452,33 @@ public sealed class FileOperationUndoRedoService
     private static bool IsTrashDeleteOperation(FileOperationUndoRedoOperation operation)
     {
         return operation == FileOperationUndoRedoOperation.DeleteToMidFdTrash;
+    }
+
+    private static bool IsTransferOperation(FileOperationUndoRedoOperation operation) =>
+        operation is FileOperationUndoRedoOperation.TransferCopy or FileOperationUndoRedoOperation.TransferMove;
+
+    private static bool HasTransferAction(IEnumerable<FileOperationUndoRedoItem> items, bool undo) =>
+        items.Any(item =>
+            item.TransferKind != TransferItemKind.Overwrite
+            && !item.TransferUndoUnavailable
+            && !item.TransferUndoSkipped
+            && item.TransferIsUndone != undo);
+
+    private static TransferItemKind GetTransferKind(
+        FileOperationUndoRedoOperation operation,
+        FileOperationUndoRedoItem item)
+    {
+        if (item.TransferKind != TransferItemKind.Unspecified)
+        {
+            return item.TransferKind;
+        }
+        if (item.TransferWasOverwritten)
+        {
+            return TransferItemKind.Overwrite;
+        }
+        return operation == FileOperationUndoRedoOperation.TransferMove
+            ? TransferItemKind.Move
+            : TransferItemKind.Copy;
     }
 
     private static void RemoveMatching(
@@ -303,14 +539,13 @@ public sealed class FileOperationUndoRedoService
             return;
         }
 
-        var preserved = stack
-            .Reverse()
-            .Skip(stack.Count - maxCount)
-            .ToList();
+        List<FileOperationUndoRedoBatch> orderedOldestFirst = stack.Reverse().ToList();
+        var preserved = orderedOldestFirst.Skip(stack.Count - maxCount).ToList();
         stack.Clear();
         foreach (FileOperationUndoRedoBatch batch in preserved)
         {
             stack.Push(batch);
         }
     }
+
 }

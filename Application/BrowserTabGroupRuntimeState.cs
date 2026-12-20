@@ -112,6 +112,75 @@ public sealed class BrowserTabGroupRuntimeState
         return true;
     }
 
+    public bool CanMoveMemberAcrossCategories(
+        string sourceCategoryId,
+        string destinationCategoryId,
+        Guid tabId,
+        Guid? expectedSourceGroupId,
+        Guid? destinationGroupId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceCategoryId)
+            || string.IsNullOrWhiteSpace(destinationCategoryId)
+            || tabId == Guid.Empty
+            || string.Equals(sourceCategoryId, destinationCategoryId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        GroupState[] memberships = _groups.Where(group => group.MemberTabIds.Contains(tabId)).ToArray();
+        if (memberships.Length > 1)
+        {
+            return false;
+        }
+
+        GroupState? source = memberships.SingleOrDefault();
+        if (source?.Id != expectedSourceGroupId
+            || (source != null && !string.Equals(source.CategoryId, sourceCategoryId, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (destinationGroupId is { } targetId)
+        {
+            GroupState? target = _groups.FirstOrDefault(group => group.Id == targetId);
+            if (target == null
+                || !string.Equals(target.CategoryId, destinationCategoryId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public bool MoveMemberAcrossCategories(
+        string sourceCategoryId,
+        string destinationCategoryId,
+        Guid tabId,
+        Guid? expectedSourceGroupId,
+        Guid? destinationGroupId)
+    {
+        if (!CanMoveMemberAcrossCategories(
+                sourceCategoryId,
+                destinationCategoryId,
+                tabId,
+                expectedSourceGroupId,
+                destinationGroupId))
+        {
+            return false;
+        }
+
+        RemoveMembership(tabId);
+        if (destinationGroupId is { } targetId)
+        {
+            GroupState? target = _groups.FirstOrDefault(group => group.Id == targetId);
+            if (target == null) return false;
+            target.MemberTabIds.Add(tabId);
+        }
+
+        return true;
+    }
+
     public bool Rename(Guid groupId, string displayName)
     {
         GroupState? group = _groups.FirstOrDefault(candidate => candidate.Id == groupId);

@@ -20,7 +20,7 @@ internal static class DeleteCancelResolutionDialog
         using Form form = new()
         {
             FormBorderStyle = FormBorderStyle.FixedDialog,
-            Text = "削除のキャンセル",
+            Text = MidFD.Services.UiText.Get("dialog.delete_cancel_resolution.title"),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = false,
@@ -51,7 +51,7 @@ internal static class DeleteCancelResolutionDialog
             Left = textLeft,
             Top = currentTop,
             Width = textWidth,
-            Text = "削除処理を中断しました。",
+            Text = MidFD.Services.UiText.Get("dialog.delete_cancel_resolution.heading"),
             Font = new Font(form.Font, FontStyle.Bold)
         };
         form.Controls.Add(titleLabel);
@@ -62,7 +62,11 @@ internal static class DeleteCancelResolutionDialog
             Left = textLeft,
             Top = currentTop,
             Width = textWidth,
-            Text = $"すでに削除済み: {successCount} 件\n未処理: {pendingCount} 件\n失敗: {failedCount} 件\n\n削除済みのファイルをどうしますか？"
+            Text = MidFD.Services.UiText.Format(
+                "dialog.delete_cancel_resolution.summary",
+                successCount,
+                pendingCount,
+                failedCount)
         };
         statsLabel.Height = FileOperationDialogLayoutHelper.MeasureLabelHeight(statsLabel, statsLabel.Width, 80);
         form.Controls.Add(statsLabel);
@@ -70,21 +74,21 @@ internal static class DeleteCancelResolutionDialog
 
         Button restoreButton = new()
         {
-            Text = "元の場所に戻す(&R)",
+            Text = MidFD.Services.UiText.Get("dialog.delete_cancel_resolution.restore"),
             MinimumSize = new Size(130, 32),
             DialogResult = DialogResult.Yes,
             TabIndex = 1
         };
         Button keepButton = new()
         {
-            Text = "ここまでの削除を確定(&K)",
+            Text = MidFD.Services.UiText.Get("dialog.delete_cancel_resolution.keep_deleted"),
             MinimumSize = new Size(160, 32),
             DialogResult = DialogResult.No,
             TabIndex = 0
         };
         Button cancelButton = new()
         {
-            Text = "キャンセル",
+            Text = MidFD.Services.UiText.Get("dialog.delete_cancel_resolution.cancel"),
             MinimumSize = new Size(100, 32),
             DialogResult = DialogResult.Cancel,
             TabIndex = 2

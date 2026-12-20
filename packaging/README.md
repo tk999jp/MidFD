@@ -1,45 +1,21 @@
-# MidFD Packaging Spike - v2026.06.28
+# MidFD 配布構成
 
-本ドキュメントは、MidFD v2026.06.28 の配布方式を従来の Runtime 同梱 ZIP からインストーラ方式へ移行するための検証結果と設計を記録したものである。
+## 次期公開候補（準備中）
 
-## 1. 配布方式の比較
+今回のTask19は従来のStandard Framework-dependent Windows x64 ZIPのみを正式候補化する。
 
-| 方式 | メリット | デメリット | 採用可否 |
-| :--- | :--- | :--- | :--- |
-| **通常ZIP (Framework-Dependent)** | 軽量、DLLが散らからずクリーン | 実行環境に .NET Runtime 10.0 の導入が必要 | **併用（維持）** |
-| **Runtime同梱ZIP (Self-Contained)** | Runtime未導入環境でも動作する | 解凍時に大量の runtime DLL がルートに散らばり乱雑 | **廃止推奨** |
-| **App-Relative Private Runtime** | `runtime/` フォルダ配下に DLL を隠蔽可能 | 設定が複雑で保守コスト高、サイズ大 | **見送り** |
-| **Inno Setup インストーラ** | 適切なフォルダへの DLL 隠蔽、自動アンインストーラ、ショートカット作成 | ビルド時に Inno Setup (ISCC.exe) が必要 | **新規採用（最有力）** |
+| 配布 | 生成経路 | 仕様 |
+|---|---|---|
+| MidFD-win-x64.zip | scripts/publish-release.ps1 | Framework-dependent、Portable既定 |
 
-## 2. インストーラ生成ツールの比較
+MidFD本体／FileOperationHelper／SusieHost64はx64、SusieHost32はx86。共有.NET 10 Desktop Runtime x64（32bit Susie利用時はx86も）を利用する。Runtime非同梱Gateを維持する。StandardにはMidPlayer.Liteと共有MidPlayer.Playbackを含む。Full追加DLL、Standalone MidPlayer.exe、LibVLC/SkiaSharp、音源データは含めない。
 
-- **Inno Setup (採用)**
-  - 理由: 最もシンプルで保守しやすく、無償で利用可能。スクリプト（`.iss`）ベースでバージョン埋め込みや自動ビルドが容易。
-- **WiX Toolset (見送り)**
-  - 理由: MSI パッケージが作成できるが、XMLの構造が極めて複雑で、初期のSpike検証には学習コスト・記述コストが高すぎる。
-- **MSIX (見送り)**
-  - 理由: Windows App SDKやUWP向けに設計されており、クラシックデスクトップアプリ（WinForms）では証明書署名や制約が多く不向き。
+正式生成の基準と手順は [Docs/release_procedure.md](../Docs/release_procedure.md) に従う。予定ReleaseTagとclean CandidateSHAを固定し、ZIP・SHA256を照合する。開発用AllowDirty出力は正式Candidateにしない。
 
-## 3. インストーラビルド手順
+## Installer（延期）
 
-Inno Setup がインストールされている環境で、以下のスクリプトを実行する。
+既存Inno Setup定義・SCD/FDD試作・開発成果は保全するが、今回の正式配布・公開projection・必須検証には含めない。配置・Storage Profile・権限・Runtime保守責任を含む設計は後続判断。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\packaging\build-installer.ps1 -ReleaseTag v2026.06.28
-```
+## 検証
 
-- `ISCC.exe` が見つかった場合: 自動的に `artifacts\release\MidFD-2026.06.28-setup.exe` が生成される。
-- `ISCC.exe` が見つからない場合: テンポラリ出力ディレクトリ `artifacts\temp-publish` に配置用ファイルがビルドされた段階で停止し、手動コンパイル手順が提示される。
-
-## 4. 動作検証 (Smoke Test) 計画
-
-インストーラが正常に生成された場合、以下の検証手順を実行する。
-
-1. **インストール検証**:
-   - `MidFD-2026.06.28-setup.exe` を実行。
-   - インストール先ディレクトリ（デフォルト: `C:\Program Files\MidFD`）にファイルが正しく配置され、不要な一時ファイルが混入していないか確認。
-2. **起動検証**:
-   - スタートメニューまたはデスクトップのショートカットから `MidFD.exe` を起動し、正常動作（UI描画、設定読み込み）を確認。
-3. **アンインストール検証**:
-   - Windows の「設定 > アプリと機能」からアンインストールを実行。
-   - インストールディレクトリおよびファイルが完全にクリーンアップされていることを確認。
+正式候補のStandard Gate、ZIP Gate、Version／SHA256、共有Runtime導入済み環境での起動、両bitness Host、旧ZIPからの更新・利用者データ保全。未確認範囲は明示する。Vector申請・コード署名は独立した後続判断。

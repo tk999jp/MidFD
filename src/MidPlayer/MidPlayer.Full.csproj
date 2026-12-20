@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MidPlayer.Full</AssemblyName>
+    <RootNamespace>MidFD</RootNamespace>
+    <PlatformTarget Condition="'$(PlatformTarget)' == ''">x64</PlatformTarget>
+    <MidPlayerPlatformTarget>$(PlatformTarget)</MidPlayerPlatformTarget>
+    <MidPlayerBuildRoot Condition="'$(MidPlayerBuildRoot)' == ''">$(MSBuildThisFileDirectory)bin</MidPlayerBuildRoot>
+    <OutputPath>$(MidPlayerBuildRoot)\Full\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\</OutputPath>
+    <IntermediateOutputPath>$(MidPlayerBuildRoot)\obj\Full\$(Configuration)\$(TargetFramework)\$(MidPlayerPlatformTarget)\$(RuntimeIdentifier)\</IntermediateOutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="**\*.cs" />
+    <Compile Include="FullVideoPlaybackExtension.cs" />
+    <Compile Include="Properties\AssemblyInfo.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="MidPlayer.Lite.csproj">
+      <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
+      <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
+    </ProjectReference>
+  </ItemGroup>
+
+</Project>

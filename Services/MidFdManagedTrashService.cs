@@ -206,6 +206,7 @@ public static class MidFdManagedTrashService
     private const string TrashDirectoryName = ".midfd-trash";
     private const string ItemsDirectoryName = "items";
     private const string ManifestFileName = "manifest.json";
+    private const string RecoveryJournalFileName = "recovery-journal.json";
     private const int MaxVisibleOriginalNameLength = 120;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -219,16 +220,22 @@ public static class MidFdManagedTrashService
     private static string _manifestPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MidFD", "Trash", ManifestFileName);
     private static string _sqliteManifestPath = Path.Combine(AppContext.BaseDirectory, "Data", "Trash", "manifest.db");
     private static string _itemsRoot = Path.Combine(AppContext.BaseDirectory, "Data", "Trash", ItemsDirectoryName);
+    private static string _recoveryJournalPath = Path.Combine(AppContext.BaseDirectory, "Data", "Trash", RecoveryJournalFileName);
+    private static ManagedTrashRecoveryJournal _recoveryJournal = new(_recoveryJournalPath, JsonOptions);
     private static ManagedTrashPathValidator _pathValidator = new(new[] { _itemsRoot });
     private static ITrashManifestStore? ManifestStore;
     private static string SqliteManifestPath => _sqliteManifestPath;
+
+    internal static string? TrashRootOverrideForTest { get; set; }
+    internal static Action<TrashManifestRecord>? AfterPhysicalMoveHookForTest { get; set; }
+    internal static Action<IReadOnlyList<TrashManifestRecord>, bool>? RegistrationFailureHookForTest { get; set; }
     internal static bool IsAvailable
     {
         get { lock (StartupSync) return ManifestStore != null; }
     }
 
     internal static string AvailabilityMessage =>
-        "管理ゴミ箱のmanifest storageを初期化できないため、この機能だけを停止しています。通常の閲覧は継続できます。";
+        UiText.Get("application.managed_trash.unavailable");
 
     public static void Initialize(Configuration.AppSettings settings)
     {
@@ -238,7 +245,10 @@ public static class MidFdManagedTrashService
         Initialize(settings, activePaths);
     }
 
-    internal static IDisposable InitializeForTest(Configuration.AppSettings settings, AppStoragePaths activePaths)
+    internal static IDisposable InitializeForTest(
+        Configuration.AppSettings settings,
+        AppStoragePaths activePaths,
+        Configuration.ManagedTrashStoreMode? forceStoreMode = null)
     {
         lock (StartupSync)
         {
@@ -247,13 +257,18 @@ public static class MidFdManagedTrashService
                 _manifestPath,
                 _sqliteManifestPath,
                 _itemsRoot,
+                _recoveryJournalPath,
+                _recoveryJournal,
                 _pathValidator);
-            Initialize(settings, activePaths);
+            Initialize(settings, activePaths, forceStoreMode);
             return snapshot;
         }
     }
 
-    private static void Initialize(Configuration.AppSettings settings, AppStoragePaths activePaths)
+    private static void Initialize(
+        Configuration.AppSettings settings,
+        AppStoragePaths activePaths,
+        Configuration.ManagedTrashStoreMode? forceStoreMode = null)
     {
         lock (StartupSync)
         {
@@ -271,15 +286,22 @@ public static class MidFdManagedTrashService
 
                 _manifestPath = Path.Combine(trashDirectory, ManifestFileName);
                 _itemsRoot = Path.Combine(trashDirectory, ItemsDirectoryName);
+                _recoveryJournalPath = Path.Combine(trashDirectory, RecoveryJournalFileName);
+                _recoveryJournal = new ManagedTrashRecoveryJournal(_recoveryJournalPath, JsonOptions);
                 string legacyLocalItemsRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "MidFD",
                     "Trash",
                     ItemsDirectoryName);
-                _pathValidator = new ManagedTrashPathValidator(new[] { _itemsRoot, legacyLocalItemsRoot });
+                var allowedRoots = new List<string> { _itemsRoot, legacyLocalItemsRoot };
+                if (!string.IsNullOrWhiteSpace(TrashRootOverrideForTest))
+                {
+                    allowedRoots.Add(Path.Combine(Path.GetFullPath(TrashRootOverrideForTest), ItemsDirectoryName));
+                }
+                _pathValidator = new ManagedTrashPathValidator(allowedRoots);
 
-                var mode = Configuration.ManagedTrashStoreMode.Sqlite;
-                if (IsExecutableDirectoryNetworkPath())
+                var mode = forceStoreMode ?? Configuration.ManagedTrashStoreMode.Sqlite;
+                if (!forceStoreMode.HasValue && IsExecutableDirectoryNetworkPath())
                 {
                     LogService.Warn($"[MidFdTrashStore] SQLite disabled because executable directory is network path. BaseDirectory={AppContext.BaseDirectory}");
                     mode = Configuration.ManagedTrashStoreMode.Json;
@@ -302,6 +324,8 @@ public static class MidFdManagedTrashService
         string manifestPath,
         string sqliteManifestPath,
         string itemsRoot,
+        string recoveryJournalPath,
+        ManagedTrashRecoveryJournal recoveryJournal,
         ManagedTrashPathValidator pathValidator) : IDisposable
     {
         private bool _disposed;
@@ -315,6 +339,8 @@ public static class MidFdManagedTrashService
                 _manifestPath = manifestPath;
                 _sqliteManifestPath = sqliteManifestPath;
                 _itemsRoot = itemsRoot;
+                _recoveryJournalPath = recoveryJournalPath;
+                _recoveryJournal = recoveryJournal;
                 _pathValidator = pathValidator;
                 _disposed = true;
             }
@@ -435,6 +461,8 @@ public static class MidFdManagedTrashService
     }
 
     private static TrashManifest? _activeBatchManifest;
+    private static List<ManagedTrashRecoveryRecord>? _activeBatchRecoveryRecords;
+    private static HashSet<string>? _activeBatchReservedPaths;
     private static readonly List<TrashManifestRecord> UncommittedJsonMoves = [];
     private static readonly List<TrashManifestRecord> UncommittedJsonRestores = [];
 
@@ -448,6 +476,23 @@ public static class MidFdManagedTrashService
         try
         {
             _activeBatchManifest = LoadManifest();
+            _activeBatchRecoveryRecords = _recoveryJournal.Load();
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (TrashManifestRecord existingRec in _activeBatchManifest.Records)
+            {
+                if (!string.IsNullOrWhiteSpace(existingRec.TrashPath))
+                {
+                    reserved.Add(Path.GetFullPath(existingRec.TrashPath));
+                }
+            }
+            foreach (ManagedTrashRecoveryRecord jRec in _activeBatchRecoveryRecords)
+            {
+                if (!string.IsNullOrWhiteSpace(jRec.TrashPath))
+                {
+                    reserved.Add(Path.GetFullPath(jRec.TrashPath));
+                }
+            }
+            _activeBatchReservedPaths = reserved;
             UncommittedJsonMoves.Clear();
             UncommittedJsonRestores.Clear();
             _manifestRecordCountBefore = _activeBatchManifest.Records.Count;
@@ -460,6 +505,8 @@ public static class MidFdManagedTrashService
         catch
         {
             _activeBatchManifest = null;
+            _activeBatchRecoveryRecords = null;
+            _activeBatchReservedPaths = null;
             _activeMutationBatchId = null;
             MutationBatchContext.Value = null;
             throw;
@@ -480,6 +527,8 @@ public static class MidFdManagedTrashService
         finally
         {
             _activeBatchManifest = null;
+            _activeBatchRecoveryRecords = null;
+            _activeBatchReservedPaths = null;
             UncommittedJsonMoves.Clear();
             UncommittedJsonRestores.Clear();
             _activeMutationBatchId = null;
@@ -495,6 +544,18 @@ public static class MidFdManagedTrashService
             SaveManifest(_activeBatchManifest);
             _manifestActiveBatchSaveCount++;
         }
+    }
+
+    internal static void AbandonManifestBatch()
+    {
+        using IDisposable mutation = EnterMutation();
+        _activeBatchManifest = null;
+        _activeBatchRecoveryRecords = null;
+        _activeBatchReservedPaths = null;
+        UncommittedJsonMoves.Clear();
+        UncommittedJsonRestores.Clear();
+        _activeMutationBatchId = null;
+        MutationBatchContext.Value = null;
     }
 
     public static ManifestOperationDiagnostics GetManifestOperationDiagnostics()
@@ -554,7 +615,9 @@ public static class MidFdManagedTrashService
         out long recordUpsertMs,
         out long logMs,
         bool suppressLogging = false,
-        Action<string>? afterPhysicalMove = null)
+        Action<string>? afterPhysicalMove = null,
+        VerifiedObjectStamp? expectedObject = null,
+        string? excludeTrashPath = null)
     {
         using IDisposable mutation = EnterMutation();
         if (string.IsNullOrWhiteSpace(originalPath))
@@ -570,15 +633,95 @@ public static class MidFdManagedTrashService
         var totalSw = Stopwatch.StartNew();
 
         // Validate persistent metadata before moving anything, even for a single-item call.
-        if (_activeBatchManifest == null) _ = LoadManifest();
+        TrashManifest existingManifest = _activeBatchManifest ?? LoadManifest();
         bool isDirectory = ReparsePointHelper.IsDirectory(originalPath);
         string root = ResolveTrashRoot(originalPath);
         string itemId = itemIndex.ToString("D4");
-        string trashPath = BuildUniqueTrashPath(root, batchId, itemId, Path.GetFileName(originalPath));
+
+        // Capture source object identity before moving so recovery can verify exact object identity.
+        VerifiedObjectStamp? resolvedStamp = expectedObject;
+        if (resolvedStamp is null)
+        {
+            ObjectProbeResult sourceProbe = VerifiedFileSystemOperations.Probe(originalPath);
+            if (sourceProbe.Presence == ObjectPresence.Present && sourceProbe.Stamp is { } stamp)
+            {
+                resolvedStamp = stamp;
+            }
+        }
+
+        // Reserve all known trash paths (including Restored manifest rows, pending recovery records, and previous Redo path)
+        // so every physical move attempt gets a brand-new unique TrashPath.
+        List<ManagedTrashRecoveryRecord> existingJournal;
+        HashSet<string> reservedPaths;
+        if (_activeBatchManifest != null && _activeBatchRecoveryRecords != null && _activeBatchReservedPaths != null)
+        {
+            existingJournal = _activeBatchRecoveryRecords;
+            reservedPaths = _activeBatchReservedPaths;
+        }
+        else
+        {
+            existingJournal = _recoveryJournal.Load();
+            reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (TrashManifestRecord existingRec in existingManifest.Records)
+            {
+                if (!string.IsNullOrWhiteSpace(existingRec.TrashPath))
+                {
+                    reservedPaths.Add(Path.GetFullPath(existingRec.TrashPath));
+                }
+            }
+            foreach (ManagedTrashRecoveryRecord jRec in existingJournal)
+            {
+                if (!string.IsNullOrWhiteSpace(jRec.TrashPath))
+                {
+                    reservedPaths.Add(Path.GetFullPath(jRec.TrashPath));
+                }
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(excludeTrashPath))
+        {
+            reservedPaths.Add(Path.GetFullPath(excludeTrashPath));
+        }
+
+        string trashPath = BuildUniqueTrashPath(root, batchId, itemId, Path.GetFileName(originalPath), reservedPaths);
         _pathValidator.ValidatePath(trashPath);
         Directory.CreateDirectory(Path.GetDirectoryName(trashPath) ?? root);
 
-        // Establish recovery identity before moving; metadata access can fail afterwards.
+        // Establish recovery identity and persist to the separate local recovery journal BEFORE moving anything.
+        // If persisting the recovery record fails, DO NOT move the file.
+        string attemptId = Guid.NewGuid().ToString("N");
+        var recoveryRecord = new ManagedTrashRecoveryRecord
+        {
+            AttemptId = attemptId,
+            BatchId = batchId,
+            ItemId = itemId,
+            OriginalPath = originalPath,
+            TrashPath = trashPath,
+            OriginalName = Path.GetFileName(originalPath),
+            IsDirectory = isDirectory,
+            ExpectedObject = resolvedStamp,
+            CreatedAtUtc = DateTime.UtcNow,
+            State = ManagedTrashRecoveryState.PendingMove
+        };
+        existingJournal.Add(recoveryRecord);
+        reservedPaths.Add(Path.GetFullPath(trashPath));
+        try
+        {
+            if (_activeBatchManifest != null)
+            {
+                // O(1) durable append per item during batch; Load() merges pending.jsonl with recovery-journal.json.
+                _recoveryJournal.AppendPending(recoveryRecord);
+            }
+            else
+            {
+                _recoveryJournal.Save(existingJournal);
+            }
+        }
+        catch
+        {
+            existingJournal.Remove(recoveryRecord);
+            throw;
+        }
+
         var record = new TrashManifestRecord
         {
             BatchId = batchId, ItemId = itemId, OriginalPath = originalPath,
@@ -589,10 +732,44 @@ public static class MidFdManagedTrashService
         bool journaled = false;
         var recordSw = new Stopwatch();
         var moveSw = Stopwatch.StartNew();
-        FileOperationService.Move(originalPath, trashPath, suppressLogging: suppressLogging);
         try
         {
+            if (expectedObject is { } expectedStamp)
+            {
+                FileOperationService.MoveVerified(originalPath, trashPath, expectedStamp, suppressLogging: suppressLogging);
+            }
+            else
+            {
+                FileOperationService.Move(originalPath, trashPath, suppressLogging: suppressLogging);
+            }
+        }
+        catch (Exception moveEx)
+        {
+            // Move failed before completing; remove PendingMove record only if trash path is confirmed missing.
+            try
+            {
+                ObjectProbeResult postFailTrash = VerifiedFileSystemOperations.Probe(trashPath);
+                if (postFailTrash.Presence == ObjectPresence.Missing)
+                {
+                    _recoveryJournal.RemoveByAttemptId(attemptId);
+                }
+                else
+                {
+                    _recoveryJournal.UpdateState(attemptId, ManagedTrashRecoveryState.Unknown, moveEx.Message);
+                }
+            }
+            catch
+            {
+                // Preserve journal record conservatively.
+            }
+            throw;
+        }
+        try
+        {
+            // Record state is already durably persisted before the move (PendingMove); avoid an extra full journal rewrite per item.
+            recoveryRecord.State = ManagedTrashRecoveryState.Moved;
             afterPhysicalMove?.Invoke(trashPath);
+            AfterPhysicalMoveHookForTest?.Invoke(record);
             moveSw.Stop();
             fileMoveMs = moveSw.ElapsedMilliseconds;
             _totalFileMoveMs += fileMoveMs;
@@ -649,22 +826,38 @@ public static class MidFdManagedTrashService
             record.LastWriteTimeUtc = ReparsePointHelper.IsReparsePoint(trashPath)
                 ? DateTime.UtcNow
                 : isDirectory ? Directory.GetLastWriteTimeUtc(trashPath) : File.GetLastWriteTimeUtc(trashPath);
-            if (_activeBatchManifest != null && RequireManifestStore() is JsonTrashManifestStore)
+            if (_activeBatchManifest != null)
             {
                 UncommittedJsonMoves.Add(record);
                 journaled = true;
             }
-            if (!skipRegistration) RegisterNewTrashRecord(record);
+            if (!skipRegistration)
+            {
+                RegisterNewTrashRecord(record);
+                _recoveryJournal.RemoveByAttemptId(attemptId);
+            }
         }
         catch (Exception saveError)
         {
             try
             {
                 if (journaled) RollbackUncommittedJsonMoves();
-                else RollbackTrashMove(record);
+                else RollbackTrashMove(record, resolvedStamp);
+                _recoveryJournal.RemoveByAttemptId(attemptId);
             }
             catch (Exception rollbackError)
             {
+                try
+                {
+                    _recoveryJournal.UpdateState(
+                        attemptId,
+                        ManagedTrashRecoveryState.Conflict,
+                        rollbackError.Message);
+                }
+                catch
+                {
+                    // Keep original journal record untouched.
+                }
                 throw new AggregateException($"manifest確定前の移動・復旧に失敗しました。original={originalPath}, trash={trashPath}", saveError, rollbackError);
             }
             throw;
@@ -945,7 +1138,12 @@ public static class MidFdManagedTrashService
         }
     }
 
-    internal static FileOperationUndoRedoItem RedoDeleteToTrash(FileOperationUndoRedoItem item, out TrashManifestRecord? outRecord, bool skipRegistration = false, bool suppressLogging = false)
+    internal static FileOperationUndoRedoItem RedoDeleteToTrash(
+        FileOperationUndoRedoItem item,
+        out TrashManifestRecord? outRecord,
+        bool skipRegistration = false,
+        bool suppressLogging = false,
+        VerifiedObjectStamp? expectedObject = null)
     {
         using IDisposable mutation = EnterMutation();
         outRecord = null;
@@ -969,7 +1167,20 @@ public static class MidFdManagedTrashService
             : CreateBatchId();
         int itemIndex = TryParseItemIndex(existing?.ItemId, out int parsedIndex) ? parsedIndex : 1;
 
-        return MoveToTrash(item.BeforePath, batchId, itemIndex, skipRegistration, out outRecord, suppressLogging: suppressLogging);
+        VerifiedObjectStamp? effectiveExpected = expectedObject ?? item.ExpectedCurrentObject;
+        return MoveToTrash(
+            item.BeforePath,
+            batchId,
+            itemIndex,
+            skipRegistration,
+            out outRecord,
+            out _,
+            out _,
+            out _,
+            suppressLogging: suppressLogging,
+            afterPhysicalMove: null,
+            expectedObject: effectiveExpected,
+            excludeTrashPath: item.RecycleBinPath);
     }
 
     public static Task RunRetentionCleanupAsync(
@@ -1053,13 +1264,37 @@ public static class MidFdManagedTrashService
         });
     }
 
+    internal sealed record EmptyTrashResult(
+        int DeletedCount,
+        int FailedCount,
+        int MissingCount,
+        int RemovedManifestCount,
+        int PrunedDirectoryCount,
+        IReadOnlyList<string> DeletedTrashPaths,
+        IReadOnlyList<string> Failures,
+        string? ManifestError = null);
+
     public static void EmptyTrash()
+    {
+        EmptyTrashResult result = EmptyTrashWithResult();
+        if (!string.IsNullOrEmpty(result.ManifestError))
+        {
+            throw new IOException(
+                $"管理ゴミ箱の台帳削除に失敗しました（実体削除済み {result.DeletedCount} 件、失敗 {result.FailedCount} 件）: {result.ManifestError}");
+        }
+    }
+
+    internal static EmptyTrashResult EmptyTrashWithResult()
     {
         using IDisposable mutation = EnterMutation();
         TrashManifest manifest = _activeBatchManifest ?? LoadManifest();
         int deleted = 0;
         int cleaned = 0;
         int pruned = 0;
+        int failed = 0;
+        var deletedTrashPaths = new List<string>();
+        var deletedRecords = new List<(TrashManifestRecord Record, string? ItemsRoot)>();
+        var failureMessages = new List<string>();
 
         foreach (TrashManifestRecord record in manifest.Records.ToList())
         {
@@ -1067,38 +1302,83 @@ public static class MidFdManagedTrashService
             {
                 string validatedTrashPath = _pathValidator.ValidateRecord(record);
                 TryGetItemsRootForTrashPath(record.TrashPath, out string? itemsRoot);
-                if (PathExists(validatedTrashPath))
+                ObjectProbeResult probe = VerifiedFileSystemOperations.Probe(validatedTrashPath);
+                if (probe.Presence == ObjectPresence.Unknown)
                 {
-                    FileOperationService.Delete(validatedTrashPath);
+                    failed++;
+                    string msg = $"状態不明のため保持: {record.OriginalName} ({probe.ErrorMessage})";
+                    failureMessages.Add(msg);
+                    LogService.Warn($"[MidFdTrash] Item state is unknown and preserved in manifest. trash={record.TrashPath}, error={probe.ErrorMessage}");
+                    continue;
+                }
+                if (probe.Presence == ObjectPresence.Present && probe.Stamp is { } stamp)
+                {
+                    FileOperationService.DeleteVerified(validatedTrashPath, stamp, CancellationToken.None, ObjectMatchMode.SameObject);
                     deleted++;
+                    deletedTrashPaths.Add(record.TrashPath);
+                    deletedRecords.Add((record, itemsRoot));
                 }
                 else
                 {
                     cleaned++;
                     LogService.Warn($"[MidFdTrash] Missing item was preserved for explicit missing-record cleanup. trash={record.TrashPath}");
-                    continue;
-                }
-
-                manifest.Records.Remove(record);
-                if (!string.IsNullOrWhiteSpace(itemsRoot))
-                {
-                    pruned += PruneEmptyParents(record.TrashPath, itemsRoot);
                 }
             }
             catch (Exception ex)
             {
+                failed++;
+                failureMessages.Add($"{record.OriginalName}: {ex.Message}");
                 LogService.Warn($"[MidFdTrash] Failed to empty item. trash={record.TrashPath}, error={ex.Message}");
             }
         }
 
-        if (_activeBatchManifest == null)
+        int removedManifestCount = 0;
+        string? manifestError = null;
+        if (deletedTrashPaths.Count > 0)
         {
-            SaveManifest(manifest);
+            var pathSet = new HashSet<string>(deletedTrashPaths, StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                ITrashManifestStore store = RequireManifestStore();
+                removedManifestCount = store.RemoveRecordsByTrashPaths(manifest, pathSet);
+                // JsonTrashManifestStore.RemoveRecordsByTrashPaths only mutates in-memory list; persist explicitly.
+                if (_activeBatchManifest == null && store is JsonTrashManifestStore)
+                {
+                    SaveManifest(manifest);
+                }
+                if (_activeBatchManifest == null)
+                {
+                    manifest = LoadManifest();
+                }
+            }
+            catch (Exception ex)
+            {
+                manifestError = ex.Message;
+                LogService.Error($"[MidFdTrash] EmptyTrash manifest removal failed after physical deletion. deleted={deleted}, failed={failed}", ex);
+            }
+
+            foreach ((TrashManifestRecord rec, string? itemsRoot) in deletedRecords)
+            {
+                if (!string.IsNullOrWhiteSpace(itemsRoot))
+                {
+                    pruned += PruneEmptyParents(rec.TrashPath, itemsRoot);
+                }
+            }
         }
 
         LogService.Info(
-            $"[MidFdTrash] Empty completed. deleted={deleted}, cleaned={cleaned}, " +
-            $"pruned={pruned}, remaining={manifest.Records.Count}");
+            $"[MidFdTrash] Empty completed. deleted={deleted}, removedManifest={removedManifestCount}, " +
+            $"cleaned={cleaned}, failed={failed}, pruned={pruned}, manifestError={(manifestError ?? "none")}, remaining={manifest.Records.Count}");
+
+        return new EmptyTrashResult(
+            deleted,
+            failed,
+            cleaned,
+            removedManifestCount,
+            pruned,
+            deletedTrashPaths,
+            failureMessages,
+            manifestError);
     }
 
     private static void RunRetentionCleanupCore(
@@ -1420,6 +1700,11 @@ public static class MidFdManagedTrashService
 
     internal static string ResolveTrashRootPath(string originalPath)
     {
+        if (!string.IsNullOrWhiteSpace(TrashRootOverrideForTest))
+        {
+            return Path.GetFullPath(TrashRootOverrideForTest);
+        }
+
         string fullPath = Path.GetFullPath(originalPath);
         string? sourceRoot = Path.GetPathRoot(fullPath);
         if (string.IsNullOrWhiteSpace(sourceRoot))
@@ -1440,14 +1725,19 @@ public static class MidFdManagedTrashService
         return trashRoot;
     }
 
-    private static string BuildUniqueTrashPath(string root, string batchId, string itemId, string originalName)
+    private static string BuildUniqueTrashPath(
+        string root,
+        string batchId,
+        string itemId,
+        string originalName,
+        ISet<string>? reservedPaths = null)
     {
         string safeName = SanitizeTrashVisibleName(originalName);
         string directory = Path.Combine(root, ItemsDirectoryName, batchId);
         string itemName = $"{itemId}_{safeName}";
         string candidate = Path.Combine(directory, itemName);
         int suffix = 1;
-        while (PathExists(candidate))
+        while (PathExists(candidate) || (reservedPaths != null && reservedPaths.Contains(Path.GetFullPath(candidate))))
         {
             candidate = Path.Combine(directory, $"{itemName}.{suffix}");
             suffix++;
@@ -1791,17 +2081,33 @@ public static class MidFdManagedTrashService
         }
     }
 
-    private static void RollbackTrashMove(TrashManifestRecord record)
+    private static void RollbackTrashMove(TrashManifestRecord record, VerifiedObjectStamp? expectedObject = null)
     {
         string path = _pathValidator.ValidateRecord(record);
-        if (!PathExists(path))
+        ObjectProbeResult trashProbe = VerifiedFileSystemOperations.Probe(path);
+        ObjectProbeResult originalProbe = VerifiedFileSystemOperations.Probe(record.OriginalPath);
+        if (trashProbe.Presence == ObjectPresence.Missing)
         {
-            if (!PathExists(record.OriginalPath)) throw new IOException($"復旧対象が両方のpathにありません。original={record.OriginalPath}, trash={path}");
+            if (originalProbe.Presence == ObjectPresence.Missing)
+            {
+                throw new IOException($"復旧対象が両方のpathにありません。original={record.OriginalPath}, trash={path}");
+            }
             return;
         }
-        if (PathExists(record.OriginalPath))
-            throw new IOException($"復旧先が存在するため上書きしません。original={record.OriginalPath}, retainedTrash={path}");
-        FileOperationService.Move(path, record.OriginalPath);
+        if (trashProbe.Presence == ObjectPresence.Unknown || trashProbe.Stamp is not { } trashStamp)
+        {
+            throw new IOException($"退避先の状態を確認できないため復旧を中止し、実体を保持しました。original={record.OriginalPath}, retainedTrash={path}");
+        }
+        if (expectedObject is { } expected &&
+            !VerifiedFileSystemOperations.Matches(trashStamp, expected, ObjectMatchMode.SameObject))
+        {
+            throw new IOException($"退避先の実体が元のobjectと一致しないため復旧を中止し、実体を保持しました。original={record.OriginalPath}, retainedTrash={path}");
+        }
+        if (originalProbe.Presence != ObjectPresence.Missing)
+        {
+            throw new IOException($"復旧先が存在するか状態不明のため上書きしません。original={record.OriginalPath}, retainedTrash={path}");
+        }
+        FileOperationService.MoveVerified(path, record.OriginalPath, trashStamp, CancellationToken.None, ObjectMatchMode.SameObject, suppressLogging: true);
     }
 
     private static void RollbackTrashRestore(TrashManifestRecord record)
@@ -1859,21 +2165,278 @@ public static class MidFdManagedTrashService
     internal static void RegisterNewTrashRecordsPublic(IEnumerable<TrashManifestRecord> records)
     {
         using IDisposable mutation = EnterMutation();
-        RegisterNewTrashRecords(records);
+        ManagedTrashRegistrationResult result = RegisterNewTrashRecordsWithResult(records);
+        if (result.HasNonRegistered)
+        {
+            List<Exception> errors = [];
+            if (result.RegistrationException != null) errors.Add(result.RegistrationException);
+            foreach (ManagedTrashRegistrationItemResult item in result.Items.Where(i => i.Outcome != ManagedTrashRegistrationOutcome.Registered))
+            {
+                if (!string.IsNullOrWhiteSpace(item.ErrorMessage))
+                {
+                    errors.Add(new IOException(item.ErrorMessage));
+                }
+            }
+            if (errors.Count == 1) throw errors[0];
+            if (errors.Count > 1) throw new AggregateException("管理ゴミ箱の台帳登録に失敗し、一部実体を復旧または保留しました。", errors);
+            throw new IOException("管理ゴミ箱の台帳登録が完了しませんでした。");
+        }
     }
 
-    private static void RegisterNewTrashRecords(IEnumerable<TrashManifestRecord> records)
+    internal static ManagedTrashRegistrationResult RegisterNewTrashRecordsWithResultPublic(IEnumerable<TrashManifestRecord> records)
+    {
+        using IDisposable mutation = EnterMutation();
+        return RegisterNewTrashRecordsWithResult(records);
+    }
+
+    internal static IReadOnlyList<ManagedTrashRecoveryRecord> GetPendingRecoveryRecords()
+    {
+        lock (StartupSync)
+        {
+            return _recoveryJournal.Load();
+        }
+    }
+
+    internal static void RecoverPendingItemToPath(string attemptId, string destinationPath)
+    {
+        using IDisposable mutation = EnterMutation();
+        if (string.IsNullOrWhiteSpace(attemptId))
+        {
+            throw new ArgumentException("attemptId が空です。", nameof(attemptId));
+        }
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            throw new ArgumentException("復元先パスが空です。", nameof(destinationPath));
+        }
+
+        List<ManagedTrashRecoveryRecord> records = _recoveryJournal.Load();
+        ManagedTrashRecoveryRecord? record = records.FirstOrDefault(r =>
+            string.Equals(r.AttemptId, attemptId, StringComparison.OrdinalIgnoreCase));
+        if (record == null)
+        {
+            throw new FileNotFoundException("指定された復旧記録が見つかりません。", attemptId);
+        }
+
+        // 1. Reload persistent manifest and refuse to recover an already-committed InTrash attempt.
+        // If manifest reload fails, abort conservatively without modifying files or the recovery journal.
+        TrashManifest reloadedManifest;
+        try
+        {
+            reloadedManifest = RequireManifestStore().Load();
+        }
+        catch (Exception loadEx)
+        {
+            throw new IOException(
+                $"永続台帳を読み直せないため、復旧保留からの復元を中止しました（実体と復旧記録は保持されています）: {loadEx.Message}",
+                loadEx);
+        }
+
+        string validatedTrashPath = _pathValidator.ValidatePath(record.TrashPath);
+        bool alreadyRegistered = reloadedManifest.Records.Any(r =>
+            r.Status == TrashRecordStatus.InTrash &&
+            string.Equals(r.BatchId, record.BatchId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(r.ItemId, record.ItemId, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(r.TrashPath) &&
+            string.Equals(Path.GetFullPath(r.TrashPath), validatedTrashPath, StringComparison.OrdinalIgnoreCase));
+        if (alreadyRegistered)
+        {
+            throw new IOException(
+                $"この試行は既に管理ゴミ箱台帳に登録済みのため、復旧保留から復元できません（実体・台帳・復旧記録は保持されています）。通常の管理ゴミ箱から復元してください: {validatedTrashPath}");
+        }
+
+        // 2. Require persisted ExpectedObject identity and verify it matches the current trash object.
+        if (record.ExpectedObject is not { } expected)
+        {
+            throw new IOException(
+                $"元の実体識別情報（ExpectedObject）が復旧記録にないため復元を中止しました（実体と復旧記録は保持されています）: {validatedTrashPath}");
+        }
+
+        ObjectProbeResult trashProbe = VerifiedFileSystemOperations.Probe(validatedTrashPath);
+        if (trashProbe.Presence != ObjectPresence.Present || trashProbe.Stamp is not { } trashStamp)
+        {
+            throw new IOException(
+                $"退避先の実体を確認できないため復元を中止しました（実体と復旧記録は保持されています）: {validatedTrashPath}");
+        }
+        if (!VerifiedFileSystemOperations.Matches(trashStamp, expected, ObjectMatchMode.SameObject))
+        {
+            throw new IOException(
+                $"退避先の実体が元のobjectと一致しないため復元を中止しました（実体と復旧記録は保持されています）: {validatedTrashPath}");
+        }
+
+        string fullDest = Path.GetFullPath(destinationPath);
+        ObjectProbeResult destProbe = VerifiedFileSystemOperations.Probe(fullDest);
+        if (destProbe.Presence != ObjectPresence.Missing)
+        {
+            throw new IOException(
+                $"復元先が存在するか状態不明のため上書きしません（実体と復旧記録は保持されています）: {fullDest}");
+        }
+
+        string? destDir = Path.GetDirectoryName(fullDest);
+        if (!string.IsNullOrWhiteSpace(destDir))
+        {
+            Directory.CreateDirectory(destDir);
+        }
+
+        FileOperationService.MoveVerified(
+            validatedTrashPath,
+            fullDest,
+            trashStamp,
+            CancellationToken.None,
+            ObjectMatchMode.SameObject,
+            suppressLogging: false);
+
+        _recoveryJournal.RemoveByAttemptId(attemptId);
+    }
+
+    private static ManagedTrashRegistrationResult RegisterNewTrashRecordsWithResult(IEnumerable<TrashManifestRecord> records)
     {
         List<TrashManifestRecord> recordList = records.ToList();
         if (recordList.Count == 0)
         {
-            return;
+            return new ManagedTrashRegistrationResult(Array.Empty<ManagedTrashRegistrationItemResult>());
         }
 
         TrashManifest manifest = _activeBatchManifest ?? LoadManifest();
+        ITrashManifestStore store = RequireManifestStore();
         var appendSw = Stopwatch.StartNew();
-        RequireManifestStore().RegisterNewRecords(manifest, recordList);
+        try
+        {
+            RegistrationFailureHookForTest?.Invoke(recordList, false);
+            store.RegisterNewRecords(manifest, recordList);
+            if (store is JsonTrashManifestStore)
+            {
+                // Persist JSON manifest immediately so reload verification reflects the real disk state.
+                store.Save(manifest);
+            }
+            RegistrationFailureHookForTest?.Invoke(recordList, true);
+        }
+        catch (Exception registerEx)
+        {
+            // Reload persistent manifest and verify per-item state using strict 4-field match.
+            TrashManifest? reloaded;
+            try
+            {
+                reloaded = store.Load();
+            }
+            catch (Exception reloadEx)
+            {
+                LogService.Error("[MidFdTrash] Failed to reload manifest after RegisterNewRecords failure; preserving all moved files and recovery records.", reloadEx);
+                List<ManagedTrashRegistrationItemResult> unknownItems = recordList
+                    .Select(r =>
+                    {
+                        TryUpdateRecoveryStateByTrashPath(r.TrashPath, ManagedTrashRecoveryState.Unknown, reloadEx.Message);
+                        return new ManagedTrashRegistrationItemResult(
+                            r,
+                            ManagedTrashRegistrationOutcome.RecoveryPending,
+                            $"台帳の再読込に失敗したため実体を保持しました: {r.TrashPath} ({reloadEx.Message})");
+                    })
+                    .ToList();
+                return new ManagedTrashRegistrationResult(unknownItems, new AggregateException(registerEx, reloadEx));
+            }
+
+            List<ManagedTrashRecoveryRecord> journalSnapshot;
+            try
+            {
+                journalSnapshot = _recoveryJournal.Load();
+            }
+            catch
+            {
+                journalSnapshot = new List<ManagedTrashRecoveryRecord>();
+            }
+            var journalByTrashPath = journalSnapshot
+                .Where(j => !string.IsNullOrWhiteSpace(j.TrashPath))
+                .GroupBy(j => Path.GetFullPath(j.TrashPath), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Last(), StringComparer.OrdinalIgnoreCase);
+
+            // Strict 4-field match: BatchId, ItemId, TrashPath, Status == InTrash must ALL match.
+            var committedKeys = new HashSet<string>(
+                reloaded.Records
+                    .Where(r => r.Status == TrashRecordStatus.InTrash && !string.IsNullOrWhiteSpace(r.TrashPath))
+                    .Select(r => $"{r.BatchId}\0{r.ItemId}\0{r.TrashPath}"),
+                StringComparer.OrdinalIgnoreCase);
+
+            var outcomeByIndex = new ManagedTrashRegistrationItemResult[recordList.Count];
+            var attemptIdsToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var trashPathsToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool journalStateDirty = false;
+            for (int i = recordList.Count - 1; i >= 0; i--)
+            {
+                TrashManifestRecord record = recordList[i];
+                string recordKey = $"{record.BatchId}\0{record.ItemId}\0{record.TrashPath}";
+                if (committedKeys.Contains(recordKey))
+                {
+                    UncommittedJsonMoves.RemoveAll(m => string.Equals(m.TrashPath, record.TrashPath, StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrWhiteSpace(record.TrashPath)) trashPathsToRemove.Add(record.TrashPath);
+                    outcomeByIndex[i] = new ManagedTrashRegistrationItemResult(
+                        record,
+                        ManagedTrashRegistrationOutcome.Registered);
+                    continue;
+                }
+
+                ManagedTrashRecoveryRecord? jRec = null;
+                if (!string.IsNullOrWhiteSpace(record.TrashPath))
+                {
+                    journalByTrashPath.TryGetValue(Path.GetFullPath(record.TrashPath), out jRec);
+                }
+
+                try
+                {
+                    RollbackTrashMove(record, jRec?.ExpectedObject);
+                    manifest.Records.RemoveAll(x => string.Equals(x.TrashPath, record.TrashPath, StringComparison.OrdinalIgnoreCase));
+                    UncommittedJsonMoves.RemoveAll(m => string.Equals(m.TrashPath, record.TrashPath, StringComparison.OrdinalIgnoreCase));
+                    if (jRec != null)
+                    {
+                        attemptIdsToRemove.Add(jRec.AttemptId);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(record.TrashPath))
+                    {
+                        trashPathsToRemove.Add(record.TrashPath);
+                    }
+                    outcomeByIndex[i] = new ManagedTrashRegistrationItemResult(
+                        record,
+                        ManagedTrashRegistrationOutcome.RolledBack,
+                        $"台帳登録失敗のため元の場所へ復旧しました: {record.OriginalPath}");
+                }
+                catch (Exception rollbackEx)
+                {
+                    LogService.Error(
+                        $"[MidFdTrash] Uncommitted move rollback failed; preserving both paths and recovery journal. original={record.OriginalPath}, retainedTrash={record.TrashPath}",
+                        rollbackEx);
+                    if (jRec != null)
+                    {
+                        jRec.State = ManagedTrashRecoveryState.Conflict;
+                        jRec.LastError = rollbackEx.Message;
+                        journalStateDirty = true;
+                    }
+                    outcomeByIndex[i] = new ManagedTrashRegistrationItemResult(
+                        record,
+                        ManagedTrashRegistrationOutcome.RecoveryPending,
+                        $"復旧保留（実体と復旧記録を保持）: original={record.OriginalPath}, retainedTrash={record.TrashPath} ({rollbackEx.Message})");
+                }
+            }
+
+            if (attemptIdsToRemove.Count > 0 || trashPathsToRemove.Count > 0 || journalStateDirty)
+            {
+                journalSnapshot.RemoveAll(r =>
+                    (!string.IsNullOrWhiteSpace(r.AttemptId) && attemptIdsToRemove.Contains(r.AttemptId)) ||
+                    (!string.IsNullOrWhiteSpace(r.TrashPath) && trashPathsToRemove.Contains(r.TrashPath)));
+                _recoveryJournal.Save(journalSnapshot);
+                _activeBatchRecoveryRecords?.RemoveAll(r =>
+                    (!string.IsNullOrWhiteSpace(r.AttemptId) && attemptIdsToRemove.Contains(r.AttemptId)) ||
+                    (!string.IsNullOrWhiteSpace(r.TrashPath) && trashPathsToRemove.Contains(r.TrashPath)));
+            }
+
+            return new ManagedTrashRegistrationResult(outcomeByIndex, registerEx);
+        }
+
         appendSw.Stop();
+
+        var registeredSet = new HashSet<string>(
+            recordList.Select(r => r.TrashPath).Where(p => !string.IsNullOrWhiteSpace(p)),
+            StringComparer.OrdinalIgnoreCase);
+        UncommittedJsonMoves.RemoveAll(m => registeredSet.Contains(m.TrashPath));
+        _recoveryJournal.RemoveBatch(new HashSet<string>(StringComparer.OrdinalIgnoreCase), registeredSet);
+        _activeBatchRecoveryRecords?.RemoveAll(r => !string.IsNullOrWhiteSpace(r.TrashPath) && registeredSet.Contains(r.TrashPath));
 
         _manifestAppendCount += recordList.Count;
         _manifestAppendMs += appendSw.ElapsedMilliseconds;
@@ -1883,10 +2446,26 @@ public static class MidFdManagedTrashService
         _lastManifestStatusUpdateMs += appendSw.ElapsedMilliseconds;
         _manifestRecordCountAfter = manifest.Records.Count;
 
-        if (_activeBatchManifest == null)
+        return new ManagedTrashRegistrationResult(
+            recordList.Select(r => new ManagedTrashRegistrationItemResult(r, ManagedTrashRegistrationOutcome.Registered)).ToList());
+    }
+
+    private static void TryUpdateRecoveryStateByTrashPath(string trashPath, ManagedTrashRecoveryState state, string error)
+    {
+        if (string.IsNullOrWhiteSpace(trashPath)) return;
+        try
         {
-            // Already saved by ManifestStore in SQLite mode, but JSON needs Save.
-            SaveManifest(manifest);
+            List<ManagedTrashRecoveryRecord> records = _recoveryJournal.Load();
+            ManagedTrashRecoveryRecord? rec = records.FirstOrDefault(r =>
+                string.Equals(r.TrashPath, trashPath, StringComparison.OrdinalIgnoreCase));
+            if (rec != null)
+            {
+                _recoveryJournal.UpdateState(rec.AttemptId, state, error);
+            }
+        }
+        catch
+        {
+            // Preserve existing journal entry.
         }
     }
 

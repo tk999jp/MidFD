@@ -22,13 +22,14 @@ public sealed class BrowserLoadCoordinator
 
     private DirectorySnapshot? _snapshot;
 
-    private sealed record SnapshotEntry(DirectoryInfo? Directory, FileInfo? File);
+    private sealed record SnapshotEntry(DirectoryInfo? Directory, FileInfo? File, UncServerShareEntry? NetworkShare = null);
     private sealed record DirectorySnapshot(
         SnapshotKey Key,
-        DirectoryInfo Directory,
+        DirectoryInfo? Directory,
         DirectoryResult Result,
         IReadOnlyList<SnapshotEntry> Entries,
-        IReadOnlyDictionary<string, bool> PathKinds);
+        IReadOnlyDictionary<string, bool> PathKinds,
+        bool IsServerRoot);
 
     private sealed record SnapshotKey(
         string Path,
@@ -37,7 +38,9 @@ public sealed class BrowserLoadCoordinator
         bool ShowHiddenFiles,
         SortKind SortKind,
         bool SortAscending,
-        string FilterLockSignature);
+        string FilterLockSignature,
+        long ShareDataGeneration = -1,
+        int SharePhase = -1);
 
     internal sealed class SnapshotScope : IDisposable
     {
@@ -94,6 +97,8 @@ public sealed class BrowserLoadCoordinator
         SnapshotPolicy SnapshotPolicy)
     {
         public bool RequireFocusTarget { get; init; }
+        public string? TargetTabId { get; init; }
+        internal UncServerShareListingState? ServerShareListing { get; init; }
     }
 
     public sealed record DirectoryLoadResult(
@@ -119,6 +124,10 @@ public sealed class BrowserLoadCoordinator
 
         public bool SnapshotPathKindsAreFresh { get; init; }
         public bool FocusTargetFound { get; init; }
+        public int RequestedLastIndex { get; init; }
+        public bool IsUncServerRoot { get; init; }
+        internal UncServerShareListingPhase? ServerShareListingPhase { get; init; }
+        public string? ServerShareErrorMessage { get; init; }
     }
 
     public void InvalidateSnapshot() => _snapshot = null;
@@ -132,9 +141,9 @@ public sealed class BrowserLoadCoordinator
     {
         paths = Array.Empty<string>();
         DirectorySnapshot? snapshot = _snapshot;
-        if (snapshot == null || !string.Equals(
+        if (snapshot == null || snapshot.IsServerRoot || !string.Equals(
                 snapshot.Key.Path,
-                new DirectoryInfo(expectedPath).FullName,
+                NormalizeSnapshotPath(expectedPath),
                 StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -164,9 +173,9 @@ public sealed class BrowserLoadCoordinator
     {
         pathKinds = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         DirectorySnapshot? snapshot = _snapshot;
-        if (snapshot == null || !string.Equals(
+        if (snapshot == null || snapshot.IsServerRoot || !string.Equals(
                 snapshot.Key.Path,
-                new DirectoryInfo(expectedPath).FullName,
+                NormalizeSnapshotPath(expectedPath),
                 StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -181,6 +190,16 @@ public sealed class BrowserLoadCoordinator
         string prefix,
         out int globalIndex)
     {
+        return TryFindCurrentSnapshotPrefixIndex(expectedPath, prefix, startIndex: 0, wrap: false, out globalIndex);
+    }
+
+    public bool TryFindCurrentSnapshotPrefixIndex(
+        string expectedPath,
+        string prefix,
+        int startIndex,
+        bool wrap,
+        out int globalIndex)
+    {
         globalIndex = -1;
         if (string.IsNullOrEmpty(prefix))
         {
@@ -190,19 +209,68 @@ public sealed class BrowserLoadCoordinator
         DirectorySnapshot? snapshot = _snapshot;
         if (snapshot == null || !string.Equals(
                 snapshot.Key.Path,
-                new DirectoryInfo(expectedPath).FullName,
+                NormalizeSnapshotPath(expectedPath),
                 StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        for (int index = 0; index < snapshot.Entries.Count; index++)
+        int count = snapshot.Entries.Count;
+        if (count <= 0)
         {
-            SnapshotEntry entry = snapshot.Entries[index];
-            string? name = entry.Directory?.Name ?? entry.File?.Name;
-            if (name != null && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        }
+
+        int clampedStart = Math.Clamp(startIndex, 0, count);
+        for (int index = clampedStart; index < count; index++)
+        {
+            if (IsSnapshotEntryPrefixMatch(snapshot.Entries[index], prefix))
             {
                 globalIndex = index;
+                return true;
+            }
+        }
+
+        if (wrap)
+        {
+            for (int index = 0; index < clampedStart; index++)
+            {
+                if (IsSnapshotEntryPrefixMatch(snapshot.Entries[index], prefix))
+                {
+                    globalIndex = index;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal bool TryResolveCurrentServerShareTarget(
+        string expectedServerRoot,
+        string? candidatePath,
+        out UncServerShareEntry share)
+    {
+        share = default!;
+        if (string.IsNullOrWhiteSpace(candidatePath) ||
+            !NetworkPathResolutionPolicy.TryGetUncServerRoot(expectedServerRoot, out string canonicalRoot))
+        {
+            return false;
+        }
+
+        DirectorySnapshot? snapshot = _snapshot;
+        if (snapshot == null || !snapshot.IsServerRoot ||
+            !string.Equals(snapshot.Key.Path, canonicalRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        foreach (SnapshotEntry entry in snapshot.Entries)
+        {
+            if (entry.NetworkShare != null &&
+                string.Equals(entry.NetworkShare.FullPath, candidatePath, StringComparison.OrdinalIgnoreCase))
+            {
+                share = entry.NetworkShare;
                 return true;
             }
         }
@@ -210,8 +278,33 @@ public sealed class BrowserLoadCoordinator
         return false;
     }
 
+    private static string NormalizeSnapshotPath(string path)
+    {
+        return NetworkPathResolutionPolicy.TryGetUncServerRoot(path, out string serverRoot)
+            ? serverRoot
+            : new DirectoryInfo(path).FullName;
+    }
+
+    private static bool IsSnapshotEntryPrefixMatch(SnapshotEntry entry, string prefix)
+    {
+        if (entry.Directory == null && entry.File == null && entry.NetworkShare == null)
+        {
+            return false;
+        }
+
+        string? name = entry.Directory?.Name ?? entry.File?.Name ?? entry.NetworkShare?.ShareName;
+        return name != null &&
+               !string.Equals(name, "..", StringComparison.Ordinal) &&
+               name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
     public DirectoryLoadResult Execute(DirectoryLoadRequest request)
     {
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(request.TargetPath, out string serverRoot))
+        {
+            return ExecuteServerRoot(request, serverRoot);
+        }
+
         var dirInfo = new DirectoryInfo(request.TargetPath);
         string newPath = dirInfo.FullName;
         string previousPath = request.CurrentPath;
@@ -260,7 +353,8 @@ public sealed class BrowserLoadCoordinator
                 dirInfo,
                 result,
                 entries,
-                BuildSnapshotPathKinds(entries));
+                BuildSnapshotPathKinds(entries),
+                IsServerRoot: false);
         }
 
         int totalItemCount = entries.Count;
@@ -328,6 +422,16 @@ public sealed class BrowserLoadCoordinator
         string filterPattern,
         TabFilterLockState? filterLock)
     {
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(targetPath, out _))
+        {
+            return false;
+        }
+
+        if (NetworkPathResolutionPolicy.TryGetUncShareRootParent(targetPath, out _, out _))
+        {
+            return !TabFilterLockService.IsActive(filterPattern, filterLock);
+        }
+
         return new DirectoryInfo(targetPath).Parent != null
             && !TabFilterLockService.IsActive(filterPattern, filterLock);
     }
@@ -378,8 +482,8 @@ public sealed class BrowserLoadCoordinator
             {
                 return index;
             }
-            string? fullName = entry.Directory?.FullName ?? entry.File?.FullName;
-            string? name = entry.Directory?.Name ?? entry.File?.Name;
+            string? fullName = entry.Directory?.FullName ?? entry.File?.FullName ?? entry.NetworkShare?.FullPath;
+            string? name = entry.Directory?.Name ?? entry.File?.Name ?? entry.NetworkShare?.ShareName;
             if (string.Equals(fullName, focusTargetName, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, focusTargetName, StringComparison.OrdinalIgnoreCase))
             {
@@ -400,6 +504,14 @@ public sealed class BrowserLoadCoordinator
         for (int logicalIndex = pageStart; logicalIndex < end; logicalIndex++)
         {
             SnapshotEntry entry = entries[logicalIndex];
+            if (entry.NetworkShare != null)
+            {
+                items.Add(BrowserItemDataFactory.CreateNetworkShare(
+                    entry.NetworkShare.ShareName,
+                    entry.NetworkShare.FullPath,
+                    request.ShowDirectoryMarker));
+                continue;
+            }
             if (entry.Directory == null && entry.File == null)
             {
                 items.Add(BrowserItemDataFactory.CreateParent());
@@ -417,5 +529,166 @@ public sealed class BrowserLoadCoordinator
         }
 
         return items;
+    }
+
+    private DirectoryLoadResult ExecuteServerRoot(DirectoryLoadRequest request, string serverRoot)
+    {
+        string previousNormalized = NavigationService.NormalizeDirectoryForCompare(request.CurrentPath);
+        bool isReload = string.Equals(previousNormalized, serverRoot, StringComparison.OrdinalIgnoreCase);
+        string? focusTargetName = request.FocusTargetName;
+
+        if (isReload && request.SnapshotPolicy == SnapshotPolicy.RebuildSnapshot && string.IsNullOrEmpty(focusTargetName))
+        {
+            focusTargetName = request.CurrentItemFullName;
+        }
+
+        UncServerShareListingState listing = request.ServerShareListing ??
+            new UncServerShareListingState(
+                serverRoot,
+                0,
+                UncServerShareListingPhase.Loading,
+                Array.Empty<UncServerShareEntry>(),
+                null);
+
+        SnapshotKey key = CreateSnapshotKey(request, serverRoot, listing.RequestGeneration, (int)listing.Phase);
+        if (request.SnapshotPolicy == SnapshotPolicy.RebuildSnapshot)
+        {
+            _snapshot = null;
+        }
+
+        bool reusedSnapshot = _snapshot is not null && _snapshot.Key == key;
+        IReadOnlyList<SnapshotEntry> entries;
+        var statusMessages = new List<string>();
+        int rawCount;
+
+        if (reusedSnapshot)
+        {
+            entries = _snapshot!.Entries;
+            rawCount = _snapshot.Result.RawDirectoryEntryCount;
+        }
+        else
+        {
+            rawCount = listing.Shares.Count;
+            var filtered = new List<UncServerShareEntry>(rawCount);
+            bool regexFailed = false;
+            foreach (UncServerShareEntry share in listing.Shares)
+            {
+                if (string.IsNullOrEmpty(request.FilterPattern))
+                {
+                    filtered.Add(share);
+                    continue;
+                }
+
+                try
+                {
+                    if (NamePatternMatcher.IsMatch(share.ShareName, request.FilterPattern, request.FilterUseRegex))
+                    {
+                        filtered.Add(share);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (request.FilterUseRegex && !regexFailed)
+                    {
+                        regexFailed = true;
+                        statusMessages.Add($"Filter Error: {ex.Message}");
+                    }
+                }
+            }
+
+            if (request.FilterLock is { Enabled: true } fl &&
+                (fl.IncludeExtensions.Count > 0 || fl.ModifiedFromLocal.HasValue || fl.ModifiedToLocal.HasValue || fl.GitUnignoredOnly))
+            {
+                statusMessages.Add("サーバールートでは名前フィルタ条件のみ適用します。");
+            }
+
+            filtered.Sort((a, b) =>
+            {
+                int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ShareName, b.ShareName);
+                return request.SortAscending ? cmp : -cmp;
+            });
+
+            entries = filtered.Select(static s => new SnapshotEntry(null, null, s)).ToArray();
+            var result = new DirectoryResult
+            {
+                SelectedDirs = new List<DirectoryInfo>(),
+                SelectedFiles = new List<FileInfo>(),
+                RawDirectoryEntryCount = rawCount,
+                FilterErrorMessages = statusMessages
+            };
+            _snapshot = new DirectorySnapshot(
+                key,
+                null,
+                result,
+                entries,
+                new ReadOnlyDictionary<string, bool>(new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)),
+                IsServerRoot: true);
+        }
+
+        int totalItemCount = entries.Count;
+        int resolvedFocusIndex = ResolveFocusIndex(entries, focusTargetName);
+        int lastIndex = BrowserPageIndex.ClampGlobalIndex(
+            resolvedFocusIndex >= 0 ? resolvedFocusIndex : request.LastIndex,
+            totalItemCount);
+        int pageStart = BrowserPageIndex.GetPageStartForTotal(lastIndex, totalItemCount, request.ItemsPerPage);
+        var itemBuildStopwatch = Stopwatch.StartNew();
+        List<BrowserItemData> items = BuildItems(entries, request, pageStart);
+        itemBuildStopwatch.Stop();
+
+        return new DirectoryLoadResult(
+            serverRoot,
+            previousNormalized,
+            isReload,
+            focusTargetName,
+            lastIndex,
+            request.IsHistoryNavigation,
+            request.SuppressRecent,
+            items,
+            totalItemCount,
+            rawCount,
+            pageStart,
+            0,
+            itemBuildStopwatch.ElapsedMilliseconds,
+            items.Count,
+            reusedSnapshot,
+            reusedSnapshot ? Array.Empty<string>() : statusMessages)
+        {
+            SnapshotPathKinds = _snapshot!.PathKinds,
+            SnapshotPathKindsAreFresh = !reusedSnapshot,
+            FocusTargetFound = resolvedFocusIndex >= 0,
+            RequestedLastIndex = request.LastIndex,
+            IsUncServerRoot = true,
+            ServerShareListingPhase = listing.Phase,
+            ServerShareErrorMessage = listing.ErrorMessage
+        };
+    }
+
+    private static SnapshotKey CreateSnapshotKey(
+        DirectoryLoadRequest request,
+        string normalizedPath,
+        long shareGeneration,
+        int sharePhase)
+    {
+        TabFilterLockState? filterLock = request.FilterLock;
+        string filterLockSignature = filterLock == null
+            ? string.Empty
+            : string.Join(
+                "|",
+                filterLock.Enabled,
+                filterLock.ExtensionText,
+                string.Join(",", filterLock.IncludeExtensions.OrderBy(static value => value, StringComparer.OrdinalIgnoreCase)),
+                filterLock.ModifiedFromLocal?.Ticks,
+                filterLock.ModifiedToLocal?.Ticks,
+                filterLock.GitUnignoredOnly);
+        return new SnapshotKey(
+            normalizedPath,
+            request.FilterPattern,
+            request.FilterUseRegex,
+            request.ShowHiddenFiles,
+            request.SortKind,
+            request.SortAscending,
+            filterLockSignature,
+            shareGeneration,
+            sharePhase);
     }
 }

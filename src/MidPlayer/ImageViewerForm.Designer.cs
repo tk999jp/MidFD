@@ -75,14 +75,14 @@ partial class ImageViewerForm
         this.menuClose});
         this.menuFile.Name = "menuFile";
         this.menuFile.Size = new System.Drawing.Size(37, 20);
-        this.menuFile.Text = "ファイル(&F)";
+        this.menuFile.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.menu.file");
         //
         // menuOpen
         //
         this.menuOpen.Name = "menuOpen";
         this.menuOpen.ShortcutKeys = ((System.Windows.Forms.Keys)((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.O)));
         this.menuOpen.Size = new System.Drawing.Size(204, 22);
-        this.menuOpen.Text = "メディアを開く(&O)";
+        this.menuOpen.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.menu.open");
         this.menuOpen.Click += new System.EventHandler(this.menuOpen_Click);
         //
         // menuSaveAs
@@ -90,14 +90,14 @@ partial class ImageViewerForm
         this.menuSaveAs.Name = "menuSaveAs";
         this.menuSaveAs.ShortcutKeys = ((System.Windows.Forms.Keys)((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.Shift | System.Windows.Forms.Keys.S)));
         this.menuSaveAs.Size = new System.Drawing.Size(204, 22);
-        this.menuSaveAs.Text = "名前をつけて保存(&A)";
+        this.menuSaveAs.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.menu.saveAs");
         this.menuSaveAs.Click += new System.EventHandler(this.menuSaveAs_Click);
         //
         // menuClose
         //
         this.menuClose.Name = "menuClose";
         this.menuClose.Size = new System.Drawing.Size(204, 22);
-        this.menuClose.Text = "閉じる(&C)";
+        this.menuClose.Text = MidFD.Localization.AppLocalization.Current.Get("common.close");
         this.menuClose.Click += new System.EventHandler(this.menuClose_Click);
         //
         // menuEdit
@@ -107,14 +107,14 @@ partial class ImageViewerForm
         this.menuPaste});
         this.menuEdit.Name = "menuEdit";
         this.menuEdit.Size = new System.Drawing.Size(39, 20);
-        this.menuEdit.Text = "編集(&E)";
+        this.menuEdit.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.menu.edit");
         //
         // menuCopy
         //
         this.menuCopy.Name = "menuCopy";
         this.menuCopy.ShortcutKeys = ((System.Windows.Forms.Keys)((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.C)));
         this.menuCopy.Size = new System.Drawing.Size(180, 22);
-        this.menuCopy.Text = "画像をコピー(&C)";
+        this.menuCopy.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.menu.copyImage");
         this.menuCopy.Click += new System.EventHandler(this.menuCopy_Click);
         //
         // menuPaste
@@ -122,7 +122,7 @@ partial class ImageViewerForm
         this.menuPaste.Name = "menuPaste";
         this.menuPaste.ShortcutKeys = ((System.Windows.Forms.Keys)((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.V)));
         this.menuPaste.Size = new System.Drawing.Size(180, 22);
-        this.menuPaste.Text = "画像を貼り付け(&V)";
+        this.menuPaste.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.menu.pasteImage");
         this.menuPaste.Click += new System.EventHandler(this.menuPaste_Click);
         //
         // statusStrip1
@@ -146,7 +146,7 @@ partial class ImageViewerForm
         this.statusLabel.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
         this.statusLabel.BackColor = System.Drawing.SystemColors.Control;
         this.statusLabel.ForeColor = System.Drawing.SystemColors.ControlText;
-        this.statusLabel.Text = "倍率 0%";
+        this.statusLabel.Text = MidFD.Localization.AppLocalization.Current.Format("viewer.status.zoomPercent", 0);
         //
         // decoderStatusLabel
         //
@@ -160,8 +160,8 @@ partial class ImageViewerForm
         // _imagePresentationLockButton
         //
         this._imagePresentationLockButton.Alignment = System.Windows.Forms.ToolStripItemAlignment.Right;
-        this._imagePresentationLockButton.AccessibleName = "固定: OFF（追従）";
-        this._imagePresentationLockButton.AccessibleDescription = "クリックすると現在の画像を固定します。";
+        this._imagePresentationLockButton.AccessibleName = MidFD.Localization.AppLocalization.Current.Get("viewer.lock.following");
+        this._imagePresentationLockButton.AccessibleDescription = MidFD.Localization.AppLocalization.Current.Get("viewer.lock.followingDescription");
         this._imagePresentationLockButton.AccessibleRole = System.Windows.Forms.AccessibleRole.CheckButton;
         this._imagePresentationLockButton.AutoSize = true;
         this._imagePresentationLockButton.CheckOnClick = false;
@@ -170,8 +170,8 @@ partial class ImageViewerForm
         this._imagePresentationLockButton.Name = "imagePresentationLockButton";
         this._imagePresentationLockButton.Overflow = System.Windows.Forms.ToolStripItemOverflow.Never;
         this._imagePresentationLockButton.Size = new System.Drawing.Size(111, 17);
-        this._imagePresentationLockButton.Text = "固定: OFF（追従）";
-        this._imagePresentationLockButton.ToolTipText = "固定: OFF（追従）。クリックすると現在の画像を固定します。";
+        this._imagePresentationLockButton.Text = MidFD.Localization.AppLocalization.Current.Get("viewer.lock.following");
+        this._imagePresentationLockButton.ToolTipText = MidFD.Localization.AppLocalization.Current.Get("viewer.lock.followingTooltip");
         this._imagePresentationLockButton.Visible = false;
         //
         // ImageViewerForm

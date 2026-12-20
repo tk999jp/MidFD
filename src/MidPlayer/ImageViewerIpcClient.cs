@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
+using MidFD.Localization;
 using MidFD.Services;
 using MidFD.ViewerIpc;
 
@@ -23,6 +24,7 @@ internal sealed class ImageViewerIpcClient : IAsyncDisposable
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
     private bool _connected;
+    private bool _susieSettingsApplicationFailed;
     private long? _lastOpenRequestId;
     private long _visibilityGeneration;
     private Task? _writeTask;
@@ -316,6 +318,12 @@ internal sealed class ImageViewerIpcClient : IAsyncDisposable
         {
             case "open" when !string.IsNullOrWhiteSpace(message.Path):
                 _lastOpenRequestId = message.RequestId;
+                bool isVideoRequest = string.Equals(message.MediaKind, "Video", StringComparison.OrdinalIgnoreCase);
+                if (!isVideoRequest && _susieSettingsApplicationFailed)
+                {
+                    form.RejectMediaLoad(message.Path, message.RequestId);
+                    break;
+                }
                 if (message.PresentationMode is { } requestedPresentationMode
                     && message.PresentationGeneration is { } requestedPresentationGeneration)
                 {
@@ -368,7 +376,8 @@ internal sealed class ImageViewerIpcClient : IAsyncDisposable
                     }
                     else
                     {
-                        form.FailVideoLoadRequest(message.Path, message.RequestId, $"動画要求の種類を認識できません: {message.VideoLoadMode}");
+                        form.FailVideoLoadRequest(message.Path, message.RequestId,
+                            AppLocalization.Current.Format("viewer.error.invalidVideoLoadMode", message.VideoLoadMode));
                     }
                 }
                 else
@@ -416,6 +425,19 @@ internal sealed class ImageViewerIpcClient : IAsyncDisposable
             case ViewerIpcMessage.TypeSetReusePolicy when message.ReuseOnUserClose.HasValue:
                 form.SetReuseOnUserClose(message.ReuseOnUserClose.Value);
                 break;
+            case ViewerIpcMessage.TypeUpdateSusieSettings:
+            {
+                bool success = form.TryApplySusiePluginSettings(message.SettingsJson, out string errorMessage);
+                _susieSettingsApplicationFailed = !success;
+                TrySend(new ViewerIpcMessage
+                {
+                    Type = ViewerIpcMessage.TypeSusieSettingsUpdateResult,
+                    ViewerId = _viewerId,
+                    Success = success,
+                    ErrorMessage = success ? null : errorMessage
+                });
+                break;
+            }
             case "set-bounds" when message.X.HasValue && message.Y.HasValue && message.Width is > 0 && message.Height is > 0:
                 form.StartPosition = FormStartPosition.Manual;
                 form.SetBounds(message.X.Value, message.Y.Value, message.Width.Value, message.Height.Value);

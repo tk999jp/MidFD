@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 using MidFD.Models;
+using MidFD.Services;
 
 namespace MidFD.Dialogs;
 
@@ -43,7 +44,7 @@ public sealed class MarkSlotManagementDialog : Form
 
             var okButton = new Button
             {
-                Text = "OK",
+                Text = UiText.Get("dialog.mark_slot_management.ok"),
                 DialogResult = DialogResult.OK,
                 Left = 240,
                 Top = 90,
@@ -52,7 +53,7 @@ public sealed class MarkSlotManagementDialog : Form
 
             var cancelButton = new Button
             {
-                Text = "キャンセル",
+                Text = UiText.Get("dialog.mark_slot_management.cancel"),
                 DialogResult = DialogResult.Cancel,
                 Left = 328,
                 Top = 90,
@@ -167,7 +168,7 @@ public sealed class MarkSlotManagementDialog : Form
         _allowSlotBackupTransfer = allowSlotBackupTransfer;
         _showMessageAction = showMessageAction ?? ((msg, title, icon) => MessageBox.Show(this, msg, title, MessageBoxButtons.OK, icon));
 
-        Text = "マークスロット管理";
+        Text = UiText.Get("dialog.mark_slot_management.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.Sizable;
         MinimizeBox = false;
@@ -179,7 +180,7 @@ public sealed class MarkSlotManagementDialog : Form
 
         _slotHeaderLabel = new Label
         {
-            Text = "選択中スロット: なし",
+            Text = UiText.Get("dialog.mark_slot_management.no_slot_selected"),
             Dock = DockStyle.Top,
             Height = 30,
             TextAlign = ContentAlignment.MiddleLeft,
@@ -190,10 +191,10 @@ public sealed class MarkSlotManagementDialog : Form
         _slotListView = CreateListView(new[]
         {
             ("Slot", 60),
-            ("名前", 180),
-            ("件数", 70),
-            ("範囲", 120),
-            ("保存日時", 150)
+            (UiText.Get("dialog.mark_slot_management.column.name"), 180),
+            (UiText.Get("dialog.mark_slot_management.column.count"), 70),
+            (UiText.Get("dialog.mark_slot_management.column.scope"), 120),
+            (UiText.Get("dialog.mark_slot_management.column.saved_at"), 150)
         });
         _slotListView.SelectedIndexChanged += (_, _) => OnSelectedSlotChanged();
 
@@ -203,7 +204,7 @@ public sealed class MarkSlotManagementDialog : Form
 
         _slotContentHeaderLabel = new Label
         {
-            Text = "保存済み内容（0件）",
+            Text = UiText.Format("dialog.mark_slot_management.saved_content_count", 0),
             Dock = DockStyle.Top,
             Height = 30,
             TextAlign = ContentAlignment.MiddleLeft,
@@ -214,10 +215,10 @@ public sealed class MarkSlotManagementDialog : Form
         _slotContentListView = CreateListView(new[]
         {
             ("Mark", 50),
-            ("種別", 60),
-            ("名前", 180),
-            ("場所", 380),
-            ("状態", 90)
+            (UiText.Get("dialog.mark_slot_management.column.type"), 60),
+            (UiText.Get("dialog.mark_slot_management.column.name"), 180),
+            (UiText.Get("dialog.mark_slot_management.column.location"), 380),
+            (UiText.Get("dialog.mark_slot_management.column.status"), 90)
         });
         _slotContentListView.MultiSelect = true;
         _slotContentListView.KeyDown += SlotContentListView_KeyDown;
@@ -239,24 +240,24 @@ public sealed class MarkSlotManagementDialog : Form
         _mainSplitContainer.Panel2.Controls.Add(slotContentContainer);
 
         // Footer ボタン群
-        _renameButton = new Button { Text = "名前変更...", AutoSize = true, Height = 32 };
+        _renameButton = new Button { Text = UiText.Get("dialog.mark_slot_management.rename"), AutoSize = true, Height = 32 };
         _renameButton.Click += (_, _) => ExecuteRenameSelectedSlot();
 
-        _deleteButton = new Button { Text = "スロットを削除...", AutoSize = true, Height = 32 };
+        _deleteButton = new Button { Text = UiText.Get("dialog.mark_slot_management.delete_slot"), AutoSize = true, Height = 32 };
         _deleteButton.Click += (_, _) => ExecuteDeleteSelectedSlot();
 
-        _deleteMarkedItemsButton = new Button { Text = "マーク項目を削除...", AutoSize = true, Height = 32 };
+        _deleteMarkedItemsButton = new Button { Text = UiText.Get("dialog.mark_slot_management.delete_marked_items"), AutoSize = true, Height = 32 };
         _deleteMarkedItemsButton.Click += (_, _) => ExecuteDeleteMarkedItems();
 
-        _setOperationButton = new Button { Text = "集合演算...", AutoSize = true, Height = 32 };
+        _setOperationButton = new Button { Text = UiText.Get("dialog.mark_slot_management.set_operation"), AutoSize = true, Height = 32 };
         _setOperationButton.Click += (_, _) => ExecuteOpenSetOperation();
         _setOperationButton.Visible = _allowSlotSetOperation;
 
         _saveScopeMenu = new ContextMenuStrip();
-        _saveScopeMenu.Items.Add("現在カテゴリ全タブのMarkを選択スロットへ保存...", null, (_, _) => ExecuteSaveCategoryToSelectedSlot());
-        _saveScopeMenu.Items.Add("Workspace全体のMarkを選択スロットへ保存...", null, (_, _) => ExecuteSaveWorkspaceToSelectedSlot());
+        _saveScopeMenu.Items.Add(UiText.Get("dialog.mark_slot_management.save_category_marks"), null, (_, _) => ExecuteSaveCategoryToSelectedSlot());
+        _saveScopeMenu.Items.Add(UiText.Get("dialog.mark_slot_management.save_workspace_marks"), null, (_, _) => ExecuteSaveWorkspaceToSelectedSlot());
 
-        _saveScopeMenuButton = new Button { Text = "保存範囲 ▼", AutoSize = true, Height = 32 };
+        _saveScopeMenuButton = new Button { Text = UiText.Get("dialog.mark_slot_management.save_scope"), AutoSize = true, Height = 32 };
         _saveScopeMenuButton.Click += (s, _) =>
         {
             if (s is Control ctrl) _saveScopeMenu.Show(ctrl, new Point(0, ctrl.Height));
@@ -265,27 +266,27 @@ public sealed class MarkSlotManagementDialog : Form
         if (_allowSlotBackupTransfer)
         {
             _importMenu = new ContextMenuStrip();
-            _importMenu.Items.Add("選択スロットへインポート...", null, (_, _) => ExecuteImportSelectedSlot());
-            _importMenu.Items.Add("全スロットをインポート（全置換）...", null, (_, _) => ExecuteImportAllSlots());
+            _importMenu.Items.Add(UiText.Get("dialog.mark_slot_management.import_selected_slot"), null, (_, _) => ExecuteImportSelectedSlot());
+            _importMenu.Items.Add(UiText.Get("dialog.mark_slot_management.import_all_slots"), null, (_, _) => ExecuteImportAllSlots());
 
-            _importMenuButton = new Button { Text = "インポート ▼", AutoSize = true, Height = 32 };
+            _importMenuButton = new Button { Text = UiText.Get("dialog.mark_slot_management.import"), AutoSize = true, Height = 32 };
             _importMenuButton.Click += (s, _) =>
             {
                 if (s is Control ctrl) _importMenu.Show(ctrl, new Point(0, ctrl.Height));
             };
 
             _exportMenu = new ContextMenuStrip();
-            _exportMenu.Items.Add("選択スロットをエクスポート...", null, (_, _) => ExecuteExportSelectedSlot());
-            _exportMenu.Items.Add("全スロットをエクスポート...", null, (_, _) => ExecuteExportAllSlots());
+            _exportMenu.Items.Add(UiText.Get("dialog.mark_slot_management.export_selected_slot"), null, (_, _) => ExecuteExportSelectedSlot());
+            _exportMenu.Items.Add(UiText.Get("dialog.mark_slot_management.export_all_slots"), null, (_, _) => ExecuteExportAllSlots());
 
-            _exportMenuButton = new Button { Text = "エクスポート ▼", AutoSize = true, Height = 32 };
+            _exportMenuButton = new Button { Text = UiText.Get("dialog.mark_slot_management.export"), AutoSize = true, Height = 32 };
             _exportMenuButton.Click += (s, _) =>
             {
                 if (s is Control ctrl) _exportMenu.Show(ctrl, new Point(0, ctrl.Height));
             };
         }
 
-        _closeButton = new Button { Text = "閉じる", Width = 90, Height = 32, DialogResult = DialogResult.Cancel };
+        _closeButton = new Button { Text = UiText.Get("dialog.mark_slot_management.close"), Width = 90, Height = 32, DialogResult = DialogResult.Cancel };
         _closeButton.Click += (_, _) => Close();
 
         var footerFlowPanel = new FlowLayoutPanel
@@ -416,8 +417,8 @@ public sealed class MarkSlotManagementDialog : Form
         if (selected == null)
         {
             _slotContentLoadVersion++;
-            _slotHeaderLabel.Text = "選択中スロット: なし";
-            _slotContentHeaderLabel.Text = "保存済み内容（0件 / Mark 0件）";
+            _slotHeaderLabel.Text = UiText.Get("dialog.mark_slot_management.no_slot_selected");
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot_management.saved_content_with_marks", 0, 0);
             _slotContentListView.Items.Clear();
             _renameButton.Enabled = false;
             _deleteButton.Enabled = false;
@@ -430,7 +431,7 @@ public sealed class MarkSlotManagementDialog : Form
         }
 
         string dateStr = selected.SavedAtLocal.HasValue ? selected.SavedAtLocal.Value.ToString("yyyy-MM-dd HH:mm") : "-";
-        _slotHeaderLabel.Text = $"選択中スロット: Slot {selected.SlotNumber}「{selected.DisplayName}」 / {selected.Count}件 / {selected.SourceScopeLabel} / 保存日時: {dateStr}";
+        _slotHeaderLabel.Text = UiText.Format("dialog.mark_slot_management.selected_slot_summary", selected.SlotNumber, selected.DisplayName, selected.Count, selected.SourceScopeLabel, dateStr);
 
         _renameButton.Enabled = true;
         _deleteButton.Enabled = true;
@@ -464,7 +465,7 @@ public sealed class MarkSlotManagementDialog : Form
         catch (Exception ex)
         {
             if (IsDisposed || version != _slotContentLoadVersion) return;
-            _slotContentHeaderLabel.Text = $"保存済み内容の確認に失敗: {ex.Message}";
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot_management.saved_content_load_failed", ex.Message);
         }
     }
 
@@ -476,7 +477,7 @@ public sealed class MarkSlotManagementDialog : Form
         var detailPaths = new HashSet<string>(details.Select(d => d.FullPath), StringComparer.OrdinalIgnoreCase);
         _markedPaths.RemoveWhere(path => !detailPaths.Contains(path));
 
-        _slotContentHeaderLabel.Text = $"保存済み内容（{details.Count}件 / Mark {_markedPaths.Count}件）";
+        _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot_management.saved_content_with_marks", details.Count, _markedPaths.Count);
 
         foreach (var item in details)
         {
@@ -485,7 +486,7 @@ public sealed class MarkSlotManagementDialog : Form
             row.SubItems.Add(GetMarkItemTypeText(item));
             row.SubItems.Add(item.Name);
             row.SubItems.Add(item.FullPath);
-            row.SubItems.Add(item.Exists ? "存在" : "不在");
+            row.SubItems.Add(UiText.Get(item.Exists ? "dialog.mark_slot_management.exists" : "dialog.mark_slot_management.missing"));
             row.Tag = item.FullPath;
 
             if (!item.Exists)
@@ -504,16 +505,20 @@ public sealed class MarkSlotManagementDialog : Form
     {
         if (item.IsDirectory.HasValue)
         {
-            return item.IsDirectory.Value ? "DIR" : item.Exists ? "FILE" : "UNKNOWN";
+            return UiText.Get(item.IsDirectory.Value
+                ? "dialog.mark_slot.type.directory"
+                : item.Exists
+                    ? "dialog.mark_slot.type.file"
+                    : "dialog.mark_slot.type.unknown");
         }
 
         try
         {
-            if (System.IO.Directory.Exists(item.FullPath)) return "DIR";
-            if (System.IO.File.Exists(item.FullPath)) return "FILE";
+            if (System.IO.Directory.Exists(item.FullPath)) return UiText.Get("dialog.mark_slot.type.directory");
+            if (System.IO.File.Exists(item.FullPath)) return UiText.Get("dialog.mark_slot.type.file");
         }
         catch { }
-        return "UNKNOWN";
+        return UiText.Get("dialog.mark_slot.type.unknown");
     }
 
     public MarkSlotDialog.MarkSlotSummaryViewItem? GetSelectedSlotSummary()
@@ -541,11 +546,11 @@ public sealed class MarkSlotManagementDialog : Form
         var selected = GetSelectedSlotSummary();
         if (selected == null) return;
 
-        string defaultName = $"スロット {selected.SlotNumber}";
+        string defaultName = UiText.Format("dialog.mark_slot_management.default_name", selected.SlotNumber);
         string? newName = SingleLineInputForm.ShowInput(
             this,
-            "マークスロット名の変更",
-            $"スロット {selected.SlotNumber} の表示名を入力してください (空文字で「{defaultName}」):",
+            UiText.Get("dialog.mark_slot_management.rename_prompt_title"),
+            UiText.Format("dialog.mark_slot_management.rename_prompt", selected.SlotNumber, defaultName),
             selected.DisplayName);
 
         if (newName == null) return;
@@ -559,7 +564,7 @@ public sealed class MarkSlotManagementDialog : Form
         var selected = GetSelectedSlotSummary();
         if (selected == null) return;
 
-        var dr = MessageBox.Show(this, $"スロット {selected.SlotNumber} の内容を削除しますか？", "マークスロット削除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        var dr = MessageBox.Show(this, UiText.Format("dialog.mark_slot_management.confirm_delete_slot", selected.SlotNumber), UiText.Get("dialog.mark_slot_management.delete_slot_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (dr != DialogResult.Yes) return;
 
         _deleteSlotAction(selected.SlotNumber);
@@ -594,7 +599,7 @@ public sealed class MarkSlotManagementDialog : Form
             ? await _saveCategorySlotAsyncAction(selected.SlotNumber)
             : _saveCategorySlotAction(selected.SlotNumber);
         if (IsDisposed || Disposing) return;
-        if (ShowActionMessageIfPresent(message, "カテゴリ全タブのMark保存", MessageBoxIcon.Information))
+        if (ShowActionMessageIfPresent(message, UiText.Get("dialog.mark_slot_management.save_category_title"), MessageBoxIcon.Information))
         {
             RefreshSlotItems();
         }
@@ -609,7 +614,7 @@ public sealed class MarkSlotManagementDialog : Form
             ? await _saveWorkspaceSlotAsyncAction(selected.SlotNumber)
             : _saveWorkspaceSlotAction(selected.SlotNumber);
         if (IsDisposed || Disposing) return;
-        if (ShowActionMessageIfPresent(message, "Workspace全体のMark保存", MessageBoxIcon.Information))
+        if (ShowActionMessageIfPresent(message, UiText.Get("dialog.mark_slot_management.save_workspace_title"), MessageBoxIcon.Information))
         {
             RefreshSlotItems();
         }
@@ -621,7 +626,7 @@ public sealed class MarkSlotManagementDialog : Form
         if (selected == null) return;
 
         string message = _importSlotAction(selected.SlotNumber);
-        if (ShowActionMessageIfPresent(message, "スロットへインポート", MessageBoxIcon.Information))
+        if (ShowActionMessageIfPresent(message, UiText.Get("dialog.mark_slot_management.import_slot_title"), MessageBoxIcon.Information))
         {
             RefreshSlotItems();
         }
@@ -629,11 +634,11 @@ public sealed class MarkSlotManagementDialog : Form
 
     private void ExecuteImportAllSlots()
     {
-        var dr = ConfirmMessageBoxShow(this, "全スロットをインポートすると、現在のすべてのマークスロットが上書きされます。よろしいですか？", "全スロットをインポート（全置換）", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+        var dr = ConfirmMessageBoxShow(this, UiText.Get("dialog.mark_slot_management.confirm_import_all"), UiText.Get("dialog.mark_slot_management.import_all_slots_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
         if (dr != DialogResult.Yes) return;
 
         string message = _importAllSlotsAction();
-        if (ShowActionMessageIfPresent(message, "全スロットをインポート", MessageBoxIcon.Information))
+        if (ShowActionMessageIfPresent(message, UiText.Get("dialog.mark_slot_management.import_all_title"), MessageBoxIcon.Information))
         {
             RefreshSlotItems();
         }
@@ -645,7 +650,7 @@ public sealed class MarkSlotManagementDialog : Form
         if (selected == null) return;
 
         string message = _exportSlotAction(selected.SlotNumber);
-        if (ShowActionMessageIfPresent(message, "スロットのエクスポート", MessageBoxIcon.Information))
+        if (ShowActionMessageIfPresent(message, UiText.Get("dialog.mark_slot_management.export_slot_title"), MessageBoxIcon.Information))
         {
             RefreshSlotItems();
         }
@@ -654,7 +659,7 @@ public sealed class MarkSlotManagementDialog : Form
     private void ExecuteExportAllSlots()
     {
         string message = _exportAllSlotsAction();
-        if (ShowActionMessageIfPresent(message, "全スロットのエクスポート", MessageBoxIcon.Information))
+        if (ShowActionMessageIfPresent(message, UiText.Get("dialog.mark_slot_management.export_all_title"), MessageBoxIcon.Information))
         {
             RefreshSlotItems();
         }
@@ -670,11 +675,11 @@ public sealed class MarkSlotManagementDialog : Form
         var selected = GetSelectedSlotSummary();
         if (selected != null)
         {
-            _slotContentHeaderLabel.Text = $"保存済み内容（{_slotContentListView.Items.Count}件 / Mark {_markedPaths.Count}件）";
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot_management.saved_content_with_marks", _slotContentListView.Items.Count, _markedPaths.Count);
         }
         else
         {
-            _slotContentHeaderLabel.Text = "保存済み内容（0件 / Mark 0件）";
+            _slotContentHeaderLabel.Text = UiText.Format("dialog.mark_slot_management.saved_content_with_marks", 0, 0);
         }
         UpdateDeleteMarkedButtonState();
     }
@@ -961,11 +966,9 @@ public sealed class MarkSlotManagementDialog : Form
         var selected = GetSelectedSlotSummary();
         if (selected == null || _markedPaths.Count == 0) return;
 
-        string confirmMsg = $"Slot {selected.SlotNumber}「{selected.DisplayName}」の保存済み内容から\n" +
-                           $"マークした {_markedPaths.Count} 件を削除しますか？\n\n" +
-                           $"実際のファイルは削除されません。";
+        string confirmMsg = UiText.Format("dialog.mark_slot_management.confirm_delete_marked_items", selected.SlotNumber, selected.DisplayName, _markedPaths.Count);
 
-        var dr = ConfirmMessageBoxShow(this, confirmMsg, "マーク項目の一括削除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        var dr = ConfirmMessageBoxShow(this, confirmMsg, UiText.Get("dialog.mark_slot_management.delete_marked_items_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (dr != DialogResult.Yes) return;
 
         int focusIndex = -1;
@@ -995,7 +998,7 @@ public sealed class MarkSlotManagementDialog : Form
         }
         else
         {
-            _showMessageAction(result.Message, "マーク項目削除失敗", MessageBoxIcon.Warning);
+            _showMessageAction(result.Message, UiText.Get("dialog.mark_slot_management.delete_marked_items_failed"), MessageBoxIcon.Warning);
             RefreshSlotContentItems(selected.SlotNumber);
         }
     }

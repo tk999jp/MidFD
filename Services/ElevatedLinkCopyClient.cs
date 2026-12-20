@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Text.Json;
 using MidFD.FileOperationHelperProtocol;
 
 namespace MidFD.Services;
@@ -14,13 +13,14 @@ internal interface ILinkOperationCopyPort
 
 internal sealed class ElevatedLinkCopyClient : ILinkOperationCopyPort
 {
-    private const int ProtocolVersion = 1;
+    private const int ProtocolVersion = ElevatedLinkCopyProtocol.CurrentVersion;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(20);
 
     public async Task<ElevatedLinkCopyResponse> CopyAsync(
         IReadOnlyList<ElevatedLinkCopyItem> items,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (items.Count == 0)
         {
             return new ElevatedLinkCopyResponse { ProtocolVersion = ProtocolVersion };
@@ -29,7 +29,7 @@ internal sealed class ElevatedLinkCopyClient : ILinkOperationCopyPort
         string helperPath = Path.Combine(AppContext.BaseDirectory, "MidFD.FileOperationHelper.exe");
         if (!File.Exists(helperPath))
         {
-            throw new FileNotFoundException("link operation helper is not bundled", helperPath);
+            throw new ElevatedLinkCopyRequestNotSentException("link operation helper is not bundled", new FileNotFoundException("link operation helper is not bundled", helperPath));
         }
 
         string operationId = Guid.NewGuid().ToString("N");
@@ -68,10 +68,32 @@ internal sealed class ElevatedLinkCopyClient : ILinkOperationCopyPort
             {
                 throw new ElevatedLinkCopyCanceledException();
             }
+            catch (Exception ex)
+            {
+                throw new ElevatedLinkCopyRequestNotSentException("link operation helper could not start", ex);
+            }
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(OperationTimeout);
-            await pipe.WaitForConnectionAsync(timeout.Token).ConfigureAwait(false);
+            using var communicationLifetime = new CancellationTokenSource(OperationTimeout);
+            using (var connectLifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                       cancellationToken, communicationLifetime.Token))
+            {
+                try
+                {
+                    await pipe.WaitForConnectionAsync(connectLifetime.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException ex) when (communicationLifetime.IsCancellationRequested)
+                {
+                    throw new ElevatedLinkCopyRequestNotSentException("link operation helper connection timeout", new TimeoutException("link operation helper connection timeout", ex));
+                }
+                catch (Exception ex)
+                {
+                    throw new ElevatedLinkCopyRequestNotSentException("link operation helper connection failed before request transmission", ex);
+                }
+            }
 
             var request = new ElevatedLinkCopyRequest
             {
@@ -80,17 +102,17 @@ internal sealed class ElevatedLinkCopyClient : ILinkOperationCopyPort
                 ParentProcessId = Environment.ProcessId,
                 Items = items.ToList()
             };
-            await WriteMessageAsync(pipe, request, timeout.Token).ConfigureAwait(false);
-            ElevatedLinkCopyResponse response = await ReadMessageAsync<ElevatedLinkCopyResponse>(pipe, timeout.Token).ConfigureAwait(false);
+            ElevatedLinkCopyResponse response = await ExchangeOverPipeAsync(
+                pipe, request, items, cancellationToken, communicationLifetime.Token).ConfigureAwait(false);
             ValidateResponse(response, items, operationId);
 
-            if (!helper.WaitForExit((int)OperationTimeout.TotalMilliseconds))
+            if (!helper.WaitForExit(1_000))
             {
-                throw new TimeoutException("link operation helper timeout");
+                response.ParentSideFailureMessage = "link operation helper did not exit after returning a valid response";
             }
-            if (helper.ExitCode != 0)
+            else if (helper.ExitCode != 0)
             {
-                throw new InvalidOperationException($"link operation helper exited with code {helper.ExitCode}");
+                response.ParentSideFailureMessage = $"link operation helper exited with code {helper.ExitCode} after returning a valid response";
             }
 
             return response;
@@ -113,33 +135,73 @@ internal sealed class ElevatedLinkCopyClient : ILinkOperationCopyPort
         }
     }
 
-    private static async Task WriteMessageAsync<T>(Stream stream, T value, CancellationToken cancellationToken)
+    internal static async Task<ElevatedLinkCopyResponse> ExchangeOverPipeAsync(
+        Stream pipe,
+        ElevatedLinkCopyRequest request,
+        IReadOnlyList<ElevatedLinkCopyItem> items,
+        CancellationToken userCancellationToken,
+        CancellationToken communicationToken)
     {
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(value);
-        await stream.WriteAsync(BitConverter.GetBytes(payload.Length), cancellationToken).ConfigureAwait(false);
-        await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
+        userCancellationToken.ThrowIfCancellationRequested();
+        var stopRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration stopRegistration = userCancellationToken.Register(
+            static state => ((TaskCompletionSource)state!).TrySetResult(), stopRequested);
 
-    private static async Task<T> ReadMessageAsync<T>(Stream stream, CancellationToken cancellationToken)
-    {
-        byte[] lengthBuffer = new byte[4];
-        await ReadExactlyAsync(stream, lengthBuffer, cancellationToken).ConfigureAwait(false);
-        int length = BitConverter.ToInt32(lengthBuffer);
-        if (length <= 0 || length > 1_048_576) throw new InvalidDataException("invalid helper response length");
-        byte[] payload = new byte[length];
-        await ReadExactlyAsync(stream, payload, cancellationToken).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<T>(payload) ?? throw new InvalidDataException("empty helper response");
-    }
-
-    private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
-    {
-        int offset = 0;
-        while (offset < buffer.Length)
+        // Once writing starts, finish the complete frame even if the user requests a stop.
+        userCancellationToken.ThrowIfCancellationRequested();
+        try
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(offset), cancellationToken).ConfigureAwait(false);
-            if (read == 0) throw new EndOfStreamException();
-            offset += read;
+            await ElevatedLinkCopyProtocol.WriteMessageAsync(pipe, request, communicationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (communicationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("link operation helper communication timeout", ex);
+        }
+
+        Task<ElevatedLinkCopyResponse> responseTask =
+            ElevatedLinkCopyProtocol.ReadMessageAsync<ElevatedLinkCopyResponse>(pipe, communicationToken);
+        using var stopWriterLifetime = CancellationTokenSource.CreateLinkedTokenSource(communicationToken);
+        Task stopNotificationTask = SendStopWhenRequestedAsync();
+        try
+        {
+            ElevatedLinkCopyResponse response = await responseTask.ConfigureAwait(false);
+            try
+            {
+                await stopNotificationTask.ConfigureAwait(false);
+            }
+            catch when (responseTask.IsCompletedSuccessfully)
+            {
+                // A complete helper response wins a race with a late stop notification.
+            }
+            return response;
+        }
+        catch (OperationCanceledException ex) when (communicationToken.IsCancellationRequested)
+        {
+            stopWriterLifetime.Cancel();
+            try { await stopNotificationTask.ConfigureAwait(false); }
+            catch { }
+            throw new TimeoutException("link operation helper communication timeout", ex);
+        }
+        catch
+        {
+            stopWriterLifetime.Cancel();
+            try { await stopNotificationTask.ConfigureAwait(false); }
+            catch { }
+            throw;
+        }
+
+        async Task SendStopWhenRequestedAsync()
+        {
+            Task winner = await Task.WhenAny(stopRequested.Task, responseTask).ConfigureAwait(false);
+            if (winner == responseTask || responseTask.IsCompleted) return;
+            await ElevatedLinkCopyProtocol.WriteMessageAsync(
+                pipe,
+                new ElevatedLinkCopyStopRequest
+                {
+                    ProtocolVersion = ProtocolVersion,
+                    OperationId = request.OperationId
+                },
+                stopWriterLifetime.Token).ConfigureAwait(false);
         }
     }
 
@@ -162,8 +224,10 @@ internal sealed class ElevatedLinkCopyClient : ILinkOperationCopyPort
 
         foreach (ElevatedLinkCopyResult result in response.Results)
         {
-            if (result.Status is not ("success" or "failed" or "unsupported"))
+            if (result.Status is not ("success" or "failed" or "unsupported" or "not_started"))
                 throw new InvalidDataException("link operation helper returned an invalid status");
+            if (result.Status == "not_started" && !response.Canceled)
+                throw new InvalidDataException("not-started link result requires a canceled response");
             ElevatedLinkCopyItem item = items.First(candidate => candidate.ItemId == result.ItemId);
             if (result.Status != "success") continue;
             if (string.IsNullOrWhiteSpace(result.ResultingKind) || string.IsNullOrWhiteSpace(result.LinkTarget))
@@ -193,4 +257,10 @@ internal sealed class ElevatedLinkCopyCanceledException : OperationCanceledExcep
 {
     public ElevatedLinkCopyCanceledException()
         : base("link operation helper was canceled at the UAC prompt") { }
+}
+
+internal sealed class ElevatedLinkCopyRequestNotSentException : IOException
+{
+    public ElevatedLinkCopyRequestNotSentException(string message, Exception innerException)
+        : base(message, innerException) { }
 }

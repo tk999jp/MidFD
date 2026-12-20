@@ -2,6 +2,7 @@
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
+using MidFD.Runtime;
 using MidFD.Models;
 using MidFD.Services;
 
@@ -19,17 +20,27 @@ namespace MidFD.Helpers
         {
             if (string.IsNullOrWhiteSpace(operationNameOrLabel))
             {
-                return "処理";
+                return UiText.Get("application.file_operation.feedback.default_operation");
             }
 
             return operationNameOrLabel switch
             {
-                "Copy" => "コピー",
-                "Move" => "移動",
-                "Paste" => "貼り付け",
-                "Delete" => "削除",
-                "Rename" => "リネーム",
-                "Restore" => "復元",
+                "Copy" or "コピー" => GetOperationDisplayName("Copy"),
+                "Move" or "移動" => GetOperationDisplayName("Move"),
+                "Paste" or "貼り付け" => GetOperationDisplayName("Paste"),
+                "Delete" or "削除" => GetOperationDisplayName("Delete"),
+                "Rename" or "リネーム" => GetOperationDisplayName("Rename"),
+                "Restore" or "復元" => GetOperationDisplayName("Restore"),
+                "Pack" or "圧縮" => GetOperationDisplayName("Pack"),
+                "Unpack" or "解凍" => GetOperationDisplayName("Unpack"),
+                "archive 解凍" => GetOperationDisplayName("archive 解凍"),
+                "属性 / 日時変更" => GetOperationDisplayName("属性 / 日時変更"),
+                "CRC/SHA 計算" => GetOperationDisplayName("CRC/SHA 計算"),
+                "完全削除" => GetOperationDisplayName("完全削除"),
+                "管理ゴミ箱を空にする" => GetOperationDisplayName("管理ゴミ箱を空にする"),
+                "処理" => UiText.Get("application.file_operation.feedback.default_operation"),
+                "貼り付け(移動)" or "貼り付け（移動）" => GetPasteModeDisplayName(isCut: true),
+                "貼り付け(コピー)" or "貼り付け（コピー）" => GetPasteModeDisplayName(isCut: false),
                 _ => operationNameOrLabel
             };
         }
@@ -38,13 +49,31 @@ namespace MidFD.Helpers
         {
             return operationName switch
             {
-                "Copy" => "コピー",
-                "Move" => "移動",
-                "Paste" => "貼り付け",
-                "Delete" => "削除",
-                "Rename" => "リネーム",
-                "Restore" or "復元" => "復元",
-                _ => "処理"
+                "Copy" or "コピー" => UiText.Get("application.file_operation.command.copy"),
+                "Move" or "移動" => UiText.Get("application.file_operation.command.move"),
+                "Paste" or "貼り付け" => UiText.Get("application.file_operation.command.paste"),
+                "Delete" or "削除" => UiText.Get("application.file_operation.command.delete"),
+                "PermanentlyDelete" or "完全削除" => UiText.Get("application.file_operation.command.permanent_delete"),
+                "Rename" or "リネーム" => UiText.Get("application.file_operation.command.rename"),
+                "Restore" or "復元" => UiText.Get("application.file_operation.command.restore"),
+                "Pack" or "圧縮" => UiText.Get("application.file_operation.command.pack"),
+                "Unpack" or "解凍" => UiText.Get("application.file_operation.command.unpack"),
+                "Undo" => UiText.Get("application.file_operation.command.undo"),
+                "Redo" => UiText.Get("application.file_operation.command.redo"),
+                "CreateDirectory" or "フォルダ作成" => UiText.Get("application.file_operation.command.create_directory"),
+                "CreateFile" or "ファイル作成" => UiText.Get("application.file_operation.command.create_file"),
+                "ChangeAttributes" or "属性変更" => UiText.Get("application.file_operation.command.change_attributes"),
+                "DragZIP" => UiText.Get("application.file_operation.command.drag_zip"),
+                "Hash" or "CRC/SHA" => UiText.Get("application.file_operation.command.hash"),
+                "archive 解凍" => UiText.Get("application.file_operation.operation.archive_extract"),
+                "属性 / 日時変更" => UiText.Get("application.file_operation.error.operation.attributes_and_timestamps"),
+                "CRC/SHA 計算" => UiText.Get("application.file_operation.operation.hash_calculation"),
+                "EmptyManagedTrash" or "管理ゴミ箱を空にする" => UiText.Get("application.file_operation.command.empty_managed_trash"),
+                "貼り付け(移動)" or "貼り付け（移動）" => GetPasteModeDisplayName(isCut: true),
+                "貼り付け(コピー)" or "貼り付け（コピー）" => GetPasteModeDisplayName(isCut: false),
+                "ExternalDropImport" or "ファイル取り込み" => UiText.Get("application.file_operation.command.import"),
+                "CreateShortcut" or "ショートカット作成" => UiText.Get("application.file_operation.command.create_shortcut"),
+                _ => UiText.Get("application.file_operation.command.generic")
             };
         }
 
@@ -63,6 +92,7 @@ namespace MidFD.Helpers
                 "Move" or "移動" or "貼り付け(移動)" => FileOperationItemProgressKind.Move,
                 "Delete" or "削除" or "完全削除" => FileOperationItemProgressKind.Delete,
                 "Restore" or "復元" => FileOperationItemProgressKind.Restore,
+                "Pack" or "圧縮" => FileOperationItemProgressKind.Pack,
                 _ => FileOperationItemProgressKind.Other
             };
         }
@@ -71,45 +101,61 @@ namespace MidFD.Helpers
         {
             if (isCancelRequested)
             {
-                return "中断処理中です。完了までお待ちください。";
+                return UiText.Get("application.file_operation.feedback.busy_cancel_requested");
             }
 
-            string message = "処理中のためこの操作は実行できません。";
-
-            if (canCancel)
-            {
-                message += " Esc で中断できます。";
-            }
-
-            return message;
+            return UiText.Get(canCancel
+                ? "application.file_operation.feedback.busy_cancelable"
+                : "application.file_operation.feedback.busy_blocked");
         }
 
         public static string GetCancelRequestedMessage(string operationLabel = "処理")
         {
-            return $"{GetOperationLabelOrDefault(operationLabel)}の中断を要求しました。完了までお待ちください。";
+            return UiText.Format(
+                "application.file_operation.feedback.cancel_requested",
+                GetOperationLabelOrDefault(operationLabel));
         }
 
         public static string GetOperationStartingMessage(string operationName, int totalCount, string? destinationDirectory = null)
         {
             string action = GetOperationLabelOrDefault(operationName);
-            string countText = totalCount > 0 ? $"{totalCount} 件の" : string.Empty;
-            string destinationText = string.IsNullOrWhiteSpace(destinationDirectory)
-                ? string.Empty
-                : $" / 先: {destinationDirectory}";
-            return $"{countText}{action}を開始しています...{destinationText}".Trim();
+            bool hasCount = totalCount > 0;
+            bool hasDestination = !string.IsNullOrWhiteSpace(destinationDirectory);
+            string key = (hasCount, hasDestination) switch
+            {
+                (true, true) => "application.file_operation.feedback.start_count_destination",
+                (true, false) => "application.file_operation.feedback.start_count",
+                (false, true) => "application.file_operation.feedback.start_destination",
+                _ => "application.file_operation.feedback.start"
+            };
+            return hasCount && hasDestination
+                ? UiText.Format(key, totalCount, action, destinationDirectory)
+                : hasCount
+                    ? UiText.Format(key, totalCount, action)
+                    : hasDestination
+                        ? UiText.Format(key, action, destinationDirectory)
+                        : UiText.Format(key, action);
         }
 
         public static string GetOperationProgressMessage(string operationName, int processedCount, int totalCount, string currentFileName)
         {
             string action = GetOperationLabelOrDefault(operationName);
-            return $"{action}中: {processedCount} / {totalCount} 項目";
+            return UiText.Format("application.file_operation.feedback.progress", action, processedCount, totalCount);
         }
 
         public static string GetPasteProgressMessage(bool isCut, int processedCount, int totalCount, string currentFileName)
         {
-            string action = isCut ? "貼り付け(移動)" : "貼り付け(コピー)";
-            return $"{action}中: {processedCount} / {totalCount} 項目";
+            string action = GetPasteModeDisplayName(isCut);
+            return UiText.Format("application.file_operation.feedback.progress", action, processedCount, totalCount);
         }
+
+        private static string GetPasteModeDisplayName(bool isCut)
+            => UiText.Format(
+                "application.file_operation.feedback.paste_mode",
+                UiText.Get("application.file_operation.command.paste"),
+                UiText.Get(isCut
+                    ? "application.file_operation.command.move"
+                    : "application.file_operation.command.copy"));
 
         public static string GetConflictConfirmationMessage(string operationName, string targetName)
         {
@@ -162,23 +208,31 @@ namespace MidFD.Helpers
             {
                 string path = selection.FirstPath ?? "";
                 string name = selection.FirstFileName ?? "";
-                string typeStr = Directory.Exists(path) ? "[DIR] " : (File.Exists(path) ? "[FILE] " : "");
+                string typeStr = Directory.Exists(path)
+                    ? UiText.Get("dialog.file_operation.delete_confirmation.type.directory")
+                    : File.Exists(path)
+                        ? UiText.Get("dialog.file_operation.delete_confirmation.type.file")
+                        : string.Empty;
 
                 msg = permanent
-                    ? $"【警告】 {typeStr}{name} を完全に削除しますか？\n(この操作は元に戻せません)"
-                    : $"{typeStr}{name} をゴミ箱へ移動しますか？";
+                    ? UiText.Format("dialog.file_operation.delete_confirmation.single.permanent", typeStr, name)
+                    : UiText.Format("dialog.file_operation.delete_confirmation.single.recycle", typeStr, name);
             }
             else
             {
-                string contextStr = selection.HasMarkedSelection ? "マーク済み項目 " : "";
+                string contextStr = selection.HasMarkedSelection
+                    ? UiText.Get("dialog.file_operation.delete_confirmation.marked_context")
+                    : string.Empty;
                 msg = permanent
-                    ? $"【警告】 {contextStr}{selection.Count} 件を完全に削除しますか？\n(この操作は元に戻せません)"
-                    : $"{contextStr}{selection.Count} 件をゴミ箱へ移動しますか？";
+                    ? UiText.Format("dialog.file_operation.delete_confirmation.multiple.permanent", contextStr, selection.Count)
+                    : UiText.Format("dialog.file_operation.delete_confirmation.multiple.recycle", contextStr, selection.Count);
             }
 
             return new DialogInfo(
                 msg,
-                permanent ? "完全削除" : "削除",
+                UiText.Get(permanent
+                    ? "application.file_operation.command.permanent_delete"
+                    : "application.file_operation.command.delete"),
                 MessageBoxButtons.YesNo,
                 permanent ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2
@@ -192,8 +246,8 @@ namespace MidFD.Helpers
                 return null;
             }
 
-            string firstName = selection.FirstFileName ?? "(不明)";
-            return $"{selection.Count} 件の対象が選択されています。{Environment.NewLine}先頭項目: {firstName}";
+            string firstName = selection.FirstFileName ?? UiText.Get("common.unknown");
+            return UiText.Format("dialog.file_operation.selection_summary", selection.Count, firstName);
         }
 
         public static string? GetSelectionOutsideCurrentDirectoryWarning(SelectionResult selection, string? currentPath)
@@ -215,7 +269,9 @@ namespace MidFD.Helpers
                 return null;
             }
 
-            return $"警告: 現在のディレクトリ外の項目を {outsideCount} 件含みます。";
+            return outsideCount == 1
+                ? UiText.Get("dialog.file_operation.outside_current_directory_warning_single")
+                : UiText.Format("dialog.file_operation.outside_current_directory_warning", outsideCount);
         }
 
         /// <summary>リネーム入力プロンプトのメッセージを生成する。</summary>
@@ -223,14 +279,53 @@ namespace MidFD.Helpers
         {
             if (selection.IsMultiple)
             {
-                return $"新しい名前を入力してください ({currentSuccess + 1}/{selection.Count}):\n元の名前: {defaultName}";
+                return UiText.Format("dialog.rename_entry.multiple_prompt", currentSuccess + 1, selection.Count, defaultName);
             }
-            return "新しい名前を入力してください:";
+            return UiText.Get("dialog.rename_entry.single_prompt");
         }
 
         /// <summary>コピー/移動先パスのバリデーションメッセージを生成する。</summary>
         /// <returns>エラーがある場合はメッセージ、問題なければ null。</returns>
-        public static string? GetDestinationPathErrorMessage(string input, string currentPath, string destDirNormalized, string operationName)
+        public static string? GetDestinationPathErrorMessage(
+            string input,
+            string currentPath,
+            string destDirNormalized,
+            string operationName)
+        {
+            if (string.IsNullOrWhiteSpace(input)) return null;
+
+            string operationLabel = operationName switch
+            {
+                "Move" or "移動" => UiText.Get("application.file_operation.action.move"),
+                "Copy" or "コピー" => UiText.Get("application.file_operation.action.copy"),
+                _ => operationName
+            };
+            if (!Path.IsPathRooted(destDirNormalized) && destDirNormalized != currentPath)
+            {
+                return UiText.Format(
+                    "application.file_operation.destination.invalid_path",
+                    operationLabel,
+                    destDirNormalized);
+            }
+
+            if ((string.Equals(operationName, "Move", StringComparison.Ordinal)
+                    || string.Equals(operationName, "移動", StringComparison.Ordinal))
+                && string.Equals(
+                    NavigationService.NormalizeDirectoryForCompare(destDirNormalized),
+                    NavigationService.NormalizeDirectoryForCompare(currentPath),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return UiText.Get("application.file_operation.destination.same_as_source");
+            }
+
+            return null;
+        }
+
+        internal static string? GetDestinationPathErrorMessage(
+            string input,
+            string currentPath,
+            string destDirNormalized,
+            FileOperationCommandKind operationKind)
         {
             if (string.IsNullOrWhiteSpace(input)) return null; // キャンセル扱い用
 
@@ -238,15 +333,20 @@ namespace MidFD.Helpers
             // _currentPathは常に絶対パスなので、相対パスが返ってきたら不正
             if (!Path.IsPathRooted(destDirNormalized) && destDirNormalized != currentPath)
             {
-                return $"{operationName}先パスが不正です: {destDirNormalized}";
+                return UiText.Format(
+                    "application.file_operation.destination.invalid_path",
+                    UiText.Get(operationKind == FileOperationCommandKind.Move
+                        ? "application.file_operation.action.move"
+                        : "application.file_operation.action.copy"),
+                    destDirNormalized);
             }
 
-            if (operationName == "Move" && string.Equals(
+            if (operationKind == FileOperationCommandKind.Move && string.Equals(
                 NavigationService.NormalizeDirectoryForCompare(destDirNormalized),
                 NavigationService.NormalizeDirectoryForCompare(currentPath),
                 StringComparison.OrdinalIgnoreCase))
             {
-                return "同一ディレクトリへの移動は意味がありません。";
+                return UiText.Get("application.file_operation.destination.same_as_source");
             }
 
             return null;
@@ -255,26 +355,42 @@ namespace MidFD.Helpers
         /// <summary>上書き確認メッセージを生成する。</summary>
         public static string GetOverwriteConfirmationMessage(string fileName)
         {
-            return $"{fileName} は既に存在します。上書きしますか？";
+            return UiText.Format("dialog.file_operation.overwrite_confirmation", fileName);
         }
 
         /// <summary>ディレクトリ作成確認メッセージを生成する。</summary>
         public static string GetCreateDirectoryConfirmationMessage(string dirPath)
         {
-            return $"ディレクトリ '{dirPath}' が存在いません。作成しますか？";
+            return UiText.Format("dialog.file_operation.create_directory_confirmation", dirPath);
         }
         
         /// <summary>ファイル操作終了時のステータスメッセージを生成する。</summary>
         public static string GetOperationResultStatusMessage(string operationName, int successCount, string? destDir = null)
         {
             string action = GetOperationDisplayName(operationName);
-            string destInfo = !string.IsNullOrEmpty(destDir) ? $" {action}先: {destDir}" : "";
-            return $"{successCount} 件の項目を{action}しました。{destInfo}";
+            string suffix = !string.IsNullOrEmpty(destDir)
+                ? UiText.Format("application.file_operation.result.destination_suffix", destDir)
+                : string.Empty;
+            return UiText.Format(
+                "application.file_operation.result.success",
+                successCount,
+                action,
+                string.Empty,
+                suffix).Trim();
         }
 
         public static string GetOperationResultStatusMessage(FileOperationResult result)
         {
             if (result == null) throw new ArgumentNullException(nameof(result));
+
+            if (!string.IsNullOrWhiteSpace(result.PresentationCustomMessage))
+            {
+                return result.PresentationCustomMessage;
+            }
+            if (!string.IsNullOrWhiteSpace(result.CustomMessage))
+            {
+                return result.CustomMessage;
+            }
 
             string action = GetOperationDisplayName(result.OperationName);
             string countBreakdown = BuildCountBreakdown(result);
@@ -285,10 +401,86 @@ namespace MidFD.Helpers
                     {
                         string suffix = string.IsNullOrWhiteSpace(result.DestinationDir)
                             ? string.Empty
+                            : UiText.Format("application.file_operation.result.destination_suffix", result.DestinationDir);
+                        return UiText.Format(
+                            "application.file_operation.result.success",
+                            result.SuccessCount,
+                            action,
+                            countBreakdown,
+                            suffix).Trim();
+                    }
+
+                case FileOpExitStatus.PartialSuccess:
+                    {
+                        string moveRetention = result.OperationName == "Move" && result.SuccessCount < result.TotalCount
+                            ? UiText.Get("application.file_operation.move_incomplete_source_retained")
+                            : string.Empty;
+                        return UiText.Format(
+                            "application.file_operation.result.partial",
+                            result.SuccessCount,
+                            result.TotalCount,
+                            action,
+                            countBreakdown,
+                            moveRetention).Trim();
+                    }
+
+                case FileOpExitStatus.Skipped:
+                    return UiText.Format("application.file_operation.result.skipped", action, countBreakdown).Trim();
+
+                case FileOpExitStatus.Canceled:
+                    {
+                        string breakdown = result.ProcessedCount > 0 ? countBreakdown : string.Empty;
+                        string moveRetention = result.OperationName == "Move" && result.SuccessCount < result.TotalCount
+                            ? UiText.Get("application.file_operation.move_incomplete_source_retained")
+                            : string.Empty;
+                        return UiText.Format("application.file_operation.result.canceled", action, breakdown, moveRetention).Trim();
+                    }
+
+                default:
+                    return result.SuccessCount > 0
+                        ? UiText.Format(
+                            "application.file_operation.result.error_stopped",
+                            result.SuccessCount,
+                            result.TotalCount,
+                            action,
+                            countBreakdown).Trim()
+                        : UiText.Format("application.file_operation.result.failed", action, countBreakdown).Trim();
+            }
+        }
+
+        public static string GetOperationResultLogMessage(FileOperationResult result)
+        {
+            if (result == null) throw new ArgumentNullException(nameof(result));
+
+            string action = result.OperationName switch
+            {
+                "Copy" => "コピー",
+                "Move" => "移動",
+                "Paste" => "貼り付け",
+                "Delete" => "削除",
+                "Rename" => "リネーム",
+                "Restore" or "復元" => "復元",
+                _ => "処理"
+            };
+            var parts = new[]
+            {
+                result.SuccessCount > 0 ? $"{result.SuccessCount} 件完了" : null,
+                result.SkipCount > 0 ? $"{result.SkipCount} 件スキップ" : null,
+                result.FailCount > 0 ? $"{result.FailCount} 件失敗" : null
+            }
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .ToArray();
+            string countBreakdown = parts.Length == 0 ? string.Empty : $"({string.Join(", ", parts)})";
+
+            switch (result.ExitStatus)
+            {
+                case FileOpExitStatus.Success:
+                    {
+                        string suffix = string.IsNullOrWhiteSpace(result.DestinationDir)
+                            ? string.Empty
                             : $" / 先: {result.DestinationDir}";
                         return $"{result.SuccessCount} 件の{action}が完了しました。{countBreakdown}{suffix}".Trim();
                     }
-
                 case FileOpExitStatus.PartialSuccess:
                     {
                         string message = $"{result.SuccessCount}/{result.TotalCount} 件の{action}が完了しました。{countBreakdown}";
@@ -298,10 +490,8 @@ namespace MidFD.Helpers
                         }
                         return message.Trim();
                     }
-
                 case FileOpExitStatus.Skipped:
                     return $"{action}対象はすべてスキップしました。{countBreakdown}".Trim();
-
                 case FileOpExitStatus.Canceled:
                     {
                         string message = $"{action}を中断しました。";
@@ -315,7 +505,6 @@ namespace MidFD.Helpers
                         }
                         return message.Trim();
                     }
-
                 default:
                     return result.SuccessCount > 0
                         ? $"{result.SuccessCount}/{result.TotalCount} 件の{action}後にエラーで停止しました。{countBreakdown}".Trim()
@@ -412,11 +601,68 @@ namespace MidFD.Helpers
             };
         }
 
+        public static string GetDeleteResultPresentationMessage(FileOperationResult result, bool permanent, bool canUndo = false)
+        {
+            if (result == null) throw new ArgumentNullException(nameof(result));
+
+            string action = UiText.Get(permanent
+                ? "application.file_operation.delete_result.action.permanent_delete"
+                : "application.file_operation.delete_result.action.delete");
+            string completed = UiText.Get(permanent
+                ? "application.file_operation.delete_result.completed.permanent_delete"
+                : "application.file_operation.delete_result.completed.delete");
+            string detail = BuildCountBreakdown(result);
+            string undoHint = !permanent && canUndo && result.SuccessCount > 0
+                ? UiText.Get(result.SuccessCount == result.TotalCount
+                    ? "application.file_operation.delete_result.undo_hint_full"
+                    : "application.file_operation.delete_result.undo_hint_partial")
+                : string.Empty;
+
+            return result.ExitStatus switch
+            {
+                FileOpExitStatus.Success => UiText.Format(
+                    "application.file_operation.delete_result.success",
+                    result.SuccessCount,
+                    completed,
+                    undoHint).Trim(),
+                FileOpExitStatus.PartialSuccess => result.SuccessCount > 0
+                    ? UiText.Format(
+                        "application.file_operation.delete_result.partial_stopped",
+                        result.SuccessCount,
+                        result.TotalCount,
+                        completed,
+                        detail,
+                        undoHint).Trim()
+                    : UiText.Format("application.file_operation.delete_result.failed", action, detail).Trim(),
+                FileOpExitStatus.Canceled => result.ProcessedCount > 0
+                    ? UiText.Format(
+                        "application.file_operation.delete_result.canceled_after_items",
+                        result.SuccessCount,
+                        completed,
+                        detail,
+                        undoHint).Trim()
+                    : UiText.Format("application.file_operation.delete_result.canceled", action).Trim(),
+                FileOpExitStatus.Skipped => UiText.Format(
+                    "application.file_operation.delete_result.skipped",
+                    action,
+                    detail).Trim(),
+                _ => result.SuccessCount > 0
+                    ? UiText.Format(
+                        "application.file_operation.delete_result.error_stopped",
+                        result.SuccessCount,
+                        result.TotalCount,
+                        action,
+                        detail,
+                        undoHint).Trim()
+                    : UiText.Format("application.file_operation.delete_result.failed", action, detail).Trim()
+            };
+        }
+
         public static string GetRenameResultStatusMessage(FileOperationResult result)
         {
             if (result == null) throw new ArgumentNullException(nameof(result));
 
-            string detail = BuildCountBreakdown(result, skipLabel: "変更なし");
+            string detail = BuildCountBreakdown(result, useNoChangeLabel: true);
             string undoHint = BuildRenameUndoHint(result);
 
             return result.ExitStatus switch
@@ -435,6 +681,54 @@ namespace MidFD.Helpers
             };
         }
 
+        public static string GetRenameResultPresentationMessage(FileOperationResult result)
+        {
+            if (result == null) throw new ArgumentNullException(nameof(result));
+
+            string detail = BuildCountBreakdown(result, useNoChangeLabel: true);
+            string undoHint = result.SuccessCount <= 0
+                ? string.Empty
+                : UiText.Get(result.SuccessCount == result.TotalCount
+                    ? "application.file_operation.result.undo_hint_full"
+                    : "application.file_operation.result.undo_hint_partial");
+            return result.ExitStatus switch
+            {
+                FileOpExitStatus.Success => UiText.Format(
+                    "application.file_operation.rename_result.success",
+                    result.SuccessCount,
+                    undoHint).Trim(),
+                FileOpExitStatus.PartialSuccess => result.FailCount > 0
+                    ? UiText.Format(
+                        "application.file_operation.rename_result.partial_stopped",
+                        result.SuccessCount,
+                        result.TotalCount,
+                        detail,
+                        undoHint).Trim()
+                    : UiText.Format(
+                        "application.file_operation.rename_result.partial_completed",
+                        result.SuccessCount,
+                        result.TotalCount,
+                        detail,
+                        undoHint).Trim(),
+                FileOpExitStatus.Canceled => result.SuccessCount > 0
+                    ? UiText.Format(
+                        "application.file_operation.rename_result.canceled_after_items",
+                        result.SuccessCount,
+                        detail,
+                        undoHint).Trim()
+                    : UiText.Get("application.file_operation.rename_result.canceled"),
+                FileOpExitStatus.Skipped => UiText.Get("application.file_operation.rename_result.no_change"),
+                _ => result.SuccessCount > 0
+                    ? UiText.Format(
+                        "application.file_operation.rename_result.error_stopped",
+                        result.SuccessCount,
+                        result.TotalCount,
+                        detail,
+                        undoHint).Trim()
+                    : UiText.Get("application.file_operation.rename_result.failed")
+            };
+        }
+
         private static string BuildRenameUndoHint(FileOperationResult result)
         {
             if (result.SuccessCount <= 0)
@@ -447,23 +741,67 @@ namespace MidFD.Helpers
                 : "Ctrl+Z で成功分を元に戻せます。";
         }
 
-        private static string BuildCountBreakdown(FileOperationResult result, string skipLabel = "スキップ")
+        public static string BuildSelectionSummaryText(SelectionResult selection)
         {
-            var parts = new[]
+            if (selection.Count == 0)
             {
-                result.SuccessCount > 0 ? $"{result.SuccessCount} 件完了" : null,
-                result.SkipCount > 0 ? $"{result.SkipCount} 件{skipLabel}" : null,
-                result.FailCount > 0 ? $"{result.FailCount} 件失敗" : null
+                return UiText.Get("dialog.file_operation.selection_summary_empty");
             }
-            .Where(x => !string.IsNullOrWhiteSpace(x))
-            .ToArray();
 
-            if (parts.Length == 0)
+            string firstName = selection.FirstFileName ?? UiText.Get("common.unknown");
+            return selection.Count == 1
+                ? UiText.Format("dialog.file_operation.selection_summary_single", firstName)
+                : UiText.Format("dialog.file_operation.selection_summary", selection.Count, firstName);
+        }
+
+        public static string? BuildSelectionOutsideCurrentDirectoryWarning(
+            SelectionResult selection,
+            string currentPath)
+        {
+            if (selection.Count == 0 || string.IsNullOrWhiteSpace(currentPath))
+            {
+                return null;
+            }
+
+            string currentDirectory = NavigationService.NormalizeDirectoryForCompare(currentPath);
+            int outsideCount = selection.FullPaths.Count(path =>
+                !string.Equals(
+                    NavigationService.NormalizeDirectoryForCompare(Path.GetDirectoryName(path) ?? string.Empty),
+                    currentDirectory,
+                    StringComparison.OrdinalIgnoreCase));
+            return outsideCount > 0
+                ? outsideCount == 1
+                    ? UiText.Get("dialog.file_operation.outside_current_directory_warning_single")
+                    : UiText.Format("dialog.file_operation.outside_current_directory_warning", outsideCount)
+                : null;
+        }
+
+        private static string BuildCountBreakdown(FileOperationResult result, bool useNoChangeLabel = false)
+        {
+            var parts = new List<string>();
+            if (result.SuccessCount > 0)
+            {
+                parts.Add(UiText.Format("application.file_operation.count.completed", result.SuccessCount));
+            }
+            if (result.SkipCount > 0)
+            {
+                parts.Add(UiText.Format(
+                    useNoChangeLabel
+                        ? "application.file_operation.count.no_change"
+                        : "application.file_operation.count.skipped",
+                    result.SkipCount));
+            }
+            if (result.FailCount > 0)
+            {
+                parts.Add(UiText.Format("application.file_operation.count.failed", result.FailCount));
+            }
+
+            if (parts.Count == 0)
             {
                 return string.Empty;
             }
 
-            return $"({string.Join(", ", parts)})";
+            return UiText.Format("application.file_operation.count_breakdown", string.Join(", ", parts));
         }
     }
 }

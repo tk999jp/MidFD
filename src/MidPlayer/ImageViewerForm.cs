@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using MidFD.Configuration;
 using MidFD.Dialogs;
+using MidFD.Localization;
 using MidFD.Services;
 using MidFD.ViewerIpc;
 
@@ -55,6 +56,7 @@ public partial class ImageViewerForm : Form
     private readonly SusieDecoderService _susieDecoderService;
     private readonly EmbeddedVideoPlayerControl _embeddedVideoPlayer;
     private Font? _shellFont;
+    private ToolStripProfessionalRenderer? _shellToolStripRenderer;
     private (Color Background, Color SecondaryBackground, Color PrimaryText, Color SecondaryText, Color Separator, Color Accent, Color DisabledText, bool HighContrast) _shellPalette;
     private Bitmap? _tonePreviewImage;
     private int _tonePreviewSequence;
@@ -66,8 +68,8 @@ public partial class ImageViewerForm : Form
     private readonly ToolStripMenuItem _menuFlipHorizontal;
     private readonly ToolStripMenuItem _menuFlipVertical;
     private readonly ToolStripMenuItem _menuImageInfo;
-    private readonly ToolStripMenuItem _menuInlineVideoPlay = new("動画を内蔵再生/一時停止(&P)");
-    private readonly ToolStripMenuItem _menuSaveVideoFrame = new("現在のフレームを保存...");
+    private readonly ToolStripMenuItem _menuInlineVideoPlay = new(AppLocalization.Current.Get("viewer.menu.videoPlayPause"));
+    private readonly ToolStripMenuItem _menuSaveVideoFrame = new(AppLocalization.Current.Get("viewer.menu.saveCurrentFrame"));
     private readonly Stack<ImageHistoryEntry> _undoStack = new();
     private readonly Stack<ImageHistoryEntry> _redoStack = new();
     private long _loadRequestId;
@@ -374,7 +376,7 @@ public partial class ImageViewerForm : Form
         _embeddedVideoPlayer.BringToFront();
         _embeddedVideoPlayer.PlaybackFailed += message => LogService.Error($"[MidPlayer Video] {message}");
         _embeddedVideoPlayer.PresentationLockToggleRequested += () => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerTogglePresentationMode);
-        _embeddedVideoPlayer.UserVolumeChanged += volume => _userSelectedVideoVolumePercent = Math.Clamp(volume, 0, 100);
+        _embeddedVideoPlayer.UserVolumeChanged += HandleStandaloneEmbeddedVolumeChanged;
         _embeddedVideoPlayer.PlaybackRateRequested += rate =>
         {
             if (_hostCommandDispatcher != null) PlaybackRateCommandRequested?.Invoke(rate);
@@ -409,58 +411,58 @@ public partial class ImageViewerForm : Form
         ResizeEnd += ImageViewerForm_ResizeEnd;
         Disposed += (_, _) => _shellFont?.Dispose();
 
-        _menuQuantize = new ToolStripMenuItem("減色(&Q)");
+        _menuQuantize = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.reduceColors"));
         _menuQuantize.Click += menuQuantize_Click;
         menuStrip1.Items.Add(_menuQuantize);
 
-        _menuResetImage = new ToolStripMenuItem("元画像へ戻す(&R)");
+        _menuResetImage = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.restoreOriginal"));
         _menuResetImage.Click += menuResetImage_Click;
         menuStrip1.Items.Add(_menuResetImage);
 
-        _menuCopySvg = new ToolStripMenuItem("SVGをコピー(&C)");
+        _menuCopySvg = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.copySvg"));
         _menuCopySvg.Click += menuCopySvg_Click;
         menuStrip1.Items.Add(_menuCopySvg);
 
-        _menuRotateRight = new ToolStripMenuItem("右90度回転(&R)");
+        _menuRotateRight = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.rotateRight"));
         _menuRotateRight.ShortcutKeyDisplayString = "R";
         _menuRotateRight.Click += menuRotateRight_Click;
 
-        _menuRotateLeft = new ToolStripMenuItem("左90度回転(&L)");
+        _menuRotateLeft = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.rotateLeft"));
         _menuRotateLeft.ShortcutKeyDisplayString = "L";
         _menuRotateLeft.Click += menuRotateLeft_Click;
 
-        _menuFlipHorizontal = new ToolStripMenuItem("左右反転(&H)");
+        _menuFlipHorizontal = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.flipHorizontal"));
         _menuFlipHorizontal.ShortcutKeyDisplayString = "H";
         _menuFlipHorizontal.Click += menuFlipHorizontal_Click;
 
-        _menuFlipVertical = new ToolStripMenuItem("上下反転(&V)");
+        _menuFlipVertical = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.flipVertical"));
         _menuFlipVertical.ShortcutKeyDisplayString = "V";
         _menuFlipVertical.Click += menuFlipVertical_Click;
 
-        _menuImageInfo = new ToolStripMenuItem("画像情報(&I)...");
+        _menuImageInfo = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.imageInfo"));
         _menuImageInfo.Click += menuImageInfo_Click;
         _menuInlineVideoPlay.ShortcutKeys = Keys.Control | Keys.Enter;
         _menuInlineVideoPlay.Click += (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerVideoExternalPlay);
         _menuSaveVideoFrame.Click += (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerVideoSaveFrame);
-        var menuPlayback = new ToolStripMenuItem("動画(&V)");
+        var menuPlayback = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.video"));
         menuPlayback.DropDownItems.Add(_menuSaveVideoFrame);
         menuStrip1.Items.Add(menuPlayback);
 
-        var menuImageProcessing = new ToolStripMenuItem("画像処理(&P)");
-        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem("リサイズ(&Z)...", null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerResize)));
-        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem("選択範囲をモザイク(&M)...", null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerMosaic)));
-        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem("選択範囲をぼかす(&B)...", null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerBlur)));
-        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem("色調補正(&T)...", null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerTone)));
+        var menuImageProcessing = new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.imageProcessing"));
+        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.resize"), null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerResize)));
+        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.mosaicSelection"), null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerMosaic)));
+        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.blurSelection"), null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerBlur)));
+        menuImageProcessing.DropDownItems.Add(new ToolStripMenuItem(AppLocalization.Current.Get("viewer.menu.tone"), null, (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerTone)));
 
         _menuResetImage.ShortcutKeys = Keys.Control | Keys.R;
 
         menuEdit.DropDownItems.Add(new ToolStripSeparator());
         menuEdit.DropDownItems.Add(new ToolStripMenuItem(
-            "選択範囲へ貼り付け（縦横比を維持しない）",
+            AppLocalization.Current.Get("viewer.menu.pasteSelectionStretch"),
             null,
             (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerPasteSelectionStretch)));
         menuEdit.DropDownItems.Add(new ToolStripMenuItem(
-            "選択範囲へ貼り付け（元サイズを保持）",
+            AppLocalization.Current.Get("viewer.menu.pasteSelectionOriginal"),
             null,
             (_, _) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerPasteSelectionOriginal))
         {
@@ -561,10 +563,10 @@ public partial class ImageViewerForm : Form
         if (showImageLockButton)
         {
             _imagePresentationLockButton.Checked = locked;
-            _imagePresentationLockButton.Text = locked ? "固定: ON" : "固定: OFF（追従）";
-            string accessibleStateAndAction = locked
-                ? "固定: ON。クリックまたはCtrl+EnterでBrowserの選択に追従します。"
-                : "固定: OFF（追従）。クリックまたはCtrl+Enterで現在の画像を固定します。";
+            _imagePresentationLockButton.Text = AppLocalization.Current.Get(locked ? "viewer.lock.locked" : "viewer.lock.following");
+            string accessibleStateAndAction = AppLocalization.Current.Get(locked
+                ? "viewer.lock.lockedDescription"
+                : "viewer.lock.followingDescription");
             _imagePresentationLockButton.AccessibleName = accessibleStateAndAction;
             _imagePresentationLockButton.AccessibleDescription = accessibleStateAndAction;
             _imagePresentationLockButton.ToolTipText = accessibleStateAndAction;
@@ -602,6 +604,8 @@ public partial class ImageViewerForm : Form
     {
         UpdatePresentationModeUi();
         if (!_activeLoadIsSelectionFollow) ReportVideoPlaybackState(state);
+        if (state == ViewerVideoPlaybackState.Ended && IsStandalonePlayer)
+            StandaloneVideoNaturalEnd?.Invoke(_videoPlaybackRequestId);
     }
 
     private void HandleNativeVideoSurfaceArrowKey(Keys keyData)
@@ -831,7 +835,7 @@ public partial class ImageViewerForm : Form
             _videoInitialWindowSizeApplied = false;
             _videoManuallyResizedBeforeDimensions = false;
             ClearDecoderStatus();
-            _embeddedVideoPlayer.Visible = false;
+            SetViewerImageViewportVisible();
             pictureBox1.Visible = true;
             statusStrip1.Visible = true;
             _currentPath = path;
@@ -849,7 +853,7 @@ public partial class ImageViewerForm : Form
         if (!isSelectionFollow)
         {
             // Explicit opens retain their existing loading feedback.
-            statusLabel.Text = isSvg ? "SVGレンダリング中..." : "画像読み込み中...";
+            statusLabel.Text = AppLocalization.Current.Get(isSvg ? "viewer.status.svgRendering" : "viewer.status.imageLoading");
             _loadingLabel.Text = isSvg ? "Rendering SVG..." : "Loading Image...";
             CenterLoadingLabel();
             _loadingLabel.Visible = true;
@@ -889,15 +893,15 @@ public partial class ImageViewerForm : Form
                 if (!isSelectionFollow)
                 {
                     ClearDecoderStatus();
-                    statusLabel.Text = isSvg ? "SVG読み込み失敗" : "画像読み込み失敗";
+                    statusLabel.Text = AppLocalization.Current.Get(isSvg ? "viewer.status.svgLoadFailed" : "viewer.status.imageLoadFailed");
                 }
                 string userMessage = isSvg
-                    ? "SVGを読み込めませんでした。\nファイル形式やサイズ、または未対応の要素が原因の可能性があります。"
+                    ? AppLocalization.Current.Get("viewer.error.svgLoadFailed")
                     : result.ErrorMessage;
                 LogService.Error($"[ImageViewer] LoadImage failed path='{path}' message='{userMessage}'");
                 if (showErrorMessage)
                 {
-                    MessageBox.Show(userMessage, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(userMessage, AppLocalization.Current.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 MediaLoadCompleted?.Invoke(path, responseRequestId, false, false);
                 return;
@@ -909,7 +913,7 @@ public partial class ImageViewerForm : Form
                 _imageSourceKind = ImageSourceKind.File;
                 UpdatePresentationModeUi();
                 _embeddedVideoPlayer.StopPlayback();
-                _embeddedVideoPlayer.Visible = false;
+                SetViewerImageViewportVisible();
                 pictureBox1.Visible = true;
                 _videoInitialWindowSizeApplied = false;
                 _videoManuallyResizedBeforeDimensions = false;
@@ -923,6 +927,7 @@ public partial class ImageViewerForm : Form
             _pendingFirstPaintRequestId = responseRequestId;
             _pendingFirstPaintStartedAt = loadStartedAt;
             ReplaceCurrentImages(result.Image, clearHistory: true);
+            if (IsStandalonePlayer) imageScrollPanel.AutoScroll = true;
             ApplyInitialZoom(result.Image);
             UpdatePresentationModeUi();
             LogService.Info(
@@ -938,8 +943,8 @@ public partial class ImageViewerForm : Form
                 string decoderLabel = decoderKind switch
                 {
                     ImageDecoderKind.Susie => $"Decoder: Susie / {result.DisplayName ?? "Plugin"}",
-                    _ when result.UsedFallback => "Decoder: 標準 (fallback)",
-                    _ => "Decoder: 標準"
+                    _ when result.UsedFallback => AppLocalization.Current.Get("viewer.decoder.standardFallback"),
+                    _ => AppLocalization.Current.Get("viewer.decoder.standard")
                 };
                 string tooltip = string.Join(Environment.NewLine, new[]
                 {
@@ -950,8 +955,8 @@ public partial class ImageViewerForm : Form
                 SetDecoderStatus(decoderLabel, tooltip);
             }
             statusLabel.Text = !string.IsNullOrWhiteSpace(result.ErrorMessage)
-                ? $"標準decoderで読み込み完了: {result.ErrorMessage}"
-                : isSvg ? "SVG読み込み完了" : "読み込み完了";
+                ? AppLocalization.Current.Format("viewer.status.loadCompleteWithDecoderMessage", result.ErrorMessage)
+                : AppLocalization.Current.Get(isSvg ? "viewer.status.svgLoadComplete" : "viewer.status.loadComplete");
             LogService.Info(
                 $"[MidPlayerTiming] stage=load-result request={responseRequestId} success=true " +
                 $"elapsedMs={Stopwatch.GetElapsedTime(loadStartedAt).TotalMilliseconds:0.0}");
@@ -968,12 +973,13 @@ public partial class ImageViewerForm : Form
                 if (!isSelectionFollow)
                 {
                     ClearDecoderStatus();
-                    statusLabel.Text = "エラーが発生しました";
+                    statusLabel.Text = AppLocalization.Current.Get("viewer.status.errorOccurred");
                 }
                 LogService.Error($"[ImageViewer] LoadImage exception path='{path}'", ex);
                 if (showErrorMessage)
                 {
-                    MessageBox.Show($"読み込み中にエラーが発生しました:\n{ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(AppLocalization.Current.Format("viewer.error.loadException", ex.Message),
+                        AppLocalization.Current.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 MediaLoadCompleted?.Invoke(path, responseRequestId, false, false);
             }
@@ -1039,8 +1045,10 @@ public partial class ImageViewerForm : Form
         long? requestId = null,
         bool isSelectionFollow = false,
         int? selectionGeneration = null,
-        int? presentationGeneration = null)
+        int? presentationGeneration = null,
+        bool autoplay = true)
     {
+        HideStandaloneSurfaceForViewerMedia();
         if (kind == ImageViewerMediaKind.Video)
         {
             LoadVideoPlayback(
@@ -1050,7 +1058,8 @@ public partial class ImageViewerForm : Form
                 requestId,
                 isSelectionFollow,
                 selectionGeneration,
-                presentationGeneration);
+                presentationGeneration,
+                autoplay);
             return;
         }
         LoadImage(path, showErrorMessage, requestId, isSelectionFollow, selectionGeneration, presentationGeneration);
@@ -1063,7 +1072,7 @@ public partial class ImageViewerForm : Form
     {
         if (!_allowQuantization)
         {
-            statusLabel.Text = "標準機能（推奨）では画像減色は無効です。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.reduceColorsUnavailable");
             return;
         }
 
@@ -1081,7 +1090,7 @@ public partial class ImageViewerForm : Form
         SetQuantizeMenuEnabled(false);
         string label = dialog.ResultLabel;
         int imageGeneration = _imageGeneration;
-        statusLabel.Text = $"減色中: {label}";
+        statusLabel.Text = AppLocalization.Current.Format("viewer.status.reducingColors", label);
         Bitmap? sourceImage = null;
         Bitmap? result = null;
         try
@@ -1102,12 +1111,12 @@ public partial class ImageViewerForm : Form
             SetDisplayImage(appliedResult);
             result = null;
             ApplyInitialZoom(appliedResult);
-            statusLabel.Text = $"減色適用: {label}";
+            statusLabel.Text = AppLocalization.Current.Format("viewer.status.colorsReduced", label);
             ClearRedoStack();
         }
         catch (Exception ex)
         {
-            statusLabel.Text = $"減色失敗: {ex.Message}";
+            statusLabel.Text = AppLocalization.Current.Format("viewer.status.reduceColorsFailed", ex.Message);
         }
         finally
         {
@@ -1130,7 +1139,7 @@ public partial class ImageViewerForm : Form
         ResetDisplayTransformState();
         SetDisplayImage((Bitmap)_originalImage.Clone());
         ApplyInitialZoom(_displayImage);
-        statusLabel.Text = "元画像に戻しました";
+        statusLabel.Text = AppLocalization.Current.Get("viewer.status.originalRestored");
         ClearRedoStack();
     }
 
@@ -1141,7 +1150,7 @@ public partial class ImageViewerForm : Form
     {
         if (!_allowSvgClipboard)
         {
-            statusLabel.Text = "標準機能（推奨）では SVG コピーは無効です。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.copySvgUnavailable");
             return;
         }
 
@@ -1149,11 +1158,11 @@ public partial class ImageViewerForm : Form
 
         if (SvgClipboardExportService.CopyToClipboard(_currentPath, _displayImage))
         {
-            statusLabel.Text = "SVGをクリップボードにコピーしました。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.svgCopied");
         }
         else
         {
-            statusLabel.Text = "SVGのコピーに失敗しました。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.copySvgFailed");
         }
     }
 
@@ -1168,7 +1177,9 @@ public partial class ImageViewerForm : Form
     private void PromptAndApplyMosaic()
     {
         if (!TryGetEditSelection(out Rectangle area)) return;
-        int? blockSize = ImageEditDialogs.PromptInteger(this, "モザイク", "ブロックサイズ (2～256)", 12, 2, 256);
+        int? blockSize = ImageEditDialogs.PromptInteger(this,
+            AppLocalization.Current.Get("viewer.edit.mosaic.title"),
+            AppLocalization.Current.Get("viewer.edit.mosaic.blockSize"), 12, 2, 256);
         if (blockSize is not { } size) return;
         _ = ApplyImageEditAsync("モザイク適用前", source => ImageEditService.ApplyMosaic(source, area, size));
     }
@@ -1176,7 +1187,9 @@ public partial class ImageViewerForm : Form
     private void PromptAndApplyBlur()
     {
         if (!TryGetEditSelection(out Rectangle area)) return;
-        int? radius = ImageEditDialogs.PromptInteger(this, "ぼかし", "半径 (1～64)", 5, 1, 64);
+        int? radius = ImageEditDialogs.PromptInteger(this,
+            AppLocalization.Current.Get("viewer.edit.blur.title"),
+            AppLocalization.Current.Get("viewer.edit.blur.radius"), 5, 1, 64);
         if (radius is not { } selectedRadius) return;
         _ = ApplyImageEditAsync("ぼかし適用前", source => ImageEditService.ApplyBlur(source, area, selectedRadius));
     }
@@ -1200,13 +1213,13 @@ public partial class ImageViewerForm : Form
         area = Rectangle.Empty;
         if (_displayImage == null || _selectionClientRectangle is not { } clientSelection)
         {
-            statusLabel.Text = "先に画像上で範囲を選択してください。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.selectAreaFirst");
             return false;
         }
         area = ClientSelectionRectToImageRect(clientSelection);
         if (area.Width <= 0 || area.Height <= 0)
         {
-            statusLabel.Text = "選択範囲がありません。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.noSelection");
             return false;
         }
         return true;
@@ -1220,7 +1233,7 @@ public partial class ImageViewerForm : Form
         var source = (Bitmap)_displayImage.Clone();
         Bitmap? result = null;
         SetQuantizeMenuEnabled(false);
-        statusLabel.Text = "画像処理中...";
+        statusLabel.Text = AppLocalization.Current.Get("viewer.status.imageProcessing");
         try
         {
             result = await Task.Run(() => edit(source));
@@ -1234,13 +1247,13 @@ public partial class ImageViewerForm : Form
                 ApplyInitialZoom(_displayImage!);
             }
             ClearRedoStack();
-            statusLabel.Text = "画像処理を適用しました。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.imageProcessingApplied");
         }
         catch (Exception ex)
         {
             if (ShouldApplyQuantizeResult(generation, _imageGeneration, IsDisposed))
             {
-                statusLabel.Text = $"画像処理に失敗しました: {ex.Message}";
+                statusLabel.Text = AppLocalization.Current.Format("viewer.status.imageProcessingFailed", ex.Message);
             }
         }
         finally
@@ -1354,7 +1367,7 @@ public partial class ImageViewerForm : Form
     private void ExecuteRotateRight()
     {
         _displayRotationQuarterTurns = (_displayRotationQuarterTurns + 1) % 4;
-        RotateDisplayImage(RotateFlipType.Rotate90FlipNone, "右90度回転前", "右90度回転");
+        RotateDisplayImage(RotateFlipType.Rotate90FlipNone, "右90度回転前", AppLocalization.Current.Get("viewer.status.rotatedRight"));
     }
 
     private void menuRotateLeft_Click(object? sender, EventArgs e)
@@ -1363,7 +1376,7 @@ public partial class ImageViewerForm : Form
     private void ExecuteRotateLeft()
     {
         _displayRotationQuarterTurns = (_displayRotationQuarterTurns + 3) % 4;
-        RotateDisplayImage(RotateFlipType.Rotate270FlipNone, "左90度回転前", "左90度回転");
+        RotateDisplayImage(RotateFlipType.Rotate270FlipNone, "左90度回転前", AppLocalization.Current.Get("viewer.status.rotatedLeft"));
     }
 
     private void menuFlipHorizontal_Click(object? sender, EventArgs e)
@@ -1372,7 +1385,7 @@ public partial class ImageViewerForm : Form
     private void ExecuteFlipHorizontal()
     {
         _displayFlipHorizontal = !_displayFlipHorizontal;
-        RotateDisplayImage(RotateFlipType.RotateNoneFlipX, "左右反転前", "左右反転");
+        RotateDisplayImage(RotateFlipType.RotateNoneFlipX, "左右反転前", AppLocalization.Current.Get("viewer.status.flippedHorizontal"));
     }
 
     private void menuFlipVertical_Click(object? sender, EventArgs e)
@@ -1381,7 +1394,7 @@ public partial class ImageViewerForm : Form
     private void ExecuteFlipVertical()
     {
         _displayFlipVertical = !_displayFlipVertical;
-        RotateDisplayImage(RotateFlipType.RotateNoneFlipY, "上下反転前", "上下反転");
+        RotateDisplayImage(RotateFlipType.RotateNoneFlipY, "上下反転前", AppLocalization.Current.Get("viewer.status.flippedVertical"));
     }
 
     private void UpdateQuantizeMenuState()
@@ -1468,15 +1481,32 @@ public partial class ImageViewerForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (keyData == Keys.Escape && IsMidFdIntegratedPlayback
+            && TryHandleIntegratedPlaybackEscape())
+            return true;
+
+        if (keyData == Keys.Escape && IsStandalonePlayer && !HasStandaloneEscapeOwnedPopup())
+        {
+            if (_isFullscreen)
+            {
+                DispatchViewerCommand(ImageViewerCommandIds.ImageViewerFullscreenExit);
+                return true;
+            }
+        }
         if (IsMenuInputActive()) return base.ProcessCmdKey(ref msg, keyData);
         if (TryHandleSpaceCommand(ref msg, keyData)) return true;
+        if (TryAdjustVideoPlaybackRateFromKey(keyData)) return true;
         if ((keyData == (Keys.Control | Keys.V) || keyData == (Keys.Control | Keys.Shift | Keys.V)) && HasEditableInputFocus())
         {
             return false;
         }
         bool isVideoPlayback = _imageSourceKind == ImageSourceKind.VideoPlayback;
+        bool isIntegratedTimedPlayback = IsMidFdIntegratedPlayback
+            && _standaloneCentralHasMedia
+            && _standaloneContextKind is StandaloneContextKind.Audio or StandaloneContextKind.Midi;
         if (!HasPlaybackCommandInputFocus()
-            && (isVideoPlayback || !_embeddedVideoPlayer.HasPlaybackControlFocus)
+            && !HasStandalonePlaylistInputFocus()
+            && (isIntegratedTimedPlayback || isVideoPlayback || !_embeddedVideoPlayer.HasPlaybackControlFocus)
             && HandleViewerArrowKey(keyData))
         {
             return true;
@@ -1488,6 +1518,27 @@ public partial class ImageViewerForm : Form
         }
 
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private bool TryHandleIntegratedPlaybackEscape()
+    {
+        if (!IsMidFdIntegratedPlayback || HasStandaloneEscapeOwnedPopup()) return false;
+        if (_isFullscreen)
+        {
+            DispatchViewerCommand(ImageViewerCommandIds.ImageViewerFullscreenExit);
+            return true;
+        }
+
+        if (_integratedPlaybackEscapeCloseRequested) return true;
+        _integratedPlaybackEscapeCloseRequested = true;
+        _integratedPlaybackEscapeCloseHandle = IsHandleCreated ? Handle : IntPtr.Zero;
+        bool dispatched = DispatchViewerCommand(ImageViewerCommandIds.ImageViewerClose);
+        if (!dispatched || (!IsDisposed && !Disposing))
+        {
+            _integratedPlaybackEscapeCloseRequested = false;
+            _integratedPlaybackEscapeCloseHandle = IntPtr.Zero;
+        }
+        return true;
     }
 
     private bool HandleViewerShortcutKey(Keys keyData)
@@ -1572,6 +1623,32 @@ public partial class ImageViewerForm : Form
         Keys modifiers = keyData & (Keys.Control | Keys.Shift | Keys.Alt);
         Keys keyCode = keyData & Keys.KeyCode;
 
+        if (TryAdjustVideoPlaybackRateFromKey(keyData)) return true;
+
+        if (IsMidFdIntegratedPlayback
+            && _standaloneCentralHasMedia
+            && _standaloneContextKind is StandaloneContextKind.Audio or StandaloneContextKind.Midi
+            && modifiers == Keys.None
+            && keyCode is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
+        {
+            switch (keyCode)
+            {
+                case Keys.Left:
+                    RunStandaloneContextSeek(-_previewSettings.VideoSeekStepSeconds);
+                    break;
+                case Keys.Right:
+                    RunStandaloneContextSeek(_previewSettings.VideoSeekStepSeconds);
+                    break;
+                case Keys.Up:
+                    SetStandaloneVideoVolume(_embeddedVideoPlayer.VolumePercent + 5);
+                    break;
+                case Keys.Down:
+                    SetStandaloneVideoVolume(_embeddedVideoPlayer.VolumePercent - 5);
+                    break;
+            }
+            return true;
+        }
+
         if (_imageSourceKind == ImageSourceKind.VideoPlayback
             && modifiers == Keys.None
             && keyCode is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
@@ -1617,6 +1694,56 @@ public partial class ImageViewerForm : Form
         return false;
     }
 
+    private bool TryAdjustVideoPlaybackRateFromKey(Keys keyData)
+    {
+        Keys modifiers = keyData & (Keys.Control | Keys.Shift | Keys.Alt);
+        Keys keyCode = keyData & Keys.KeyCode;
+        if (_imageSourceKind != ImageSourceKind.VideoPlayback
+            || modifiers != Keys.Control
+            || keyCode is not (Keys.Up or Keys.Down)
+            || _embeddedVideoPlayer.CurrentPlaybackState is not (ViewerVideoPlaybackState.Playing or ViewerVideoPlaybackState.Paused)
+            || IsMenuInputActive()
+            || HasPlaybackCommandInputFocus()
+            || HasStandalonePlaylistInputFocus()
+            || _embeddedVideoPlayer.PlaybackRateComboDroppedDown)
+        {
+            return false;
+        }
+
+        IReadOnlyList<double> rates = _embeddedVideoPlayer.SupportedPlaybackRates;
+        if (rates.Count == 0) return false;
+        double current = _embeddedVideoPlayer.PlaybackRate;
+        double? nextRate = GetAdjacentVideoPlaybackRate(rates, current, keyCode == Keys.Up ? 1 : -1);
+        if (nextRate is double rate && Math.Abs(rate - current) > 0.0001d)
+        {
+            if (_hostCommandDispatcher != null) PlaybackRateCommandRequested?.Invoke(rate);
+            else _embeddedVideoPlayer.SetPlaybackRate(rate);
+        }
+        return true;
+    }
+
+    internal static double? GetAdjacentVideoPlaybackRate(IReadOnlyList<double> supportedRates, double currentRate, int direction)
+    {
+        ArgumentNullException.ThrowIfNull(supportedRates);
+        if (direction == 0) return null;
+        double[] rates = supportedRates.Where(double.IsFinite).Distinct().OrderBy(rate => rate).ToArray();
+        if (rates.Length == 0) return null;
+
+        int currentIndex = 0;
+        double smallestDelta = double.MaxValue;
+        for (int index = 0; index < rates.Length; index++)
+        {
+            double delta = Math.Abs(rates[index] - currentRate);
+            if (delta < smallestDelta)
+            {
+                smallestDelta = delta;
+                currentIndex = index;
+            }
+        }
+        int nextIndex = Math.Clamp(currentIndex + Math.Sign(direction), 0, rates.Length - 1);
+        return rates[nextIndex];
+    }
+
     private void ImageViewerForm_KeyDown(object? sender, KeyEventArgs e)
     {
         if (TryHandleSpaceKeyEvent(e)) return;
@@ -1644,6 +1771,22 @@ public partial class ImageViewerForm : Form
         }
         if (e.KeyCode == Keys.Escape && e.Modifiers == Keys.None)
         {
+            if (IsMidFdIntegratedPlayback)
+            {
+                if (!TryHandleIntegratedPlaybackEscape()) return;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
+            if (IsStandalonePlayer)
+            {
+                if (HasStandaloneEscapeOwnedPopup()) return;
+                if (_isFullscreen)
+                    DispatchViewerCommand(ImageViewerCommandIds.ImageViewerFullscreenExit);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
             if (_isFullscreen)
             {
                 DispatchViewerCommand(ImageViewerCommandIds.ImageViewerFullscreenExit);
@@ -1658,6 +1801,8 @@ public partial class ImageViewerForm : Form
         }
         if (e.KeyCode == Keys.Enter)
         {
+            if (IsStandalonePlayer && _standalonePlaylistControl?.ContainsFocus == true)
+                return;
             DispatchViewerCommand(ImageViewerCommandIds.ImageViewerClose);
             e.Handled = true;
             e.SuppressKeyPress = true;
@@ -1728,16 +1873,19 @@ public partial class ImageViewerForm : Form
             return false;
 
         bool isVideoPlayback = _imageSourceKind == ImageSourceKind.VideoPlayback;
+        bool isStandaloneExternalPlayback = IsStandalonePlayer
+            && _standaloneContextKind is StandaloneContextKind.Audio or StandaloneContextKind.Midi;
+        bool routesToPlayback = isVideoPlayback || isStandaloneExternalPlayback;
+        bool playbackButtonFocused = routesToPlayback && GetDeepestActiveControl() is ButtonBase;
         if (IsMenuInputActive()
-            || (isVideoPlayback ? HasPlaybackCommandInputFocus() : HasEditableInputFocus())
-            || (!isVideoPlayback && (_embeddedVideoPlayer.HasPlaybackControlFocus
-                || GetDeepestActiveControl() is ButtonBase)))
+            || (routesToPlayback ? HasPlaybackCommandInputFocus() : HasEditableInputFocus())
+            || (playbackButtonFocused && !isVideoPlayback))
             return false;
 
         if (message.Msg == WmKeyDown && (message.LParam.ToInt64() & KeyWasPreviouslyDownMask) != 0)
             return true;
 
-        if (!isVideoPlayback && !_hostedLifetime) return false;
+        if (!routesToPlayback && !_hostedLifetime) return false;
         HandleSpaceInput();
         return true;
     }
@@ -1748,10 +1896,13 @@ public partial class ImageViewerForm : Form
             return false;
 
         bool isVideoPlayback = _imageSourceKind == ImageSourceKind.VideoPlayback;
-        if ((isVideoPlayback ? HasPlaybackCommandInputFocus() : HasEditableInputFocus())
-            || (!isVideoPlayback && (_embeddedVideoPlayer.HasPlaybackControlFocus
-                || GetDeepestActiveControl() is ButtonBase))
-            || (!_hostedLifetime && !isVideoPlayback))
+        bool isStandaloneExternalPlayback = IsStandalonePlayer
+            && _standaloneContextKind is StandaloneContextKind.Audio or StandaloneContextKind.Midi;
+        bool routesToPlayback = isVideoPlayback || isStandaloneExternalPlayback;
+        bool playbackButtonFocused = routesToPlayback && GetDeepestActiveControl() is ButtonBase;
+        if ((routesToPlayback ? HasPlaybackCommandInputFocus() : HasEditableInputFocus())
+            || (playbackButtonFocused && !isVideoPlayback)
+            || (!_hostedLifetime && !routesToPlayback))
             return false;
 
         HandleSpaceInput();
@@ -1771,6 +1922,7 @@ public partial class ImageViewerForm : Form
     private bool IsMenuInputActive()
     {
         if (menuStrip1.ContainsFocus) return true;
+        if (IsVisualizerPopupOpen()) return true;
         return HasOpenMenu(menuStrip1.Items);
     }
 
@@ -1794,6 +1946,12 @@ public partial class ImageViewerForm : Form
         if (_imageSourceKind == ImageSourceKind.VideoPlayback)
         {
             _ = _embeddedVideoPlayer.TogglePlaybackAsync();
+            return;
+        }
+
+        if (IsStandalonePlayer && _standaloneContextKind is StandaloneContextKind.Audio or StandaloneContextKind.Midi)
+        {
+            _standalonePlayPauseAction?.Invoke();
             return;
         }
 
@@ -1834,12 +1992,22 @@ public partial class ImageViewerForm : Form
 
     private void ImageViewerForm_MediaDragEnter(object? sender, DragEventArgs e)
     {
+        if (IsStandalonePlayer)
+        {
+            Standalone_DragEnter(sender, e);
+            return;
+        }
         e.Effect = TryGetDroppedMedia(e.Data, out _, out _) ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
     private void ImageViewerForm_MediaDragDrop(object? sender, DragEventArgs e)
     {
         e.Effect = DragDropEffects.None;
+        if (IsStandalonePlayer)
+        {
+            Standalone_DragDrop(sender, e);
+            return;
+        }
         if (!TryGetDroppedMedia(e.Data, out string path, out ImageViewerMediaKind kind)) return;
         e.Effect = DragDropEffects.Copy;
         LoadMedia(path, kind);
@@ -1903,6 +2071,12 @@ public partial class ImageViewerForm : Form
 
     private void CopyImageToClipboard()
     {
+        if (IsStandalonePlayer && _imageSourceKind == ImageSourceKind.VideoPlayback)
+        {
+            _ = CopyCurrentVideoFrameToClipboardAsync();
+            return;
+        }
+
         try
         {
             if (TryGetSelectionImage(out Bitmap? selectionBitmap) && selectionBitmap != null)
@@ -1921,7 +2095,37 @@ public partial class ImageViewerForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"コピー失敗: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(AppLocalization.Current.Format("viewer.error.copyImage", ex.Message),
+                AppLocalization.Current.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private async Task CopyCurrentVideoFrameToClipboardAsync()
+    {
+        string temporaryPath = Path.Combine(Path.GetTempPath(), $"midplayer-frame-{Guid.NewGuid():N}.png");
+        string? sourcePath = _currentPath;
+        int generation = _imageGeneration;
+        try
+        {
+            if (sourcePath is null || !_embeddedVideoPlayer.HasMedia)
+                throw new InvalidOperationException(AppLocalization.Current.Get("viewer.error.noVideoFrameToCopy"));
+            VideoFrameCaptureResult capture = await _embeddedVideoPlayer.CaptureCurrentFrameAsync(temporaryPath, CancellationToken.None);
+            if (!capture.Succeeded) throw new IOException(capture.Error ?? AppLocalization.Current.Get("viewer.error.videoFrameUnavailable"));
+            if (IsDisposed || Disposing || !IsStandalonePlayer || generation != _imageGeneration
+                || !string.Equals(sourcePath, _currentPath, StringComparison.OrdinalIgnoreCase)) return;
+            using var image = new Bitmap(temporaryPath);
+            SetImageClipboard(image);
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && !Disposing)
+                MessageBox.Show(this, AppLocalization.Current.Format("viewer.error.copyFrame", ex.Message),
+                    AppLocalization.Current.Get("viewer.menu.copy"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        finally
+        {
+            try { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
+            catch { }
         }
     }
 
@@ -1932,7 +2136,8 @@ public partial class ImageViewerForm : Form
             using Bitmap? img = ReadImageClipboard();
             if (img == null)
             {
-                MessageBox.Show("Clipboard does not contain an image.", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(AppLocalization.Current.Get("viewer.error.clipboardImageMissing"),
+                    AppLocalization.Current.Get("common.information"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             ClearDecoderStatus();
@@ -1942,15 +2147,16 @@ public partial class ImageViewerForm : Form
             SetDisplayImage((Bitmap)img.Clone());
             _currentPath = null;
             _imageSourceKind = ImageSourceKind.Clipboard;
-            Text = "Clipboard Image - MidFD Image Viewer";
+            Text = $"{AppLocalization.Current.Get("viewer.clipboardImageTitle")} - MidFD Image Viewer";
             ApplyInitialZoom(img);
-            statusLabel.Text = "貼り付け";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.pasted");
             ClearRedoStack();
             UpdatePresentationModeUi();
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Failed to paste image: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(AppLocalization.Current.Format("viewer.error.pasteImage", ex.Message),
+                AppLocalization.Current.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -2004,19 +2210,19 @@ public partial class ImageViewerForm : Form
         }
         if (_displayImage == null)
         {
-            statusLabel.Text = "貼り付け先の画像がありません。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.pasteTargetImageMissing");
             return;
         }
         if (_selectionClientRectangle is not { } clientSelection)
         {
-            statusLabel.Text = "貼り付け先の範囲を選択してください。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.selectPasteTargetArea");
             return;
         }
 
         Rectangle target = ClientSelectionRectToImageRect(clientSelection);
         if (target.Width <= 0 || target.Height <= 0)
         {
-            statusLabel.Text = "貼り付け先の範囲がありません。";
+            statusLabel.Text = AppLocalization.Current.Get("viewer.status.pasteTargetAreaMissing");
             return;
         }
 
@@ -2025,7 +2231,7 @@ public partial class ImageViewerForm : Form
             using Bitmap? clipboardBitmap = ReadImageClipboard();
             if (clipboardBitmap == null)
             {
-                statusLabel.Text = "クリップボードに画像がありません。";
+                statusLabel.Text = AppLocalization.Current.Get("viewer.status.clipboardImageMissing");
                 return;
             }
             await ApplyImageEditAsync(
@@ -2037,7 +2243,7 @@ public partial class ImageViewerForm : Form
         }
         catch (Exception ex)
         {
-            statusLabel.Text = $"選択範囲への貼り付けに失敗しました: {ex.Message}";
+            statusLabel.Text = AppLocalization.Current.Format("viewer.status.pasteSelectionFailed", ex.Message);
         }
     }
 
@@ -2050,9 +2256,9 @@ public partial class ImageViewerForm : Form
             .Select(extension => "*" + extension));
         using var dialog = new OpenFileDialog
         {
-            Filter = $"メディアファイル|{mediaPattern}|画像ファイル|{imagePattern}|動画ファイル|{videoPattern}|すべてのファイル|*.*",
+            Filter = AppLocalization.Current.Format("viewer.openMedia.filter", mediaPattern, imagePattern, videoPattern),
             InitialDirectory = GetPreferredDirectory(),
-            Title = "メディアを開く"
+            Title = AppLocalization.Current.Get("viewer.openMedia.title")
         };
         if ((ShowOpenMediaDialogOverride?.Invoke(dialog) ?? dialog.ShowDialog(this)) == DialogResult.OK)
         {
@@ -2073,7 +2279,8 @@ public partial class ImageViewerForm : Form
             }
             else
             {
-                MessageBox.Show(this, "選択したファイルは画像または対応動画として開けません。", "メディアを開く", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, AppLocalization.Current.Get("viewer.openMedia.unsupportedFile"),
+                    AppLocalization.Current.Get("viewer.openMedia.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
     }
@@ -2082,16 +2289,18 @@ public partial class ImageViewerForm : Form
     {
         if (pictureBox1.Image == null)
         {
-            MessageBox.Show("保存する画像がありません。", "情報", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(AppLocalization.Current.Get("viewer.saveImage.noImage"),
+                AppLocalization.Current.Get("common.information"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         string initialFileName = _currentPath != null ? Path.GetFileName(_currentPath) : "image.png";
         using var dialog = new SaveFileDialog
         {
-            Filter = "PNG 画像|*.png|JPEG 画像|*.jpg;*.jpeg|BMP 画像|*.bmp|GIF 画像|*.gif",
+            Filter = AppLocalization.Current.Get("viewer.saveImage.filter"),
             FileName = initialFileName,
-            InitialDirectory = GetPreferredDirectory(),
-            Title = "名前をつけて保存"
+            InitialDirectory = IsStandalonePlayer && Directory.Exists(_standaloneFrameSaveDirectory)
+                ? _standaloneFrameSaveDirectory : GetPreferredDirectory(),
+            Title = AppLocalization.Current.Get("viewer.saveImage.title")
         };
         if ((ShowSaveImageDialogOverride?.Invoke(dialog) ?? dialog.ShowDialog(this)) != DialogResult.OK)
         {
@@ -2114,14 +2323,14 @@ public partial class ImageViewerForm : Form
     {
         if (_imageSourceKind != ImageSourceKind.VideoPlayback || !_embeddedVideoPlayer.HasMedia)
         {
-            ShowVideoFrameCaptureStatus("保存できる動画フレームがありません。");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Get("viewer.saveFrame.noFrame"));
             return;
         }
 
         string? mediaPath = _currentPath;
         if (string.IsNullOrWhiteSpace(mediaPath))
         {
-            ShowVideoFrameCaptureStatus("現在の動画パスを取得できません。");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Get("viewer.saveFrame.pathUnavailable"));
             return;
         }
 
@@ -2132,36 +2341,36 @@ public partial class ImageViewerForm : Form
         string baseName = Path.GetFileNameWithoutExtension(mediaPath);
         using var dialog = new SaveFileDialog
         {
-            Filter = "PNG 画像|*.png",
+            Filter = AppLocalization.Current.Get("viewer.saveFrame.filter"),
             DefaultExt = "png",
             AddExtension = true,
             OverwritePrompt = true,
             CheckPathExists = true,
             FileName = $"{baseName}_{timestampText}.png",
             InitialDirectory = GetPreferredDirectory(),
-            Title = "現在のフレームを保存"
+            Title = AppLocalization.Current.Get("viewer.saveFrame.title")
         };
         if ((ShowSaveVideoFrameDialogOverride?.Invoke(dialog) ?? dialog.ShowDialog(this)) != DialogResult.OK)
             return;
 
         string targetPath;
         try { targetPath = Path.GetFullPath(dialog.FileName); }
-        catch (Exception error) { ShowVideoFrameCaptureStatus($"保存先が正しくありません: {error.Message}"); return; }
+        catch (Exception error) { ShowVideoFrameCaptureStatus(AppLocalization.Current.Format("viewer.saveFrame.invalidTarget", error.Message)); return; }
         if (!string.Equals(Path.GetExtension(targetPath), ".png", StringComparison.OrdinalIgnoreCase))
         {
-            ShowVideoFrameCaptureStatus("PNG形式で保存するため、拡張子 .png を指定してください。");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Get("viewer.saveFrame.pngExtensionRequired"));
             return;
         }
         if (string.Equals(targetPath, Path.GetFullPath(mediaPath), StringComparison.OrdinalIgnoreCase))
         {
-            ShowVideoFrameCaptureStatus("動画ファイル自体を上書きできません。");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Get("viewer.saveFrame.cannotOverwriteVideo"));
             return;
         }
 
         string? directory = Path.GetDirectoryName(targetPath);
         if (string.IsNullOrWhiteSpace(directory))
         {
-            ShowVideoFrameCaptureStatus("保存先ディレクトリを取得できません。");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Get("viewer.saveFrame.directoryUnavailable"));
             return;
         }
         string temporaryPath = Path.Combine(directory, $".{Path.GetFileNameWithoutExtension(targetPath)}.{Guid.NewGuid():N}.tmp.png");
@@ -2170,27 +2379,27 @@ public partial class ImageViewerForm : Form
             VideoFrameCaptureResult capture = await _embeddedVideoPlayer.CaptureCurrentFrameAsync(temporaryPath, CancellationToken.None);
             if (!capture.Succeeded)
             {
-                ShowVideoFrameCaptureStatus(capture.Error ?? "フレームを取得できませんでした。");
+                ShowVideoFrameCaptureStatus(capture.Error ?? AppLocalization.Current.Get("viewer.saveFrame.captureFailed"));
                 return;
             }
             if (mediaGeneration != _imageGeneration
                 || !string.Equals(mediaPath, _currentPath, StringComparison.OrdinalIgnoreCase))
             {
-                ShowVideoFrameCaptureStatus("保存中に動画が切り替わったため、フレームを破棄しました。");
+                ShowVideoFrameCaptureStatus(AppLocalization.Current.Get("viewer.saveFrame.mediaChanged"));
                 return;
             }
 
             using (Image image = Image.FromFile(temporaryPath))
             {
                 if (image.RawFormat.Guid != System.Drawing.Imaging.ImageFormat.Png.Guid || image.Width <= 0 || image.Height <= 0)
-                    throw new InvalidDataException("動画再生側の出力は有効なPNGフレームではありません。");
+                    throw new InvalidDataException(AppLocalization.Current.Get("viewer.saveFrame.invalidPngFrame"));
             }
             File.Move(temporaryPath, targetPath, overwrite: true);
-            ShowVideoFrameCaptureStatus($"フレームをPNG保存しました: {Path.GetFileName(targetPath)}");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Format("viewer.saveFrame.saved", Path.GetFileName(targetPath)));
         }
         catch (Exception error)
         {
-            ShowVideoFrameCaptureStatus($"フレーム保存に失敗しました: {error.Message}");
+            ShowVideoFrameCaptureStatus(AppLocalization.Current.Format("viewer.saveFrame.failed", error.Message));
         }
         finally
         {
@@ -2223,7 +2432,7 @@ public partial class ImageViewerForm : Form
     }
 
     private void menuClose_Click(object sender, EventArgs e) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerClose);
-    private void menuOpen_Click(object sender, EventArgs e) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerOpen);
+    private void menuOpen_Click(object sender, EventArgs e) => ShowUnifiedOpenDialog();
     private void menuSaveAs_Click(object sender, EventArgs e) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerSaveAs);
     private void menuCopy_Click(object sender, EventArgs e) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerCopy);
     private void menuPaste_Click(object sender, EventArgs e) => DispatchViewerCommand(ImageViewerCommandIds.ImageViewerPaste);
@@ -2233,26 +2442,27 @@ public partial class ImageViewerForm : Form
     {
         if (_displayImage == null && _originalImage == null)
         {
-            MessageBox.Show("表示中の画像がありません。", "情報", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(AppLocalization.Current.Get("viewer.info.noImage"),
+                AppLocalization.Current.Get("common.information"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         var info = BuildImageViewerInfo();
         string message =
-            $"種別: {info.SourceKind}{Environment.NewLine}" +
-            $"ファイル名: {info.FileName}{Environment.NewLine}" +
-            $"フルパス: {info.FullPath}{Environment.NewLine}" +
-            $"ファイルサイズ: {info.FileSizeText}{Environment.NewLine}" +
-            $"更新日時: {info.LastWriteTimeText}{Environment.NewLine}" +
-            $"画像形式: {info.ImageFormatText}{Environment.NewLine}" +
-            $"画像サイズ: {info.OriginalSizeText}{Environment.NewLine}" +
-            $"表示中画像サイズ: {info.DisplaySizeText}{Environment.NewLine}" +
-            $"PixelFormat: {info.PixelFormatText}{Environment.NewLine}" +
-            $"DPI: {info.DpiText}";
+            AppLocalization.Current.Format("viewer.info.kind", info.SourceKind) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.fileName", info.FileName) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.fullPath", info.FullPath) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.fileSize", info.FileSizeText) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.modified", info.LastWriteTimeText) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.imageFormat", info.ImageFormatText) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.imageSize", info.OriginalSizeText) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.displayedImageSize", info.DisplaySizeText) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.pixelFormat", info.PixelFormatText) + Environment.NewLine +
+            AppLocalization.Current.Format("viewer.info.dpi", info.DpiText);
 
         using var dialog = new Form
         {
-            Text = "画像情報",
+            Text = AppLocalization.Current.Get("viewer.info.title"),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.SizableToolWindow,
             Width = 720,
@@ -2274,7 +2484,7 @@ public partial class ImageViewerForm : Form
 
         var closeButton = new Button
         {
-            Text = "閉じる",
+            Text = AppLocalization.Current.Get("common.close"),
             DialogResult = DialogResult.OK,
             Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
             Width = 96,
@@ -2332,7 +2542,7 @@ public partial class ImageViewerForm : Form
         }
         else if (_imageSourceKind == ImageSourceKind.Clipboard)
         {
-            fileName = "(クリップボード画像)";
+            fileName = AppLocalization.Current.Get("viewer.clipboardImageTitle");
         }
 
         string videoContainer = "-";
@@ -2377,10 +2587,10 @@ public partial class ImageViewerForm : Form
     {
         return _imageSourceKind switch
         {
-            ImageSourceKind.File => "画像ファイル",
-            ImageSourceKind.VideoPlayback => "動画再生",
-            ImageSourceKind.Clipboard => "クリップボード画像",
-            _ => "不明"
+            ImageSourceKind.File => AppLocalization.Current.Get("viewer.source.imageFile"),
+            ImageSourceKind.VideoPlayback => AppLocalization.Current.Get("viewer.source.videoPlayback"),
+            ImageSourceKind.Clipboard => AppLocalization.Current.Get("viewer.source.clipboardImage"),
+            _ => AppLocalization.Current.Get("common.unknown")
         };
     }
 
@@ -2403,7 +2613,7 @@ public partial class ImageViewerForm : Form
     {
         if (_imageSourceKind == ImageSourceKind.VideoPlayback)
         {
-            return "動画再生";
+            return AppLocalization.Current.Get("viewer.source.videoPlayback");
         }
 
         if (_imageSourceKind == ImageSourceKind.Clipboard)
@@ -2423,7 +2633,7 @@ public partial class ImageViewerForm : Form
             ".tiff" => "TIFF",
             ".ico" => "Icon",
             ".svg" => "SVG",
-            _ => "不明"
+            _ => AppLocalization.Current.Get("common.unknown")
         };
     }
 
@@ -2506,6 +2716,12 @@ public partial class ImageViewerForm : Form
 
     private void ApplyInitialZoom(Image image)
     {
+        if (IsStandalonePlayer && _imageSourceKind != ImageSourceKind.VideoPlayback)
+        {
+            ApplyStandaloneImageFit(image);
+            return;
+        }
+
         int fitW = Math.Max(1, _previewSettings.InitialFitLimitWidth);
         int fitH = Math.Max(1, _previewSettings.InitialFitLimitHeight);
         float zoom = 1.0f;
@@ -2520,6 +2736,12 @@ public partial class ImageViewerForm : Form
 
     private void SetZoom(float zoom)
     {
+        if (IsStandalonePlayer && !_standaloneApplyingImageFit)
+        {
+            _standaloneImageFit = false;
+            imageScrollPanel.AutoScrollPosition = Point.Empty;
+            pictureBox1.Location = Point.Empty;
+        }
         _zoom = Math.Clamp(zoom, MinZoom, MaxZoom);
         UpdateScaledImageBounds();
         UpdateZoomStatus();
@@ -2528,7 +2750,12 @@ public partial class ImageViewerForm : Form
 
     private void UpdateZoomStatus()
     {
-        statusLabel.Text = $"倍率 {(int)Math.Round(_zoom * 100)}%";
+        if (IsStandalonePlayer)
+        {
+            RefreshStandaloneStatusDisplay();
+            return;
+        }
+        statusLabel.Text = AppLocalization.Current.Format("viewer.status.zoomPercent", (int)Math.Round(_zoom * 100));
     }
 
     protected override void OnDpiChangedAfterParent(EventArgs e)
@@ -2573,10 +2800,11 @@ public partial class ImageViewerForm : Form
         pictureBox1.BackColor = _shellPalette.Background;
         menuStrip1.BackColor = _shellPalette.Background;
         menuStrip1.ForeColor = _shellPalette.PrimaryText;
+        _shellToolStripRenderer = new ImageViewerToolStripRenderer(_shellPalette);
         menuStrip1.RenderMode = ToolStripRenderMode.Professional;
-        menuStrip1.Renderer = new ToolStripProfessionalRenderer(
-            new ImageViewerProfessionalColorTable(_shellPalette));
+        menuStrip1.Renderer = _shellToolStripRenderer;
         ApplyToolStripItemTheme(menuStrip1.Items);
+        ApplyStandaloneVisualizerTheme();
         statusStrip1.BackColor = _shellPalette.SecondaryBackground;
         statusStrip1.ForeColor = _shellPalette.PrimaryText;
         statusLabel.BackColor = _shellPalette.SecondaryBackground;
@@ -2589,7 +2817,59 @@ public partial class ImageViewerForm : Form
         _loadingLabel.BackColor = _shellPalette.SecondaryBackground;
         _loadingLabel.ForeColor = _shellPalette.PrimaryText;
         _loadingLabel.Font = _shellFont;
+        if (_standaloneHost is not null)
+            _standaloneHost.BackColor = _shellPalette.Background;
+        if (_standaloneChrome is not null)
+        {
+            _standaloneChrome.Font = _shellFont;
+            ApplyStandaloneChromeTheme(_standaloneChrome);
+            _standaloneApplyPalette?.Invoke(_shellPalette);
+            if (_standaloneDspControl is not null) ApplyStandaloneChromeTheme(_standaloneDspControl);
+            RefreshStandaloneAudioHeaderTheme();
+        }
+        if (_standaloneSurface is not null) ApplyStandaloneChromeTheme(_standaloneSurface);
         pictureBox1.Invalidate();
+        _standaloneHost?.PerformLayout();
+        UpdateStandaloneMinimumSize();
+    }
+
+    private void ApplyStandaloneChromeTheme(Control root)
+    {
+        root.BackColor = _shellPalette.Background;
+        root.ForeColor = _shellPalette.PrimaryText;
+        foreach (Control child in root.Controls)
+        {
+            child.BackColor = _shellPalette.Background;
+            child.ForeColor = _shellPalette.PrimaryText;
+            switch (child)
+            {
+                case Button button:
+                    button.BackColor = _shellPalette.HighContrast ? SystemColors.Control : _shellPalette.SecondaryBackground;
+                    button.ForeColor = _shellPalette.HighContrast ? SystemColors.ControlText : _shellPalette.PrimaryText;
+                    button.UseVisualStyleBackColor = _shellPalette.HighContrast;
+                    button.FlatStyle = _shellPalette.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
+                    if (!_shellPalette.HighContrast) button.FlatAppearance.BorderColor = _shellPalette.Separator;
+                    break;
+                case MediaThemedComboBox themed:
+                    themed.ApplyPalette(_shellPalette.SecondaryBackground, _shellPalette.PrimaryText,
+                        _shellPalette.Separator, _shellPalette.Accent, _shellPalette.HighContrast);
+                    break;
+                case ComboBox combo:
+                    combo.BackColor = _shellPalette.HighContrast ? SystemColors.Window : _shellPalette.SecondaryBackground;
+                    combo.ForeColor = _shellPalette.HighContrast ? SystemColors.WindowText : _shellPalette.PrimaryText;
+                    combo.FlatStyle = _shellPalette.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
+                    break;
+                case ListBox list:
+                    list.BackColor = _shellPalette.HighContrast ? SystemColors.Window : _shellPalette.SecondaryBackground;
+                    list.ForeColor = _shellPalette.HighContrast ? SystemColors.WindowText : _shellPalette.PrimaryText;
+                    break;
+                case TrackBar trackBar:
+                    trackBar.BackColor = _shellPalette.Background;
+                    trackBar.ForeColor = _shellPalette.Accent;
+                    break;
+            }
+            if (child.HasChildren) ApplyStandaloneChromeTheme(child);
+        }
     }
 
     private int ScaleShellLogical(int value)
@@ -2601,11 +2881,41 @@ public partial class ImageViewerForm : Form
         {
             item.ForeColor = _shellPalette.PrimaryText;
             item.BackColor = _shellPalette.Background;
+            if (_shellFont is not null)
+                item.Font = _shellFont;
             if (item is ToolStripDropDownItem dropDown)
             {
                 dropDown.DropDown.BackColor = _shellPalette.SecondaryBackground;
+                dropDown.DropDown.ForeColor = _shellPalette.PrimaryText;
+                if (_shellFont is not null)
+                    dropDown.DropDown.Font = _shellFont;
+                if (_shellToolStripRenderer is not null)
+                    dropDown.DropDown.Renderer = _shellToolStripRenderer;
                 ApplyToolStripItemTheme(dropDown.DropDownItems);
             }
+        }
+    }
+
+    private sealed class ImageViewerToolStripRenderer(
+        (Color Background, Color SecondaryBackground, Color PrimaryText, Color SecondaryText, Color Separator, Color Accent, Color DisabledText, bool HighContrast) palette)
+        : ToolStripProfessionalRenderer(new ImageViewerProfessionalColorTable(palette))
+    {
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = e.Item?.Enabled == false ? palette.DisabledText : palette.PrimaryText;
+            base.OnRenderArrow(e);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            if (e.Item is not null && !e.Item.Enabled)
+            {
+                TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, palette.DisabledText, e.TextFormat);
+                return;
+            }
+
+            e.TextColor = palette.PrimaryText;
+            base.OnRenderItemText(e);
         }
     }
 
@@ -2644,6 +2954,24 @@ public partial class ImageViewerForm : Form
         int width = Math.Max(1, (int)Math.Round(pictureBox1.Image.Width * _zoom));
         int height = Math.Max(1, (int)Math.Round(pictureBox1.Image.Height * _zoom));
         pictureBox1.Size = new Size(width, height);
+        if (IsStandalonePlayer)
+        {
+            Size viewport = imageScrollPanel.ClientSize;
+            bool needsScroll = width > viewport.Width || height > viewport.Height;
+            imageScrollPanel.AutoScroll = needsScroll;
+            if (needsScroll)
+            {
+                if (pictureBox1.Location.X > 0 || pictureBox1.Location.Y > 0)
+                    pictureBox1.Location = Point.Empty;
+            }
+            else
+            {
+                imageScrollPanel.AutoScrollPosition = Point.Empty;
+                pictureBox1.Location = new Point(Math.Max(0, (viewport.Width - width) / 2), Math.Max(0, (viewport.Height - height) / 2));
+            }
+            pictureBox1.Invalidate();
+            return;
+        }
         AdjustWindowSizeToImage(width, height);
         pictureBox1.Invalidate();
     }
@@ -2660,6 +2988,10 @@ public partial class ImageViewerForm : Form
         _savedWindowState = WindowState;
         _savedTopMost = TopMost;
         _isFullscreen = true;
+        if (IsStandalonePlayer && _imageSourceKind == ImageSourceKind.VideoPlayback)
+        {
+            SetStandaloneFullscreenChromeHidden(true);
+        }
         TopMost = true;
         WindowState = FormWindowState.Normal;
         FormBorderStyle = FormBorderStyle.None;
@@ -2678,6 +3010,7 @@ public partial class ImageViewerForm : Form
         WindowState = FormWindowState.Normal;
         Bounds = _savedBounds;
         WindowState = _savedWindowState;
+        SetStandaloneFullscreenChromeHidden(false);
     }
 
     private void AdjustWindowSizeToImage(int imageWidth, int imageHeight)
@@ -2732,11 +3065,13 @@ public partial class ImageViewerForm : Form
 
     private int GetImageWindowChromeHeight()
         => (menuStrip1.Visible ? menuStrip1.Height : 0)
-           + (statusStrip1.Visible ? statusStrip1.Height : 0);
+           + (statusStrip1.Visible ? statusStrip1.Height : 0)
+           + (IsStandalonePlayer ? _embeddedVideoPlayer.PlaybackControlsHeight : 0);
 
     private int GetVideoWindowChromeHeight()
         => (menuStrip1.Visible ? menuStrip1.Height : 0)
            + (statusStrip1.Visible ? statusStrip1.Height : 0)
+           + (IsStandalonePlayer ? 0 : GetStandaloneChromeHeight())
            + _embeddedVideoPlayer.PlaybackControlsHeight;
 
     private Size GetAvailableMediaSurfaceSize(Size requestedLimit, int fixedChromeHeight, Rectangle workArea)
@@ -2770,7 +3105,7 @@ public partial class ImageViewerForm : Form
 
     private void HandlePlaybackDetailsExpandedChanged(bool expanded, int requestedHeight)
     {
-        if (IsDisposed || Disposing || _isFullscreen || WindowState != FormWindowState.Normal)
+        if (IsDisposed || Disposing || IsStandalonePlayer || _isFullscreen || WindowState != FormWindowState.Normal)
         {
             return;
         }
@@ -2860,6 +3195,13 @@ public partial class ImageViewerForm : Form
         _displayImage = null;
         _originalImage = null;
         ClearHistory();
+        if (_integratedPlaybackEscapeCloseRequested && IsMidFdIntegratedPlayback)
+        {
+            _integratedPlaybackEscapeCloseRequested = false;
+            IntPtr closedHandle = _integratedPlaybackEscapeCloseHandle;
+            _integratedPlaybackEscapeCloseHandle = IntPtr.Zero;
+            IntegratedPlaybackEscapeCloseCompleted?.Invoke(closedHandle);
+        }
     }
 
     private void pictureBox1_MouseDown(object? sender, MouseEventArgs e)
@@ -3317,14 +3659,17 @@ public partial class ImageViewerForm : Form
         long? externalRequestId = null,
         bool isSelectionFollow = false,
         int? selectionGeneration = null,
-        int? presentationGeneration = null)
+        int? presentationGeneration = null,
+        bool autoplay = true)
     {
         if (isSelectionFollow && !TryAcceptSelectionFollow(selectionGeneration, presentationGeneration))
         {
             RejectMediaLoad(videoPath, externalRequestId);
             return;
         }
-        int effectiveVolume = ResolveVideoPlaybackVolume(volumePercent);
+        int effectiveVolume = IsStandalonePlayer
+            ? _embeddedVideoPlayer.VolumePercent
+            : ResolveVideoPlaybackVolume(volumePercent);
         if (!isSelectionFollow) ClearDecoderStatus();
         _imageDecodeCts?.Cancel();
         long requestGeneration = ++_loadRequestId;
@@ -3352,7 +3697,7 @@ public partial class ImageViewerForm : Form
 
             _embeddedVideoPlayer.StopPlayback();
             UpdatePresentationModeUi();
-            _embeddedVideoPlayer.Visible = false;
+            SetViewerVideoViewportVisible();
             pictureBox1.Visible = true;
             pictureBox1.Image = null;
             DisposeImage(_originalImage);
@@ -3363,7 +3708,7 @@ public partial class ImageViewerForm : Form
 
             statusLabel.Text = string.Empty;
             _loadingLabel.Visible = false;
-            _embeddedVideoPlayer.SetStatusMessage("動画を読み込んでいます...");
+            _embeddedVideoPlayer.SetStatusMessage(AppLocalization.Current.Get("viewer.status.videoLoading"));
         }
         _embeddedVideoPlayer.VideoPlaybackBackend = _previewSettings.VideoPlaybackBackend;
         if (!isSelectionFollow) SetQuantizeMenuEnabled(false);
@@ -3373,7 +3718,7 @@ public partial class ImageViewerForm : Form
         {
             if (!Visible || !IsHandleCreated)
             {
-                if (!isSelectionFollow) FailVideoLoadRequest(videoPath, externalRequestId, "MidPlayer表示前のため動画再生を開始できませんでした。");
+                if (!isSelectionFollow) FailVideoLoadRequest(videoPath, externalRequestId, AppLocalization.Current.Get("viewer.error.videoBeforeVisible"));
                 else
                 {
                     _activeLoadIsSelectionFollow = false;
@@ -3394,14 +3739,14 @@ public partial class ImageViewerForm : Form
             }
             else if (!PrepareEmbeddedVideoSurface(requireVisibleHost: true))
             {
-                FailVideoLoadRequest(videoPath, externalRequestId, "動画表示surfaceを準備できませんでした。");
+                FailVideoLoadRequest(videoPath, externalRequestId, AppLocalization.Current.Get("viewer.error.videoSurfaceUnavailable"));
                 return;
             }
             loaded = await _embeddedVideoPlayer.LoadAsync(
                 videoPath,
                 initialSeconds,
                 effectiveVolume,
-                autoplay: true,
+                autoplay,
                 cancellationToken: token,
                 ownerMediaGeneration: mediaGeneration,
                 preserveCurrentMedia: isSelectionFollow);
@@ -3442,7 +3787,7 @@ public partial class ImageViewerForm : Form
                     _displayImage = null;
                     ClearHistory();
                     pictureBox1.Visible = false;
-                    _embeddedVideoPlayer.Visible = true;
+                    SetViewerVideoViewportVisible();
                     _embeddedVideoPlayer.BringToFront();
                     SetQuantizeMenuEnabled(false);
                 }
@@ -3453,7 +3798,8 @@ public partial class ImageViewerForm : Form
                 _loadingLabel.Visible = false;
                 SetQuantizeMenuEnabled(true);
                 statusLabel.Text = string.Empty;
-                _embeddedVideoPlayer.SetStatusMessage(loaded ? null : string.IsNullOrWhiteSpace(_embeddedVideoPlayer.StatusMessage) ? "動画を再生できませんでした。" : _embeddedVideoPlayer.StatusMessage);
+                _embeddedVideoPlayer.SetStatusMessage(loaded ? null : string.IsNullOrWhiteSpace(_embeddedVideoPlayer.StatusMessage)
+                    ? AppLocalization.Current.Get("viewer.error.videoPlaybackFailed") : _embeddedVideoPlayer.StatusMessage);
             }
             MediaLoadCompleted?.Invoke(videoPath, responseRequestId, loaded, false);
             if (_imageSourceKind == ImageSourceKind.VideoPlayback)
@@ -3479,7 +3825,7 @@ public partial class ImageViewerForm : Form
         _imageGeneration++;
         _pendingFirstPaintRequestId = 0;
         _embeddedVideoPlayer.StopPlayback();
-        _embeddedVideoPlayer.Visible = true;
+        SetViewerVideoViewportVisible();
         pictureBox1.Visible = false;
         _imageSourceKind = ImageSourceKind.VideoPlayback;
         UpdatePresentationModeUi();
@@ -3500,7 +3846,7 @@ public partial class ImageViewerForm : Form
         }
 
         pictureBox1.Visible = false;
-        _embeddedVideoPlayer.Visible = true;
+        SetViewerVideoViewportVisible();
         _embeddedVideoPlayer.BringToFront();
         if (!requireVisibleHost)
         {
@@ -3528,7 +3874,7 @@ public partial class ImageViewerForm : Form
             return false;
         }
 
-        _embeddedVideoPlayer.Visible = true;
+        SetViewerVideoViewportVisible();
         _embeddedVideoPlayer.PrepareVideoSurface(requireVisibleHost: true);
         if (_displayImage != null && pictureBox1.Visible)
         {

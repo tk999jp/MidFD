@@ -1,3 +1,5 @@
+using MidFD.Localization;
+
 namespace MidFD;
 
 internal readonly record struct ImageToneSettings(int Brightness, int Contrast, int Saturation, double Gamma);
@@ -8,7 +10,7 @@ internal static class ImageEditDialogs
     {
         using var dialog = new Form
         {
-            Text = "画像リサイズ",
+            Text = AppLocalization.Current.Get("viewer.edit.resize.title"),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
@@ -18,9 +20,9 @@ internal static class ImageEditDialogs
         };
         var widthBox = CreateNumber(width, 1, 32768);
         var heightBox = CreateNumber(height, 1, 32768);
-        var preserve = new CheckBox { Text = "縦横比を維持", Checked = true, AutoSize = true, Left = 18, Top = 78 };
-        AddLabeledControl(dialog, "幅 (px)", widthBox, 18, 18);
-        AddLabeledControl(dialog, "高さ (px)", heightBox, 164, 18);
+        var preserve = new CheckBox { Text = AppLocalization.Current.Get("viewer.edit.preserveAspect"), Checked = true, AutoSize = true, Left = 18, Top = 78 };
+        AddLabeledControl(dialog, AppLocalization.Current.Get("viewer.edit.width"), widthBox, 18, 18);
+        AddLabeledControl(dialog, AppLocalization.Current.Get("viewer.edit.height"), heightBox, 164, 18);
         dialog.Controls.Add(preserve);
         AddButtons(dialog, 112);
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
@@ -52,7 +54,7 @@ internal static class ImageEditDialogs
     {
         using var dialog = new Form
         {
-            Text = "色調補正",
+            Text = AppLocalization.Current.Get("viewer.edit.tone.title"),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
@@ -74,16 +76,16 @@ internal static class ImageEditDialogs
             Width = 175,
             Top = 104
         };
-        AddLabeledControl(dialog, "明るさ (-100～100)", brightness, 18, 16);
-        AddLabeledControl(dialog, "コントラスト (-100～100)", contrast, 18, 58);
-        AddLabeledControl(dialog, "彩度 (0～200%)", saturation, 18, 100);
-        AddLabeledControl(dialog, "ガンマ (0.1～4.0)", gamma, 18, 142);
+        AddLabeledControl(dialog, AppLocalization.Current.Get("viewer.edit.tone.brightness"), brightness, 18, 16);
+        AddLabeledControl(dialog, AppLocalization.Current.Get("viewer.edit.tone.contrast"), contrast, 18, 58);
+        AddLabeledControl(dialog, AppLocalization.Current.Get("viewer.edit.tone.saturation"), saturation, 18, 100);
+        AddLabeledControl(dialog, AppLocalization.Current.Get("viewer.edit.tone.gamma"), gamma, 18, 142);
 
-        var previewButton = new Button { Text = "プレビュー", Left = 18, Top = 198, Width = 90, Height = 28 };
+        var previewButton = new Button { Text = AppLocalization.Current.Get("viewer.edit.preview"), Left = 18, Top = 198, Width = 90, Height = 28 };
         previewButton.Click += (_, _) => preview(new ImageToneSettings((int)brightness.Value, (int)contrast.Value, (int)saturation.Value, (double)gamma.Value));
         dialog.Controls.Add(previewButton);
-        var ok = new Button { Text = "適用", DialogResult = DialogResult.OK, Left = 215, Top = 198, Width = 75, Height = 28 };
-        var cancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Left = 296, Top = 198, Width = 78, Height = 28 };
+        var ok = new Button { Text = AppLocalization.Current.Get("common.apply"), DialogResult = DialogResult.OK, Left = 215, Top = 198, Width = 75, Height = 28 };
+        var cancel = new Button { Text = AppLocalization.Current.Get("common.cancel"), DialogResult = DialogResult.Cancel, Left = 296, Top = 198, Width = 78, Height = 28 };
         dialog.Controls.AddRange([ok, cancel]);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;
@@ -111,8 +113,8 @@ internal static class ImageEditDialogs
 
     private static void AddButtons(Form dialog, int top)
     {
-        var ok = new Button { Text = "適用", DialogResult = DialogResult.OK, Left = 194, Top = top, Width = 80, Height = 28 };
-        var cancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, Left = 280, Top = top, Width = 80, Height = 28 };
+        var ok = new Button { Text = AppLocalization.Current.Get("common.apply"), DialogResult = DialogResult.OK, Left = 194, Top = top, Width = 80, Height = 28 };
+        var cancel = new Button { Text = AppLocalization.Current.Get("common.cancel"), DialogResult = DialogResult.Cancel, Left = 280, Top = top, Width = 80, Height = 28 };
         dialog.Controls.AddRange([ok, cancel]);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;

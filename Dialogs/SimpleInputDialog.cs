@@ -127,13 +127,13 @@ public static class SimpleInputDialog
 
         confirmation = new Button
         {
-            Text = "OK",
+            Text = MidFD.Services.UiText.Get("dialog.simple_input.ok"),
             MinimumSize = new Size(80, 30),
             DialogResult = DialogResult.OK
         };
         cancel = new Button
         {
-            Text = "Cancel",
+            Text = MidFD.Services.UiText.Get("dialog.simple_input.cancel"),
             MinimumSize = new Size(80, 30),
             DialogResult = DialogResult.Cancel
         };

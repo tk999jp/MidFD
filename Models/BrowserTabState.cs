@@ -22,6 +22,8 @@ public sealed class BrowserTabState
     [JsonIgnore]
     public List<MarkPathKind> PendingMarkRestoreValidation { get; set; } = new();
     [JsonIgnore]
+    public List<string> PendingOfflineMarkedPaths { get; set; } = new();
+    [JsonIgnore]
     public bool MarksDirty { get; set; }
     public NavigationService.NavigationSnapshot Navigation { get; set; } = new();
     public string? FocusTargetName { get; set; }
@@ -50,6 +52,7 @@ public sealed class BrowserTabState
             MarkedPaths = new List<string>(MarkedPaths),
             ValidatedMarkedPaths = new List<MarkPathKind>(ValidatedMarkedPaths),
             PendingMarkRestoreValidation = new List<MarkPathKind>(PendingMarkRestoreValidation),
+            PendingOfflineMarkedPaths = new List<string>(PendingOfflineMarkedPaths),
             MarksDirty = MarksDirty,
             Navigation = Navigation,
             FocusTargetName = FocusTargetName,

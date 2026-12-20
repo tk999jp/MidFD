@@ -1,0 +1,16 @@
+TagLibSharp 2.3.0 corresponding source and replacement information
+
+Source archive for the exact upstream release tag:
+https://github.com/mono/taglib-sharp/archive/refs/tags/TaglibSharp-2.3.0.0.zip
+
+Release tag: TaglibSharp-2.3.0.0
+Tag commit: b5ae84f2e84087bf160bb0471420200dd2b5d809
+Included archive: TaglibSharp-2.3.0.0.zip (repacked corresponding source from the tag; not the byte-identical upstream archive)
+Archive size: 1410765 bytes
+Archive SHA-256: C3E2D6A8867AED567EE9142B18EBB423502906973BDD1170F9AA5D4E6CEC4541
+
+The upstream COPYING file from this same tag is included alongside this file. The NuGet package version is 2.3.0; the distributed assembly identity is TagLibSharp, Version=2.3.0.0, Culture=neutral, PublicKeyToken=db62eba44689b5b0.
+
+TagLibSharp.dll is a separate managed assembly in the MidFD FDD payload. MidPlayer.Playback.dll references that assembly; TagLibSharp is not merged into MidFD or MidPlayer.Playback. A recipient who modifies the library can build a binary-compatible TagLibSharp.dll from the tagged source and replace the separate DLL in the application directory. The replacement must keep the assembly identity expected by MidPlayer.Playback.dll. The exact upstream source project includes its signing configuration.
+
+The included archive preserves the contents of all upstream files except the two test-media directories src/TaglibSharp.Tests/samples/ and src/TaglibSharp.Tests/raw-samples/, which are omitted because they are not required to build or install the library. All library source, project/build definitions, signing file, copyright and license files are retained. The complete upstream archive is available at the URL above. To build the library rather than the full solution, run dotnet build src/TaglibSharp/TaglibSharp.csproj -c Release -f netstandard2.0 from the extracted archive root (with the required SDK and dependencies). The ZIP includes this corresponding source archive, its SHA-256, and COPYING. A replacement build was not performed as part of this packaging change.

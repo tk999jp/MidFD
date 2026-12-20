@@ -4,15 +4,27 @@ namespace MidFD.Presentation;
 
 internal static class BrowserHeaderProjection
 {
-    public static string BuildRightText(HeaderPresentationHelper.DisplayStrings display, bool hasMarks)
+    internal static IReadOnlyCollection<string> LocalizationResourceKeys { get; } = Array.AsReadOnly(new[]
     {
+        "header.mark",
+        "header.markSize",
+        "header.sort.prefix"
+    });
+
+    public static string BuildRightText(
+        HeaderPresentationHelper.DisplayStrings display,
+        bool hasMarks,
+        Func<string, string>? localize = null)
+    {
+        string Text(string key, string fallback) => localize?.Invoke(key) ?? fallback;
         if (!hasMarks)
         {
             return display.SortFilter;
         }
 
-        string markText = $"Mark: {display.MarkCount} MarkSize: {display.MarkSizeText}";
-        int sortIndex = display.SortFilter.IndexOf("S:", StringComparison.Ordinal);
+        string markText = $"{Text("header.mark", "Mark")}: {display.MarkCount} {Text("header.markSize", "MarkSize")}: {display.MarkSizeText}";
+        string sortPrefix = Text("header.sort.prefix", "S") + ":";
+        int sortIndex = display.SortFilter.IndexOf(sortPrefix, StringComparison.Ordinal);
         if (sortIndex < 0)
         {
             return string.IsNullOrWhiteSpace(display.SortFilter)

@@ -18,6 +18,15 @@ public sealed class UnifiedSearchResultsView : UserControl
         public int HitCount => UsesOriginalMatches ? Source.Matches.Count : FilteredHitCount;
     }
 
+    private sealed record VisibleProjection(
+        IReadOnlyList<UnifiedSearchNameResult> Names,
+        VisibleContentFile[] Files,
+        UnifiedSearchMatch[] FilteredMatches,
+        int MatchCount)
+    {
+        public int ResultCount(bool isContent) => isContent ? Files.Length : Names.Count;
+    }
+
     private sealed record SelectionIdentity(string FullPath, UnifiedSearchMatch? Hit);
     private sealed record HitEditorTarget(string FullPath, UnifiedSearchMatch Hit);
 
@@ -40,8 +49,8 @@ public sealed class UnifiedSearchResultsView : UserControl
     private readonly Panel _progressPanel = new() { Dock = DockStyle.Top, Height = 42, Padding = new Padding(0, 0, 8, 0) };
     private readonly IndeterminateProgressRing _progressRing = new() { Dock = DockStyle.Right, Width = 20, Visible = false };
     private readonly Panel _filterPanel = new() { Dock = DockStyle.Top, Height = 30, Padding = new Padding(8, 2, 8, 2), Visible = false };
-    private readonly Label _filterLabel = new() { Dock = DockStyle.Left, Text = "絞込:", TextAlign = ContentAlignment.MiddleLeft };
-    private readonly TextBox _filterInput = new() { Dock = DockStyle.Fill, PlaceholderText = "結果を絞り込み", Enabled = false };
+    private readonly Label _filterLabel = new() { Dock = DockStyle.Left, Text = UiText.Get("dialog.search_results.filter_label"), TextAlign = ContentAlignment.MiddleLeft };
+    private readonly TextBox _filterInput = new() { Dock = DockStyle.Fill, PlaceholderText = UiText.Get("dialog.search_results.filter_placeholder"), Enabled = false };
     private readonly Label _filterCount = new() { Dock = DockStyle.Right, Width = 280, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight, Visible = false };
     private readonly BufferedResultsListView _list = new() { Dock = DockStyle.Fill, View = View.Details, VirtualMode = true, MultiSelect = false, FullRowSelect = true, HideSelection = false };
     private ContextMenuStrip? _hitEditorContextMenu;
@@ -52,9 +61,7 @@ public sealed class UnifiedSearchResultsView : UserControl
     private readonly Label _status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), Visible = false };
     private readonly Label _position = new() { Dock = DockStyle.Right, Width = 230, AutoEllipsis = true, Padding = new Padding(4, 0, 8, 0), TextAlign = ContentAlignment.MiddleRight, Visible = false };
     private UnifiedFilterFindSearchResult? _snapshot;
-    private IReadOnlyList<UnifiedSearchNameResult> _visibleNames = [];
-    private VisibleContentFile[] _visibleFiles = [];
-    private UnifiedSearchMatch[] _filteredMatches = [];
+    private VisibleProjection _visibleProjection = new([], [], [], 0);
     private SelectionIdentity? _filterClearSelection;
     private string _lastFilter = string.Empty;
     private bool _completed;
@@ -63,12 +70,12 @@ public sealed class UnifiedSearchResultsView : UserControl
     {
         if (IsDisposed || !IsContent) return;
         if (_backendDescription.Length > 0) _header.Text = _header.Text.Replace(_backendDescription, string.Empty, StringComparison.Ordinal).TrimEnd();
-        _backendDescription = $"　エンジン: {info.DisplayName}{(info.Version == null ? string.Empty : " " + info.Version)}";
+        _backendDescription = UiText.Format("dialog.search_results.backend", info.DisplayName, info.Version == null ? string.Empty : " " + info.Version);
         _header.Text += _backendDescription;
     }
     private bool _updatingProjection;
     private bool _updatingSelection;
-    private int _visibleMatchCount;
+    private int _streamedMatchCount;
     private int _selected = -1;
     private int _hitIndex;
     private readonly Dictionary<string, List<UnifiedSearchMatch>> _streamedMatches = new(StringComparer.OrdinalIgnoreCase);
@@ -83,9 +90,9 @@ public sealed class UnifiedSearchResultsView : UserControl
     internal TextBox ResultFilterInput => _filterInput;
     internal int SelectedResultIndex => _selected;
     internal int CurrentHitIndex => _hitIndex;
-    internal string HitPosition => IsContent && _selected >= 0 ? $"{_hitIndex + 1} / {_visibleFiles[_selected].HitCount}" : string.Empty;
-    internal int VisibleResultCount => IsContent ? _visibleFiles.Length : _visibleNames.Count;
-    internal int VisibleMatchCount => _visibleMatchCount;
+    internal string HitPosition => IsContent && _selected >= 0 ? $"{_hitIndex + 1} / {_visibleProjection.Files[_selected].HitCount}" : string.Empty;
+    internal int VisibleResultCount => _visibleProjection.ResultCount(IsContent);
+    internal int VisibleMatchCount => _visibleProjection.MatchCount;
     internal bool HasResults => _snapshot?.ResultCount > 0 || (!_completed && VisibleResultCount > 0);
     internal bool CanExport => _snapshot is { } snapshot && (snapshot.ResultCount > 0 || snapshot.IsPartial);
     internal bool CanOpenSelectedInExternalEditor
@@ -94,7 +101,7 @@ public sealed class UnifiedSearchResultsView : UserControl
         {
             if (_selected < 0 || _selected >= VisibleResultCount || _openHitInEditor == null) return false;
             if (IsContent) return CreateHitEditorTarget(_selected, _hitIndex) != null;
-            return _completed && _snapshot != null && !_visibleNames[_selected].IsDirectory;
+            return _completed && _snapshot != null && !_visibleProjection.Names[_selected].IsDirectory;
         }
     }
     internal string ActionStatus => _status.Text;
@@ -168,8 +175,8 @@ public sealed class UnifiedSearchResultsView : UserControl
         Dock = DockStyle.Fill;
         Name = "unifiedSearchResultsView";
         string query = string.IsNullOrWhiteSpace(criteria.ContentPattern) ? criteria.NamePattern : criteria.ContentPattern;
-        _queryDescription = $"{(IsContent ? "内容検索" : "名前検索")}: {query}";
-        _header.Text = $"対象: {rootPath}\n{_queryDescription}　検索中...";
+        _queryDescription = UiText.Format(IsContent ? "dialog.search_results.content_query" : "dialog.search_results.name_query", query);
+        _header.Text = UiText.Format("dialog.search_results.searching_header", rootPath, _queryDescription);
         _progressCountsRow.Controls.Add(_progressText);
         _progressCountsRow.Controls.Add(_progressRing);
         _progressLocationRow.Controls.Add(_currentPathText);
@@ -186,15 +193,15 @@ public sealed class UnifiedSearchResultsView : UserControl
         _bottomPanel.Controls.Add(_position);
         _list.OwnerDraw = true;
         _list.GridLines = false;
-        _list.Columns.Add("ファイル", 400);
+        _list.Columns.Add(UiText.Get("dialog.search_results.file"), 400);
         if (IsContent)
         {
-            _list.Columns.Add("ヒット数", 58);
-            _list.Columns.Add("行", 64);
-            _list.Columns.Add("列", 64);
-            _list.Columns.Add("内容", 160);
+            _list.Columns.Add(UiText.Get("dialog.search_results.hit_count"), 58);
+            _list.Columns.Add(UiText.Get("dialog.search_results.line"), 64);
+            _list.Columns.Add(UiText.Get("dialog.search_results.column"), 64);
+            _list.Columns.Add(UiText.Get("dialog.search_results.content"), 160);
         }
-        else _list.Columns.Add("種類", 72);
+        else _list.Columns.Add(UiText.Get("dialog.search_results.type"), 72);
         _list.ClientSizeChanged += (_, _) => LayoutColumnsToClientWidth();
         FontChanged += (_, _) => UpdateFontAwareLayout();
         _list.RetrieveVirtualItem += RetrieveVirtualItem;
@@ -274,11 +281,11 @@ public sealed class UnifiedSearchResultsView : UserControl
     {
         try
         {
-            return _getOpenHitEditorMenuText?.Invoke() ?? "外部エディタでファイルを開く";
+            return _getOpenHitEditorMenuText?.Invoke() ?? UiText.Get("dialog.search_results.open_external_editor");
         }
         catch
         {
-            return "外部エディタでファイルを開く";
+            return UiText.Get("dialog.search_results.open_external_editor");
         }
     }
 
@@ -292,9 +299,9 @@ public sealed class UnifiedSearchResultsView : UserControl
         if (diagnostics == null)
         {
             string progressText = IsContent
-                ? $"ファイル: {progress.ScannedFileCount:N0}件　ヒット: {progress.HitCount:N0}件　スキップ: {progress.SkippedCount:N0}件"
-                : $"走査: {progress.ScannedEntryCount:N0}件　一致: {progress.MatchedEntryCount:N0}件　スキップ: {progress.SkippedCount:N0}件";
-            string currentPathText = string.IsNullOrWhiteSpace(progress.CurrentPath) ? string.Empty : $"現在: {progress.CurrentPath}";
+                ? UiText.Format("dialog.search_results.content_progress", progress.ScannedFileCount, progress.HitCount, progress.SkippedCount)
+                : UiText.Format("dialog.search_results.name_progress", progress.ScannedEntryCount, progress.MatchedEntryCount, progress.SkippedCount);
+            string currentPathText = string.IsNullOrWhiteSpace(progress.CurrentPath) ? string.Empty : UiText.Format("dialog.search_results.current_path", progress.CurrentPath);
             if (!string.Equals(_progressText.Text, progressText, StringComparison.Ordinal)) _progressText.Text = progressText;
             if (!string.Equals(_currentPathText.Text, currentPathText, StringComparison.Ordinal)) _currentPathText.Text = currentPathText;
             _progressRing.SetRunning(true);
@@ -305,8 +312,8 @@ public sealed class UnifiedSearchResultsView : UserControl
         try
         {
             string progressText = IsContent
-                ? $"ファイル: {progress.ScannedFileCount:N0}件　ヒット: {progress.HitCount:N0}件　スキップ: {progress.SkippedCount:N0}件"
-                : $"走査: {progress.ScannedEntryCount:N0}件　一致: {progress.MatchedEntryCount:N0}件　スキップ: {progress.SkippedCount:N0}件";
+                ? UiText.Format("dialog.search_results.content_progress", progress.ScannedFileCount, progress.HitCount, progress.SkippedCount)
+                : UiText.Format("dialog.search_results.name_progress", progress.ScannedEntryCount, progress.MatchedEntryCount, progress.SkippedCount);
             long progressTextStartedAt = diagnostics.BeginSpan();
             try
             {
@@ -314,7 +321,7 @@ public sealed class UnifiedSearchResultsView : UserControl
             }
             finally { diagnostics.RecordSpan(UnifiedSearchUiDiagnosticMetric.ProgressText, progressTextStartedAt); }
 
-            string currentPathText = string.IsNullOrWhiteSpace(progress.CurrentPath) ? string.Empty : $"現在: {progress.CurrentPath}";
+            string currentPathText = string.IsNullOrWhiteSpace(progress.CurrentPath) ? string.Empty : UiText.Format("dialog.search_results.current_path", progress.CurrentPath);
             long currentPathTextStartedAt = diagnostics.BeginSpan();
             try
             {
@@ -367,7 +374,7 @@ public sealed class UnifiedSearchResultsView : UserControl
                     int rowIndex = _streamedRowIndexes[hit.FullPath];
                     if (rowIndex < visibleFileCountBefore) changedExistingRows.Add(rowIndex);
                     matches.Add(hit);
-                    _visibleMatchCount++;
+                    _streamedMatchCount++;
                 }
             }
             finally
@@ -380,11 +387,15 @@ public sealed class UnifiedSearchResultsView : UserControl
             if (addedFileCount > 0)
             {
                 long filesSnapshotStartedAt = diagnostics?.BeginSpan() ?? 0;
-                try { _visibleFiles = _streamedFiles.ToArray(); }
+                try { _visibleProjection = _visibleProjection with { Files = _streamedFiles.ToArray(), MatchCount = _streamedMatchCount }; }
                 finally
                 {
                     if (diagnostics != null) filesSnapshotTicks = diagnostics.EndSpan(filesSnapshotStartedAt);
                 }
+            }
+            else
+            {
+                _visibleProjection = _visibleProjection with { MatchCount = _streamedMatchCount };
             }
 
             if (VisibleResultCount != visibleFileCountBefore)
@@ -437,7 +448,7 @@ public sealed class UnifiedSearchResultsView : UserControl
             long headerStartedAt = diagnostics?.BeginSpan() ?? 0;
             try
             {
-                _header.Text = $"対象: {_rootPath}\n{_queryDescription}　検索中: {VisibleResultCount:N0}ファイル / {_visibleMatchCount:N0}ヒット（絞込・出力は完了後）" + _backendDescription;
+                _header.Text = UiText.Format("dialog.search_results.streaming_header", _rootPath, _queryDescription, VisibleResultCount, _visibleProjection.MatchCount) + _backendDescription;
             }
             finally
             {
@@ -481,42 +492,40 @@ public sealed class UnifiedSearchResultsView : UserControl
     {
         if (snapshot.Mode != _mode) throw new ArgumentException("Search result mode does not match this view.", nameof(snapshot));
         SelectionIdentity? selection = CaptureSelection();
+        var projection = new VisibleProjection(
+            snapshot.NameResults,
+            IsContent
+                ? snapshot.Files.Select(file => new VisibleContentFile(file, 0, 0, UsesOriginalMatches: true)).ToArray()
+                : [],
+            [],
+            snapshot.MatchCount);
         _snapshot = snapshot;
         UpdateQualityDetailsPresentation();
         _completed = true;
         _filterClearSelection = null;
         _lastFilter = string.Empty;
-        _visibleNames = snapshot.NameResults;
-        _filteredMatches = [];
-        _visibleMatchCount = snapshot.MatchCount;
-        _visibleFiles = IsContent
-            ? snapshot.Files.Select(file => new VisibleContentFile(file, 0, 0, UsesOriginalMatches: true)).ToArray()
-            : [];
         _filterInput.Enabled = true;
         _filterPanel.Visible = true;
         _filterCount.Text = string.Empty;
         _filterCount.Visible = false;
-        _header.Text = $"対象: {_rootPath}\n{_queryDescription}　" + (IsContent
-            ? $"ファイル: {snapshot.FileCount:N0}件　ヒット: {snapshot.MatchCount:N0}件　スキップ: {snapshot.SkippedCount:N0}件"
-            : $"結果: {snapshot.ResultCount:N0}件　スキップ: {snapshot.SkippedCount:N0}件")
-            + (snapshot.IsScanCompleteWithExclusions
-                ? $"　（走査完了・一部結果除外 {snapshot.ExcludedRecordCount:N0}件）"
-                : snapshot.IsPartial ? "　（部分結果・検索未完了）" : string.Empty) + _backendDescription;
+        string summary = IsContent
+            ? UiText.Format("dialog.search_results.content_summary", snapshot.FileCount, snapshot.MatchCount, snapshot.SkippedCount)
+            : UiText.Format("dialog.search_results.name_summary", snapshot.ResultCount, snapshot.SkippedCount);
+        string quality = snapshot.IsScanCompleteWithExclusions
+            ? UiText.Format("dialog.search_results.excluded_summary", snapshot.ExcludedRecordCount)
+            : snapshot.IsPartial ? UiText.Get("dialog.search_results.partial_summary") : string.Empty;
+        _header.Text = UiText.Format("dialog.search_results.completed_header", _rootPath, _queryDescription, summary, quality) + _backendDescription;
         _status.Text = snapshot.ResultCount == 0
-            ? IsContent ? "該当する内容はありません。" : "該当する項目はありません。"
+            ? UiText.Get(IsContent ? "dialog.search_results.no_content_results" : "dialog.search_results.no_name_results")
             : string.Empty;
         _status.Visible = snapshot.ResultCount == 0;
         _progressText.Text = snapshot.IsScanCompleteWithExclusions
-            ? "走査が完了しました。一部レコードを除外しています。"
-            : snapshot.IsPartial ? "検索未完了です。到着済みの結果を表示しています。" : "検索が完了しました。";
+            ? UiText.Get("dialog.search_results.completed_with_exclusions")
+            : snapshot.IsPartial ? UiText.Get("dialog.search_results.search_incomplete") : UiText.Get("dialog.search_results.search_completed");
         _currentPathText.Text = string.Empty;
         _progressRing.SetRunning(false);
-        _list.VirtualListSize = VisibleResultCount;
-        _selected = -1;
-        _hitIndex = 0;
+        PublishVisibleProjection(projection, selection);
         _position.Visible = true;
-        int preserved = FindVisibleSelection(selection, out int preservedHit);
-        if (VisibleResultCount > 0) SelectResult(preserved >= 0 ? preserved : 0, false, preservedHit);
         _streamedMatches.Clear();
         _streamedFiles.Clear();
         _streamedIdentities.Clear();
@@ -539,43 +548,44 @@ public sealed class UnifiedSearchResultsView : UserControl
 
     internal void CompleteCanceled()
     {
-        if (IsContent && _visibleMatchCount > 0)
+        if (IsContent && _visibleProjection.MatchCount > 0)
         {
-            Complete(CreateStreamingPartial("検索をキャンセルしました。到着済みhitのみの部分結果です."));
+            Complete(CreateStreamingPartial(UiText.Get("dialog.search_results.canceled_partial")));
             return;
         }
         _snapshot = null;
         UpdateQualityDetailsPresentation();
         _completed = true;
-        _progressText.Text = "検索をキャンセルしました。";
+        _progressText.Text = UiText.Get("dialog.search_results.search_canceled");
         _currentPathText.Text = string.Empty;
         _progressRing.SetRunning(false);
     }
 
     internal void CompleteFailed(string message)
     {
-        if (IsContent && _visibleMatchCount > 0)
+        if (IsContent && _visibleProjection.MatchCount > 0)
         {
-            Complete(CreateStreamingPartial($"検索を完了できませんでした。到着済みhitのみの部分結果です: {message}"));
+            Complete(CreateStreamingPartial(UiText.Format("dialog.search_results.failed_partial", message)));
             return;
         }
         _snapshot = null;
         UpdateQualityDetailsPresentation();
         _completed = true;
-        _progressText.Text = $"検索に失敗しました: {message}";
+        _progressText.Text = UiText.Format("dialog.search_results.search_failed", message);
         _currentPathText.Text = string.Empty;
         _progressRing.SetRunning(false);
     }
 
     internal ListViewItem CreateRow(int index)
     {
-        if (index < 0 || index >= VisibleResultCount) return new ListViewItem(string.Empty);
+        VisibleProjection projection = _visibleProjection;
+        if (index < 0 || index >= projection.ResultCount(IsContent)) return new ListViewItem(string.Empty);
         MaterializedRowCount++;
-        string path = IsContent ? _visibleFiles[index].Source.FullPath : _visibleNames[index].FullPath;
+        string path = IsContent ? projection.Files[index].Source.FullPath : projection.Names[index].FullPath;
         string display = Path.GetRelativePath(_rootPath, path);
-        if (!IsContent) return new ListViewItem([display, _visibleNames[index].IsDirectory ? "フォルダ" : "ファイル"]);
-        VisibleContentFile file = _visibleFiles[index];
-        UnifiedSearchMatch match = GetVisibleHit(index, index == _selected ? _hitIndex : 0);
+        if (!IsContent) return new ListViewItem([display, UiText.Get(projection.Names[index].IsDirectory ? "dialog.search_results.folder" : "dialog.search_results.file_type")]);
+        VisibleContentFile file = projection.Files[index];
+        UnifiedSearchMatch match = GetVisibleHit(projection, index, index == _selected ? _hitIndex : 0);
         string text = match.LineText.Length > 512 ? match.LineText[..512] + "…" : match.LineText;
         return new ListViewItem([display, file.HitCount.ToString(), match.LineNumber.ToString(), match.ColumnNumber.ToString(), text]);
     }
@@ -593,7 +603,7 @@ public sealed class UnifiedSearchResultsView : UserControl
         if (_selected != index)
         {
             _selected = index;
-            _hitIndex = IsContent ? Math.Clamp(requestedHitIndex, 0, _visibleFiles[index].HitCount - 1) : 0;
+            _hitIndex = IsContent ? Math.Clamp(requestedHitIndex, 0, _visibleProjection.Files[index].HitCount - 1) : 0;
         }
         _updatingSelection = true;
         try
@@ -634,8 +644,8 @@ public sealed class UnifiedSearchResultsView : UserControl
     {
         if ((!IsContent && (!_completed || _snapshot == null)) || (IsContent && _completed && _snapshot == null)
             || _selected < 0 || _selected >= VisibleResultCount) return;
-        string path = IsContent ? _visibleFiles[_selected].Source.FullPath : _visibleNames[_selected].FullPath;
-        bool directory = !IsContent && _visibleNames[_selected].IsDirectory;
+        string path = IsContent ? _visibleProjection.Files[_selected].Source.FullPath : _visibleProjection.Names[_selected].FullPath;
+        bool directory = !IsContent && _visibleProjection.Names[_selected].IsDirectory;
         UnifiedSearchMatch? hit = IsContent ? GetVisibleHit(_selected, _hitIndex) : null;
         Func<string, bool, UnifiedSearchMatch?, UnifiedSearchResultActivationOrigin, string?> activate = origin == UnifiedSearchResultActivationOrigin.CtrlEnter && _activateInNewTab != null
             ? _activateInNewTab
@@ -659,7 +669,7 @@ public sealed class UnifiedSearchResultsView : UserControl
             return;
         }
 
-        UnifiedSearchNameResult selected = _visibleNames[_selected];
+        UnifiedSearchNameResult selected = _visibleProjection.Names[_selected];
         RunAction(() => _openHitInEditor(selected.FullPath, null));
     }
 
@@ -690,7 +700,7 @@ public sealed class UnifiedSearchResultsView : UserControl
         if (VisibleResultCount == 0) return key is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown;
         if (IsContent && _selected >= 0 && key is Keys.Left or Keys.Right)
         {
-            _hitIndex = Math.Clamp(_hitIndex + (key == Keys.Left ? -1 : 1), 0, _visibleFiles[_selected].HitCount - 1);
+            _hitIndex = Math.Clamp(_hitIndex + (key == Keys.Left ? -1 : 1), 0, _visibleProjection.Files[_selected].HitCount - 1);
             if (_lastFilter.Length > 0) _filterClearSelection = CaptureSelection();
             RefreshHit();
             UpdatePosition();
@@ -749,20 +759,7 @@ public sealed class UnifiedSearchResultsView : UserControl
         if (_lastFilter.Length == 0 && filter.Length > 0) _filterClearSelection = currentSelection;
         SelectionIdentity? desiredSelection = clearing ? _filterClearSelection ?? currentSelection : currentSelection;
         _lastFilter = filter;
-        RebuildVisibleProjection(filter);
-
-        _updatingProjection = true;
-        try
-        {
-            _list.SelectedIndices.Clear();
-            _selected = -1;
-            _hitIndex = 0;
-            _list.VirtualListSize = VisibleResultCount;
-            int selected = FindVisibleSelection(desiredSelection, out int hitIndex);
-            if (selected >= 0) SelectResult(selected, userInitiated: false, requestedHitIndex: hitIndex);
-            else if (VisibleResultCount > 0) SelectResult(0);
-        }
-        finally { _updatingProjection = false; }
+        PublishVisibleProjection(BuildVisibleProjection(filter), desiredSelection);
 
         if (clearing) _filterClearSelection = null;
         UpdateFilterCount();
@@ -770,47 +767,41 @@ public sealed class UnifiedSearchResultsView : UserControl
         _list.Invalidate();
     }
 
-    private void RebuildVisibleProjection(string filter)
+    private VisibleProjection BuildVisibleProjection(string filter)
     {
         ProjectionVisitedFileCount = 0;
         ProjectionVisitedMatchCount = 0;
-        _visibleMatchCount = 0;
-        _filteredMatches = [];
         if (!IsContent)
         {
-            if (filter.Length == 0)
-            {
-                _visibleNames = _snapshot!.NameResults;
-                return;
-            }
+            if (filter.Length == 0) return new(_snapshot!.NameResults, [], [], 0);
             var visibleNames = new List<UnifiedSearchNameResult>();
             foreach (UnifiedSearchNameResult item in _snapshot!.NameResults)
             {
                 ProjectionVisitedFileCount++;
                 if (PathMatchesFilter(item.FullPath, filter)) visibleNames.Add(item);
             }
-            _visibleNames = visibleNames.ToArray();
-            return;
+            return new(visibleNames.ToArray(), [], [], 0);
         }
 
         if (filter.Length == 0)
         {
-            _visibleFiles = _snapshot!.Files
-                .Select(file => new VisibleContentFile(file, 0, 0, UsesOriginalMatches: true))
-                .ToArray();
-            _visibleMatchCount = _snapshot.MatchCount;
-            return;
+            return new(
+                [],
+                _snapshot!.Files.Select(file => new VisibleContentFile(file, 0, 0, UsesOriginalMatches: true)).ToArray(),
+                [],
+                _snapshot.MatchCount);
         }
 
         var visibleFiles = new List<VisibleContentFile>();
         var filteredMatches = new List<UnifiedSearchMatch>();
+        int matchCount = 0;
         foreach (UnifiedSearchResultFile file in _snapshot!.Files)
         {
             ProjectionVisitedFileCount++;
             if (PathMatchesFilter(file.FullPath, filter))
             {
                 visibleFiles.Add(new VisibleContentFile(file, 0, 0, UsesOriginalMatches: true));
-                _visibleMatchCount += file.Matches.Count;
+                matchCount += file.Matches.Count;
                 continue;
             }
 
@@ -823,10 +814,38 @@ public sealed class UnifiedSearchResultsView : UserControl
             int filteredHitCount = filteredMatches.Count - firstFilteredHit;
             if (filteredHitCount == 0) continue;
             visibleFiles.Add(new VisibleContentFile(file, firstFilteredHit, filteredHitCount, UsesOriginalMatches: false));
-            _visibleMatchCount += filteredHitCount;
+            matchCount += filteredHitCount;
         }
-        _visibleFiles = visibleFiles.ToArray();
-        _filteredMatches = filteredMatches.ToArray();
+        return new([], visibleFiles.ToArray(), filteredMatches.ToArray(), matchCount);
+    }
+
+    private void PublishVisibleProjection(VisibleProjection projection, SelectionIdentity? selection)
+    {
+        int newCount = projection.ResultCount(IsContent);
+        bool shrinking = newCount < _list.VirtualListSize;
+        _updatingProjection = true;
+        try
+        {
+            _selected = -1;
+            _hitIndex = 0;
+
+            // During a shrink, ListView can synchronously retrieve rows while its size changes.
+            // Keep the old projection available until every requested index fits the new size.
+            if (shrinking) _list.VirtualListSize = newCount;
+
+            _visibleProjection = projection;
+
+            // For a grow (or equal-size replacement), publish the matching rows before ListView
+            // can request an index from the larger/new virtual range.
+            if (!shrinking) _list.VirtualListSize = newCount;
+
+            _list.SelectedIndices.Clear();
+            int selected = FindVisibleSelection(selection, out int hitIndex);
+            if (newCount > 0) SelectResult(selected >= 0 ? selected : 0, userInitiated: false, requestedHitIndex: hitIndex);
+        }
+        finally { _updatingProjection = false; }
+
+        _list.Invalidate();
     }
 
     private bool PathMatchesFilter(string fullPath, string filter)
@@ -838,10 +857,15 @@ public sealed class UnifiedSearchResultsView : UserControl
 
     private UnifiedSearchMatch GetVisibleHit(int fileIndex, int hitIndex)
     {
-        VisibleContentFile file = _visibleFiles[fileIndex];
+        return GetVisibleHit(_visibleProjection, fileIndex, hitIndex);
+    }
+
+    private static UnifiedSearchMatch GetVisibleHit(VisibleProjection projection, int fileIndex, int hitIndex)
+    {
+        VisibleContentFile file = projection.Files[fileIndex];
         return file.UsesOriginalMatches
             ? file.Source.Matches[hitIndex]
-            : _filteredMatches[file.FirstFilteredHit + hitIndex];
+            : projection.FilteredMatches[file.FirstFilteredHit + hitIndex];
     }
 
     private HitEditorTarget? CaptureSelectedHitEditorTarget() =>
@@ -851,8 +875,9 @@ public sealed class UnifiedSearchResultsView : UserControl
 
     private HitEditorTarget? CreateHitEditorTarget(int fileIndex, int hitIndex)
     {
-        if (!IsContent || fileIndex < 0 || fileIndex >= _visibleFiles.Length ||
-            hitIndex < 0 || hitIndex >= _visibleFiles[fileIndex].HitCount)
+        VisibleProjection projection = _visibleProjection;
+        if (!IsContent || fileIndex < 0 || fileIndex >= projection.Files.Length ||
+            hitIndex < 0 || hitIndex >= projection.Files[fileIndex].HitCount)
         {
             return null;
         }
@@ -870,15 +895,16 @@ public sealed class UnifiedSearchResultsView : UserControl
             return null;
         }
 
-        return new HitEditorTarget(_visibleFiles[fileIndex].Source.FullPath, hit);
+        return new HitEditorTarget(projection.Files[fileIndex].Source.FullPath, hit);
     }
 
     private SelectionIdentity? CaptureSelection()
     {
-        if (_selected < 0 || _selected >= VisibleResultCount) return null;
+        VisibleProjection projection = _visibleProjection;
+        if (_selected < 0 || _selected >= projection.ResultCount(IsContent)) return null;
         return IsContent
-            ? new SelectionIdentity(_visibleFiles[_selected].Source.FullPath, GetVisibleHit(_selected, _hitIndex))
-            : new SelectionIdentity(_visibleNames[_selected].FullPath, null);
+            ? new SelectionIdentity(projection.Files[_selected].Source.FullPath, GetVisibleHit(projection, _selected, _hitIndex))
+            : new SelectionIdentity(projection.Names[_selected].FullPath, null);
     }
 
     private int FindVisibleSelection(SelectionIdentity? identity, out int hitIndex)
@@ -887,20 +913,22 @@ public sealed class UnifiedSearchResultsView : UserControl
         if (identity == null) return -1;
         if (!IsContent)
         {
-            for (int index = 0; index < _visibleNames.Count; index++)
-                if (string.Equals(_visibleNames[index].FullPath, identity.FullPath, StringComparison.OrdinalIgnoreCase)) return index;
+            IReadOnlyList<UnifiedSearchNameResult> names = _visibleProjection.Names;
+            for (int index = 0; index < names.Count; index++)
+                if (string.Equals(names[index].FullPath, identity.FullPath, StringComparison.OrdinalIgnoreCase)) return index;
             return -1;
         }
 
-        for (int index = 0; index < _visibleFiles.Length; index++)
+        VisibleProjection projection = _visibleProjection;
+        for (int index = 0; index < projection.Files.Length; index++)
         {
-            VisibleContentFile file = _visibleFiles[index];
+            VisibleContentFile file = projection.Files[index];
             if (!string.Equals(file.Source.FullPath, identity.FullPath, StringComparison.OrdinalIgnoreCase)) continue;
             if (identity.Hit != null)
             {
                 for (int currentHit = 0; currentHit < file.HitCount; currentHit++)
                 {
-                    if (GetVisibleHit(index, currentHit).Equals(identity.Hit))
+                    if (GetVisibleHit(projection, index, currentHit).Equals(identity.Hit))
                     {
                         hitIndex = currentHit;
                         return index;
@@ -922,8 +950,8 @@ public sealed class UnifiedSearchResultsView : UserControl
             return;
         }
         _filterCount.Text = IsContent
-            ? $"表示: {_visibleFiles.Length:N0} / {_snapshot!.FileCount:N0}ファイル　{_visibleMatchCount:N0} / {_snapshot.MatchCount:N0}ヒット"
-            : $"表示: {_visibleNames.Count:N0} / {_snapshot!.ResultCount:N0}件";
+            ? UiText.Format("dialog.search_results.filtered_content_count", _visibleProjection.Files.Length, _snapshot!.FileCount, _visibleProjection.MatchCount, _snapshot.MatchCount)
+            : UiText.Format("dialog.search_results.filtered_name_count", _visibleProjection.Names.Count, _snapshot!.ResultCount);
     }
 
     private void UpdatePosition()
@@ -931,7 +959,7 @@ public sealed class UnifiedSearchResultsView : UserControl
         if (VisibleResultCount == 0 && _snapshot == null) return;
         string position = $"{(_selected >= 0 ? _selected + 1 : 0):N0} / {VisibleResultCount:N0}";
         if (IsContent && _selected >= 0)
-            position += $" Hit {_hitIndex + 1:N0} / {_visibleFiles[_selected].HitCount:N0}";
+            position += $" Hit {_hitIndex + 1:N0} / {_visibleProjection.Files[_selected].HitCount:N0}";
         _position.Text = position;
     }
 
@@ -957,7 +985,7 @@ public sealed class UnifiedSearchResultsView : UserControl
             return;
         }
 
-        string label = snapshot.IsScanCompleteWithExclusions ? "除外詳細" : "未完了理由";
+        string label = UiText.Get(snapshot.IsScanCompleteWithExclusions ? "dialog.search_results.exclusion_details" : "dialog.search_results.incomplete_reason");
         string details = GetQualityDetailsText()!;
         _qualityDetailsLink.Text = label;
         _qualityDetailsLink.LinkArea = new LinkArea(0, label.Length);
@@ -973,8 +1001,8 @@ public sealed class UnifiedSearchResultsView : UserControl
         return !string.IsNullOrWhiteSpace(snapshot.IncompleteReason)
             ? snapshot.IncompleteReason
             : snapshot.IsScanCompleteWithExclusions
-                ? $"走査完了・一部結果除外: {snapshot.ExcludedRecordCount:N0}件を除外しました。"
-                : "検索未完了の部分結果です。";
+                ? UiText.Format("dialog.search_results.exclusion_details_text", snapshot.ExcludedRecordCount)
+                : UiText.Get("dialog.search_results.incomplete_details");
     }
 
     private void ShowQualityDetails()
@@ -1034,9 +1062,12 @@ public sealed class UnifiedSearchResultsView : UserControl
             for (int i = 0; i < _list.Columns.Count; i++) _list.Columns[i].Width = i < available ? 1 : 0;
             return;
         }
-        int requiredHitWidth = Math.Max(58,
-            TextRenderer.MeasureText(_list.Columns[1].Text, Font,
-                new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + 12);
+        int renderedHitTextWidth;
+        using (Graphics graphics = _list.CreateGraphics())
+        {
+            renderedHitTextWidth = (int)Math.Ceiling(graphics.MeasureString(_list.Columns[1].Text, Font).Width);
+        }
+        int requiredHitWidth = Math.Max(58, renderedHitTextWidth + 10);
         int hitWidth = Math.Min(requiredHitWidth, available - 4);
         int lineWidth = Math.Min(64, available - hitWidth - 3);
         int columnWidth = Math.Min(64, available - hitWidth - lineWidth - 2);
@@ -1132,7 +1163,7 @@ public sealed class UnifiedSearchResultsView : UserControl
             bool selected = e.Item?.Selected ?? false;
             Color background = selected ? appearance.SelectedBackground : appearance.Background;
             Color foreground = selected ? appearance.SelectedForeground :
-                _snapshot != null && !IsContent && e.ItemIndex < _visibleNames.Count && _visibleNames[e.ItemIndex].IsDirectory
+                _snapshot != null && !IsContent && e.ItemIndex < _visibleProjection.Names.Count && _visibleProjection.Names[e.ItemIndex].IsDirectory
                     ? appearance.DirectoryForeground : appearance.Foreground;
             using var backBrush = new SolidBrush(background);
             e.Graphics.FillRectangle(backBrush, e.Bounds);
@@ -1165,7 +1196,7 @@ public sealed class UnifiedSearchResultsView : UserControl
     private void RunAction(Func<string?> action)
     {
         try { string? message = action(); if (!string.IsNullOrWhiteSpace(message)) SetActionStatus(message); }
-        catch (Exception ex) { SetActionStatus($"失敗しました: {ex.Message}"); }
+        catch (Exception ex) { SetActionStatus(UiText.Format("dialog.search_results.action_failed", ex.Message)); }
     }
 
     private sealed class IndeterminateProgressRing : Control

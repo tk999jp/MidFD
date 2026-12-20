@@ -16,6 +16,8 @@ namespace MidFD;
 
 public partial class MainForm
 {
+    private readonly Dictionary<Guid, (TransferFailureDecisionDialog Dialog, TaskCompletionSource<FileOperationTransferFailureResolution> Completion)> _pendingTransferFailureDialogs = new();
+
     private static bool PathExists(string path)
         => File.Exists(path) || Directory.Exists(path);
 
@@ -48,17 +50,20 @@ public partial class MainForm
             _browserApplicationCoordinator.ColumnCount,
             CaptureBrowserRefreshShellState());
 
-    string? IFileOperationUiPort.RequestDestinationDirectory(FileOperationDestinationDialogOptions options)
-        => _fileOperationDialogCoordinator.RequestDestinationDirectory(
+    FileOperationDestinationDialogResult? IFileOperationUiPort.RequestDestinationDirectory(FileOperationDestinationDialogOptions options)
+        => _fileOperationDialogCoordinator.RequestDestinationSelection(
             this,
             options.OperationName,
             options.CurrentPath,
             options.SummaryText,
             options.WarningText,
-            options.DirectoryHistory);
+            options.DirectoryHistory,
+            _browserApplicationCoordinator.Workspace.QuickAccessSnapshot,
+            options.SourcePaths,
+            options.AllowSourceExclusion);
 
     void IFileOperationUiPort.ShowDestinationPathError(string message)
-        => MessageBox.Show(this, message, "エラー", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        => MessageBox.Show(this, message, UiText.Get("common.error"), MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     bool IFileOperationUiPort.ConfirmCreateDirectory(string destinationDirectory)
         => _fileOperationDialogCoordinator.ConfirmCreateDirectory(this, destinationDirectory);
@@ -69,9 +74,18 @@ public partial class MainForm
     bool IFileOperationUiPort.ConfirmBulkPasteMove(IReadOnlyList<string> sourcePaths, string destinationDirectory)
         => MessageBox.Show(
             this,
-            $"{sourcePaths.Count} 件を次のフォルダへ移動します。\n{destinationDirectory}\n\n実行しますか？",
-            "切り取り貼り付けの確認",
+            UiText.Format("browser.fileOperation.bulkPasteMoveConfirm", sourcePaths.Count, destinationDirectory),
+            UiText.Get("browser.fileOperation.bulkPasteMoveTitle"),
             MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+    bool IFileOperationUiPort.ConfirmArchiveOverwrite(string archivePath, IReadOnlyList<string> conflictingPaths)
+        => MessageBox.Show(
+            this,
+            UiText.Format("archive.extract.overwriteConfirmMessage", Path.GetFileName(archivePath), conflictingPaths.Count),
+            UiText.Get("archive.extract.overwriteConfirmTitle"),
+            MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) == DialogResult.Yes;
 
@@ -80,8 +94,8 @@ public partial class MainForm
 
     bool IFileOperationUiPort.ConfirmEmptyManagedTrash()
         => MessageBox.Show(
-            "MidFD管理ゴミ箱を空にします。この操作後、MidFDの削除Undo/Redoはできなくなります。よろしいですか？",
-            "MidFD管理ゴミ箱を空にする",
+            UiText.Get("managedTrash.empty.confirm"),
+            UiText.Get("managedTrash.empty.confirmTitle"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) == DialogResult.Yes;
@@ -135,7 +149,7 @@ public partial class MainForm
     FileOperationPackDialogResult? IFileOperationUiPort.RequestPackDialog(FileOperationPackDialogOptions options)
     {
         FileOperationPackExistingArchiveAction existingArchiveAction = FileOperationPackExistingArchiveAction.Add;
-        PackRequest? request = PackDialog.Show(
+        PackDialogSubmission? submission = PackDialog.ShowWithSelection(
             this,
             options.InitialDirectory,
             options.DefaultArchiveName,
@@ -153,7 +167,11 @@ public partial class MainForm
                     _ => FileOperationPackExistingArchiveAction.Add
                 };
                 return action;
-            });
+            },
+            _browserApplicationCoordinator.Workspace.QuickAccessSnapshot,
+            options.TargetPaths,
+            options.SupportsAdvancedOptions);
+        PackRequest? request = submission?.Request;
         return request == null
             ? null
             : new FileOperationPackDialogResult(
@@ -162,7 +180,8 @@ public partial class MainForm
                 request.CompressionLevel,
                 request.SplitSize,
                 request.PackEachFolderIndividually,
-                existingArchiveAction);
+                existingArchiveAction,
+                submission!.IndividualTargetMode);
     }
 
     FileOperationPackIndividualTargetAnswer IFileOperationUiPort.ChoosePackIndividualTargets(
@@ -171,8 +190,8 @@ public partial class MainForm
     {
         DialogResult result = MessageBox.Show(
             this,
-            "フォルダとファイルが混在しています。\nファイルも個別に圧縮しますか？\n\n「はい」：ファイルも個別に圧縮します\n「いいえ」：フォルダのみを個別に圧縮します（ファイルは除外）",
-            "個別圧縮の確認",
+            UiText.Get("browser.fileOperation.mixedArchiveConfirm"),
+            UiText.Get("browser.fileOperation.mixedArchiveTitle"),
             MessageBoxButtons.YesNoCancel,
             MessageBoxIcon.Question);
         return result switch
@@ -198,17 +217,34 @@ public partial class MainForm
         return ArchiveExtractDestinationDialog.Show(
             this,
             currentPath,
-            archiveDisplayName);
+            archiveDisplayName,
+            quickAccessStore: _browserApplicationCoordinator.Workspace.QuickAccessSnapshot);
+    }
+
+    ArchiveExtractDestinationOptions? IFileOperationUiPort.RequestUnpackDestination(
+        FileOperationUnpackDestinationDialogOptions options)
+    {
+        return ArchiveExtractDestinationDialog.Show(
+            this,
+            options.CurrentPath,
+            options.ArchiveDisplayName,
+            quickAccessStore: _browserApplicationCoordinator.Workspace.QuickAccessSnapshot,
+            archivePaths: options.ArchivePaths,
+            targetSummary: options.TargetSummary);
     }
 
     string? IFileOperationUiPort.RequestNewItemName(bool directory, string? fileExtension)
     {
         string prompt = directory || string.IsNullOrWhiteSpace(fileExtension)
-            ? directory ? "作成するフォルダ名を入力してください:" : "作成するファイル名を入力してください:"
-            : $"作成するファイル名を入力してください:\n拡張子 {fileExtension} は自動で付加されます。";
+            ? directory
+                ? UiText.Get("browser.fileOperation.createFolderPrompt")
+                : UiText.Get("browser.fileOperation.createFilePrompt")
+            : UiText.Format("browser.fileOperation.createFileWithExtensionPrompt", fileExtension);
         string title = directory
-            ? "フォルダ作成 (K)"
-            : string.IsNullOrWhiteSpace(fileExtension) ? "新規ファイル作成 (N)" : $"新規ファイル作成 ({fileExtension})";
+            ? UiText.Get("browser.fileOperation.createFolderTitle")
+            : string.IsNullOrWhiteSpace(fileExtension)
+                ? UiText.Get("browser.fileOperation.createFileTitle")
+                : UiText.Format("browser.fileOperation.createFileWithExtensionTitle", fileExtension);
         return SimpleInputDialog.Show(prompt, title);
     }
 
@@ -293,7 +329,8 @@ public partial class MainForm
         }
         else
         {
-            decision = _fileOperationDialogCoordinator.ShowCopyCollision(this, sourcePath, destinationPath);
+            decision = RunWithTransferConfirmationDialog(
+                owner => _fileOperationDialogCoordinator.ShowCopyCollision(owner, sourcePath, destinationPath));
             if (decision.ApplyToAll && decision.Policy != CopyCollisionPolicy.Cancel)
             {
                 applyToAllDecision = new CopyCollisionDecision
@@ -337,9 +374,9 @@ public partial class MainForm
         }
         else
         {
-            decision = isMove
-                ? _fileOperationDialogCoordinator.ShowMoveDirectoryMerge(this, sourcePath, destinationPath)
-                : _fileOperationDialogCoordinator.ShowCopyDirectoryMerge(this, sourcePath, destinationPath);
+            decision = RunWithTransferConfirmationDialog(owner => isMove
+                ? _fileOperationDialogCoordinator.ShowMoveDirectoryMerge(owner, sourcePath, destinationPath)
+                : _fileOperationDialogCoordinator.ShowCopyDirectoryMerge(owner, sourcePath, destinationPath));
             if (decision.ApplyToAll && decision.Policy != DirectoryMergePolicy.Cancel)
             {
                 applyToAllDecision = new DirectoryMergeDecision
@@ -365,8 +402,11 @@ public partial class MainForm
         bool isCut,
         ref CopyCollisionDecision? applyToAllDecision)
     {
-        PasteCollisionResolution resolution = _fileOperationDialogCoordinator.ResolvePasteCollision(
-            this, sourcePath, destinationPath, allowRename, isCut, ref applyToAllDecision);
+        CopyCollisionDecision? capturedApplyToAll = applyToAllDecision;
+        PasteCollisionResolution resolution = RunWithTransferConfirmationDialog(
+            owner => _fileOperationDialogCoordinator.ResolvePasteCollision(
+                owner, sourcePath, destinationPath, allowRename, isCut, ref capturedApplyToAll));
+        applyToAllDecision = capturedApplyToAll;
 
         if (resolution.ShouldCancel) return new FileOperationPasteCollisionAnswer(FileOperationCollisionAnswer.Cancel, false);
         if (resolution.ShouldSkip) return new FileOperationPasteCollisionAnswer(FileOperationCollisionAnswer.Skip, false);
@@ -382,8 +422,9 @@ public partial class MainForm
         bool isCut,
         ref DirectoryMergeDecision? applyToAllDecision)
     {
-        DirectoryMergeDecision decision = _fileOperationDialogCoordinator.ShowPasteDirectoryMerge(
-            this, sourcePath, destinationPath, isCut);
+        DirectoryMergeDecision decision = RunWithTransferConfirmationDialog(
+            owner => _fileOperationDialogCoordinator.ShowPasteDirectoryMerge(
+                owner, sourcePath, destinationPath, isCut));
 
         if (decision.ApplyToAll)
         {
@@ -402,11 +443,11 @@ public partial class MainForm
         string sourcePath,
         string suggestedDestinationPath,
         bool showApplyToAll)
-        => _fileOperationDialogCoordinator.ConfirmPasteSameDirectory(
-            this,
+        => RunWithTransferConfirmationDialog(owner => _fileOperationDialogCoordinator.ConfirmPasteSameDirectory(
+            owner,
             Path.GetFileName(sourcePath),
             Path.GetFileName(suggestedDestinationPath),
-            showApplyToAll) switch
+            showApplyToAll)) switch
         {
             PasteSameDirectoryConfirmAction.Yes => FileOperationSameDirectoryCopyAnswer.CopyWithUniqueName,
             PasteSameDirectoryConfirmAction.All => FileOperationSameDirectoryCopyAnswer.CopyWithUniqueNameForAll,
@@ -416,13 +457,19 @@ public partial class MainForm
 
     FileOperationClipboardTransfer? IFileOperationUiPort.ReadClipboardFileTransfer()
     {
-        return ShellClipboardService.TryGetFileDrop(out List<string> paths, out bool isCut)
-            ? new FileOperationClipboardTransfer(paths, isCut)
+        return ShellClipboardService.TryGetFileDrop(out List<string> paths, out bool isCut, out uint sequenceNumber)
+            ? new FileOperationClipboardTransfer(paths, isCut, sequenceNumber)
             : null;
     }
 
     void IFileOperationUiPort.SetClipboardFileTransfer(IReadOnlyList<string> paths, bool isCut)
         => ShellClipboardService.SetFileDrop(paths, isCut);
+
+    bool IFileOperationUiPort.TrySetClipboardFileTransfer(IReadOnlyList<string> paths, bool isCut, out string? error)
+        => ShellClipboardService.TrySetFileDrop(paths, isCut, out error);
+
+    bool IFileOperationUiPort.ClearClipboardFileTransferIfMatches(FileOperationClipboardTransfer expected)
+        => ShellClipboardService.TryClearCutFileDropIfUnchanged(expected);
 
     bool IFileOperationUiPort.TryGetClipboardImage(out System.Drawing.Image? image)
         => ShellClipboardService.TryGetImage(out image, out _);
@@ -449,6 +496,16 @@ public partial class MainForm
         ShowStatusMessage(message);
     }
 
+    void IFileOperationUiPort.ShowStatus(string message, StatusKind kind)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        InvokeFileOperationUi(() => ShowStatusMessage(message, 0, kind));
+    }
+
     void IFileOperationUiPort.ShowError(string operationName, string targetName, string detail)
         => InvokeFileOperationUi(() =>
         {
@@ -460,6 +517,123 @@ public partial class MainForm
 
             _fileOperationDialogCoordinator.ShowOperationError(this, operationName, targetName, detail);
         });
+
+    Task<FileOperationTransferFailureResolution> IFileOperationUiPort.ResolveTransferFailureAsync(
+        FileOperationTransferFailurePrompt prompt,
+        CancellationToken cancellationToken)
+    {
+        TaskCompletionSource<FileOperationTransferFailureResolution> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        void ShowDecision()
+        {
+            if (cancellationToken.IsCancellationRequested || IsDisposed || Disposing || !IsHandleCreated)
+            {
+                completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+                return;
+            }
+
+            string targetName = Path.GetFileName(prompt.SourcePath);
+            if (_integrationSeam?.DialogOverride?.TryHandleOperationError(prompt.OperationName, targetName, prompt.Detail) == true)
+            {
+                _integrationSeam.Observer?.OnOperationError(prompt.OperationName, targetName, prompt.Detail);
+                completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+                return;
+            }
+
+            if (_pendingTransferFailureDialogs.Remove(prompt.OperationId, out var previous))
+            {
+                previous.Completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+                previous.Dialog.CloseForCancellation();
+            }
+
+            TransferFailureDecisionDialog dialog = new(prompt);
+            _pendingTransferFailureDialogs[prompt.OperationId] = (dialog, completion);
+            dialog.DecisionSelected += (_, args) =>
+            {
+                if (_pendingTransferFailureDialogs.TryGetValue(prompt.OperationId, out var current)
+                    && ReferenceEquals(current.Dialog, dialog))
+                {
+                    _pendingTransferFailureDialogs.Remove(prompt.OperationId);
+                    completion.TrySetResult(args.Resolution);
+                }
+                if (!dialog.IsDisposed)
+                {
+                    dialog.BeginInvoke((Action)dialog.Close);
+                }
+            };
+            dialog.FormClosed += (_, _) =>
+            {
+                if (_pendingTransferFailureDialogs.TryGetValue(prompt.OperationId, out var current)
+                    && ReferenceEquals(current.Dialog, dialog))
+                {
+                    _pendingTransferFailureDialogs.Remove(prompt.OperationId);
+                    completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+                }
+            };
+            dialog.Show(this);
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke((Action)ShowDecision);
+            }
+            catch (InvalidOperationException)
+            {
+                completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+            }
+        }
+        else
+        {
+            ShowDecision();
+        }
+
+        CancellationTokenRegistration registration = cancellationToken.Register(() =>
+        {
+            void CancelDecision()
+            {
+                if (_pendingTransferFailureDialogs.TryGetValue(prompt.OperationId, out var pending))
+                {
+                    pending.Dialog.CloseForCancellation();
+                }
+                else
+                {
+                    completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+                }
+            }
+
+            if (IsDisposed || Disposing || !IsHandleCreated)
+            {
+                completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+            }
+            else
+            {
+                try
+                {
+                    BeginInvoke((Action)CancelDecision);
+                }
+                catch (InvalidOperationException)
+                {
+                    completion.TrySetResult(new FileOperationTransferFailureResolution(FileOperationTransferFailureAction.Abort));
+                }
+            }
+        });
+        return AwaitAndDisposeCancellationRegistrationAsync(completion.Task, registration);
+    }
+
+    private static async Task<FileOperationTransferFailureResolution> AwaitAndDisposeCancellationRegistrationAsync(
+        Task<FileOperationTransferFailureResolution> task,
+        CancellationTokenRegistration registration)
+    {
+        try
+        {
+            return await task.ConfigureAwait(false);
+        }
+        finally
+        {
+            registration.Dispose();
+        }
+    }
 
     void IFileOperationUiPort.ShowUnexpectedError(string operationName, Exception exception)
         => InvokeFileOperationUi(() =>
@@ -487,7 +661,7 @@ public partial class MainForm
             return;
         }
 
-        ShowStatusMessage(FileOperationPresentationHelper.GetOperationStartingMessage(operationName, totalCount));
+        ShowFileOperationStartingStatus(operationName, totalCount);
         StartFileOperationProgressIndicator(operationName, totalCount);
         UpdateMenuStripState();
         RefreshBrowserStatusSummary();
@@ -496,16 +670,27 @@ public partial class MainForm
     }
 
     void IFileOperationUiPort.ReportProgress(FileOperationProgress progress)
-        => InvokeFileOperationUi(() =>
+    {
+        int statusVersion = progress.StatusVersion ?? _fileOperationApplicationCoordinator.StatusVersion;
+        FileOperationItemProgressKind? operationKind = _fileOperationItemProgressState?.OperationKind;
+        string operationName = _fileOperationApplicationCoordinator.ActiveOperationName ?? "FileOperation";
+        PostFileOperationUi(() =>
         {
+            if (!IsCurrentFileOperationStatusVersion(statusVersion))
+            {
+                return;
+            }
             _integrationSeam?.Observer?.OnProgress(progress);
             UpdateFileOperationProgressIndicatorIfCurrent(
-                _fileOperationApplicationCoordinator.StatusVersion,
-                _fileOperationItemProgressState?.OperationKind,
-                _fileOperationApplicationCoordinator.ActiveOperationName ?? "FileOperation",
+                statusVersion,
+                operationKind,
+                operationName,
                 progress.ProcessedCount,
-                progress.TotalCount);
+                progress.TotalCount,
+                progress.CurrentFileName,
+                progress.PackProgress);
         });
+    }
 
     void IFileOperationUiPort.CompleteOperation(string message)
     {
@@ -514,7 +699,10 @@ public partial class MainForm
             return;
         }
 
-        CompleteFileOperationProgressIndicator();
+        if (!_fileOperationApplicationCoordinator.HasActiveTransferTasks)
+        {
+            CompleteFileOperationProgressIndicator();
+        }
         _integrationSeam?.Observer?.OnOperationCompleted(message);
     }
 
@@ -529,6 +717,16 @@ public partial class MainForm
     }
 
     void IFileOperationUiPort.ApplyPostOperation(FileOperationPostOperationApplicationResult result)
+        => ApplyFileOperationPostOperation(result, statusKind: null);
+
+    void IFileOperationUiPort.ApplyPostOperation(
+        FileOperationPostOperationApplicationResult result,
+        StatusKind? statusKind)
+        => ApplyFileOperationPostOperation(result, statusKind);
+
+    private void ApplyFileOperationPostOperation(
+        FileOperationPostOperationApplicationResult result,
+        StatusKind? statusKind)
     {
         if (IsDisposed || Disposing)
         {
@@ -561,7 +759,14 @@ public partial class MainForm
         }
         if (!string.IsNullOrWhiteSpace(plan.StatusMessage))
         {
-            ShowStatusMessage(plan.StatusMessage);
+            if (statusKind is { } explicitKind)
+            {
+                ShowStatusMessage(plan.StatusMessage, 0, explicitKind);
+            }
+            else
+            {
+                ShowStatusMessage(plan.StatusMessage);
+            }
         }
 
         _integrationSeam?.Observer?.OnPostOperationApplied();
@@ -578,6 +783,39 @@ public partial class MainForm
         RefreshBrowserStatusSummary();
         UpdateFunctionBar();
         _integrationSeam?.Observer?.OnOperationUiRefreshed();
+    }
+
+    void IFileOperationUiPort.TransferQueueChanged(IReadOnlyList<TransferQueueTaskView> tasks)
+        => PostTransferQueueSnapshot(tasks);
+
+    void IFileOperationUiPort.ObserveTransferOperationStarted(string operationName, int totalCount)
+        => PostFileOperationUi(() => _integrationSeam?.Observer?.OnOperationStarted(operationName, totalCount));
+
+    void IFileOperationUiPort.ObserveTransferProgress(FileOperationProgress progress)
+        => PostFileOperationUi(() => _integrationSeam?.Observer?.OnProgress(progress));
+
+    void IFileOperationUiPort.ObserveTransferOperationCompleted(string message)
+        => PostFileOperationUi(() => _integrationSeam?.Observer?.OnOperationCompleted(message));
+
+    private void PostFileOperationUi(Action action)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated)
+        {
+            return;
+        }
+        if (!InvokeRequired)
+        {
+            action();
+            return;
+        }
+        try
+        {
+            BeginInvoke(action);
+        }
+        catch (InvalidOperationException)
+        {
+            // Teardown can race a progress notification; the operation result remains authoritative.
+        }
     }
 
     private void InvokeFileOperationUi(Action action)
@@ -619,12 +857,41 @@ public partial class MainForm
         }
         ShowStatusMessage(message);
     }
+    private void ShowFileOperationStartingStatus(string operationName, int totalCount)
+    {
+        string? actionKey = operationName switch
+        {
+            "Copy" or "コピー" => "mainForm.fileOperation.action.copy",
+            "Move" or "移動" => "mainForm.fileOperation.action.move",
+            "Paste" or "貼り付け" => "mainForm.fileOperation.action.paste",
+            "Delete" or "削除" => "mainForm.fileOperation.action.delete",
+            "Rename" or "リネーム" => "mainForm.fileOperation.action.rename",
+            "Restore" or "復元" => "mainForm.fileOperation.action.restore",
+            _ => null
+        };
+
+        string sourceMessage = FileOperationPresentationHelper.GetOperationStartingMessage(operationName, totalCount);
+        if (actionKey is null)
+        {
+            ShowStatusMessage(sourceMessage);
+            return;
+        }
+
+        string action = UiText.Get(actionKey);
+        string message = totalCount > 0
+            ? UiText.Format("mainForm.status.fileOperationStartedCount", totalCount, action)
+            : UiText.Format("mainForm.status.fileOperationStarted", action);
+        ShowLocalizedStatusMessage(message, sourceMessage);
+    }
+
     private void UpdateFileOperationProgressIndicatorIfCurrent(
         int statusVersion,
         FileOperationItemProgressKind? operationKind,
         string operationDisplayName,
         int processedCount,
-        int totalCount)
+        int totalCount,
+        string? currentFileName = null,
+        PackProgress? packProgress = null)
     {
         if (!IsCurrentFileOperationStatusVersion(statusVersion))
         {
@@ -637,7 +904,10 @@ public partial class MainForm
             processedCount,
             totalCount,
             isIndeterminate,
-            true));
+            true,
+            currentFileName ?? string.Empty,
+            _fileOperationItemProgressState?.OperationDisplayName ?? operationDisplayName)
+            { PackProgress = packProgress });
     }
     private void StartFileOperationProgressIndicator(string operationDisplayName, int totalCount)
     {
@@ -646,7 +916,9 @@ public partial class MainForm
             0,
             totalCount,
             totalCount <= 0,
-            true));
+            true,
+            string.Empty,
+            operationDisplayName));
     }
     private void CompleteFileOperationProgressIndicator()
     {
@@ -661,7 +933,7 @@ public partial class MainForm
         bool usePasteProgress = false,
         bool isCut = false)
     {
-        UpdateFileOperationProgressIndicatorIfCurrent(statusVersion, null, operationDisplayName, processedCount, totalCount);
+        UpdateFileOperationProgressIndicatorIfCurrent(statusVersion, null, operationDisplayName, processedCount, totalCount, currentFileName);
         string message = (_fileOperationApplicationCoordinator.CancellationTokenSource?.IsCancellationRequested ?? false)
             ? FileOperationPresentationHelper.GetCancelRequestedMessage(_fileOperationApplicationCoordinator.ActiveOperationName ?? operationDisplayName)
             : usePasteProgress

@@ -16,7 +16,7 @@ public partial class MainForm
         EnsureBrowserTabGroupContextMenu();
         if (_renameBrowserTabGroupContextMenuItem != null)
         {
-            _renameBrowserTabGroupContextMenuItem.Text = $"「{group.DisplayName}」の名前を変更...";
+            _renameBrowserTabGroupContextMenuItem.Text = Services.UiText.Format("context.tabGroup.renameFormat", group.DisplayName);
         }
         if (sender is Control owner) _browserTabGroupContextMenu?.Show(owner, e.Location);
     }
@@ -65,7 +65,7 @@ public partial class MainForm
     {
         if (_browserTabGroupContextMenu != null) return;
         _browserTabGroupContextMenu = new ContextMenuStrip();
-        _renameBrowserTabGroupContextMenuItem = new ToolStripMenuItem("グループ名を変更...");
+        _renameBrowserTabGroupContextMenuItem = new ToolStripMenuItem(Services.UiText.Get("context.tabGroup.rename"));
         _renameBrowserTabGroupContextMenuItem.Click += (_, _) =>
         {
             if (_browserTabGroupContextId is not { } groupId) return;
@@ -108,7 +108,7 @@ public partial class MainForm
             };
             _addBrowserTabGroupContextMenuItem.DropDownItems.Add(item);
         }
-        _addBrowserTabGroupContextMenuItem.Text = "グループへ移動";
+        _addBrowserTabGroupContextMenuItem.Text = Services.UiText.Get("context.tabGroup.moveTo");
         _addBrowserTabGroupContextMenuItem.Enabled = !searchLineageBlocked
             && _addBrowserTabGroupContextMenuItem.DropDownItems.Count > 0;
         _addBrowserTabGroupContextMenuItem.ToolTipText = searchLineageBlocked

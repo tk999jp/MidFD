@@ -1,0 +1,13 @@
+SourceGear.sqlite3 3.50.4.2 — SQLite native binary
+
+MidFD's framework-dependent payload contains the package's e_sqlite3.dll. The package version is 3.50.4.2; the package description states that the first three version components identify the SQLite source version and the fourth is a packaging revision. The binary in the existing FDD payload reports sqlite3_libversion() = 3.50.4 and sqlite3_sourceid() = 2025-07-30 19:33:53 4d8adfb30e03f9cf27f800a2c1ba3c48fb4ca1b08b0f5ed59a4d5ecbf45e20a3. That source ID matches the official SQLite 3.50.4 release.
+
+SQLite's official copyright page states that deliverable SQLite code and documentation are dedicated to the public domain and may be distributed as compiled binaries. This basis applies to the included SQLite native code. The package's build scripts and other package contents are not included in the FDD ZIP.
+
+Evidence:
+- SourceGear.sqlite3 3.50.4.2 package/version mapping: https://www.nuget.org/packages/SourceGear.sqlite3/3.50.4.2
+- SQLite 3.50.4 release: https://www2.sqlite.org/releaselog/3_50_4.html
+- SQLite source ID documentation: https://sqlite.org/c3ref/c_source_id.html
+- SQLite copyright and binary distribution terms: https://www.sqlite.org/copyright.html
+
+This package's nuspec records Eric Sink as author and Copyright 2014-2025 SourceGear, LLC, but does not declare a package license expression or license file. The evidence above is specific to the included SQLite binary; it is not a claim that the package's separate build or packaging materials are public domain.

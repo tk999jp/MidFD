@@ -183,7 +183,8 @@ internal sealed class BrowserRefreshWorkflowApplicationCoordinator
         string reason,
         BrowserDirectoryLoadOptions options,
         int columnCount,
-        BrowserRefreshShellState shellState = default)
+        BrowserRefreshShellState shellState = default,
+        bool forceFreshServerShareEnumeration = false)
     {
         BrowserManualRefreshDecision decision = BeginManualRefresh(isBrowserMode, isBusy);
         if (!decision.ShouldRun)
@@ -193,6 +194,12 @@ internal sealed class BrowserRefreshWorkflowApplicationCoordinator
 
         try
         {
+            if (forceFreshServerShareEnumeration &&
+                NetworkPathResolutionPolicy.TryGetUncServerRoot(_browser.CurrentPath, out _))
+            {
+                _browser.BeginExplicitServerShareReload();
+            }
+
             BrowserReloadExecution reload = ExecuteReload(
                 _browser.CurrentPath,
                 force: false,
@@ -626,7 +633,7 @@ internal sealed class BrowserRefreshWorkflowApplicationCoordinator
         {
             return BrowserReloadPlan.Blocked;
         }
-        if (Directory.Exists(currentPath))
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out _) || Directory.Exists(currentPath))
         {
             return new BrowserReloadPlan(BrowserReloadPlanKind.Reload, currentPath, null);
         }

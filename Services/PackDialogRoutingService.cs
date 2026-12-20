@@ -1,4 +1,5 @@
 using MidFD.Models;
+using MidFD.Runtime;
 
 namespace MidFD.Services;
 
@@ -35,8 +36,8 @@ public static class PackDialogRoutingService
             return new(
                 PackDialogRoute.Error,
                 nativeAvailable
-                    ? "7-Zip標準Dialogは、この圧縮対象には対応していません。"
-                    : "7zG.exeが見つからないため、7-Zip標準Dialogを起動できません。設定の「通常の圧縮画面」を「自動」または「MidFD簡易Dialog」に変更してください。");
+                    ? UiText.Get("dialog.pack.native_route.unsupported_targets")
+                    : UiText.Get("dialog.pack.native_route.gui_missing"));
         }
 
         return new(PackDialogRoute.MidFd);

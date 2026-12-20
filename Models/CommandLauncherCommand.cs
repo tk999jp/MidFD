@@ -48,6 +48,11 @@ public sealed class CommandLauncherCommand
     public required string Category { get; init; }
 
     /// <summary>
+    /// Stable localization-independent classification used by presentation logic.
+    /// </summary>
+    public string? CategoryKey { get; init; }
+
+    /// <summary>
     /// 実行可能かどうかの判定ロジック。
     /// </summary>
     public Func<bool>? CanExecute { get; init; }
@@ -83,6 +88,10 @@ public sealed class CommandLauncherCommand
     public string? Title { get; init; }
     public string? Group { get; init; }
     public string? Kind { get; init; }
+    /// <summary>
+    /// Stable localization-independent type used by presentation logic.
+    /// </summary>
+    public string? KindKey { get; init; }
     public string? Keywords { get; init; }
     public string? Subtitle { get; init; }
     public string? KeyBindingText { get; init; }

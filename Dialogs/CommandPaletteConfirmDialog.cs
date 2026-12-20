@@ -48,8 +48,8 @@ internal static class CommandPaletteConfirmDialog
             Top = currentTop,
             Width = textWidth,
             Text = isDestructive
-                ? "この操作は確認が必要です。"
-                : "この操作を実行しますか。",
+                ? MidFD.Services.UiText.Get("dialog.command_palette_confirm.destructive_prompt")
+                : MidFD.Services.UiText.Get("dialog.command_palette_confirm.prompt"),
             Font = new Font(form.Font, FontStyle.Bold),
             TextAlign = ContentAlignment.MiddleLeft
         };
@@ -69,14 +69,14 @@ internal static class CommandPaletteConfirmDialog
 
         Button executeButton = new()
         {
-            Text = isDestructive ? "実行(&Y)" : "実行(&Y)",
+            Text = MidFD.Services.UiText.Get("dialog.command_palette_confirm.execute"),
             MinimumSize = new Size(96, 30),
             DialogResult = DialogResult.Yes
         };
 
         Button cancelButton = new()
         {
-            Text = "キャンセル(&N)",
+            Text = MidFD.Services.UiText.Get("dialog.command_palette_confirm.cancel"),
             MinimumSize = new Size(96, 30),
             DialogResult = DialogResult.No
         };

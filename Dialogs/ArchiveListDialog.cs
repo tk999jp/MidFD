@@ -47,6 +47,7 @@ public sealed class ArchiveListDialog : Form
     private readonly Guid _navigationSessionId;
     private readonly Func<ArchiveListNavigationCommandContext, bool>? _dispatchNavigation;
     private readonly Func<ArchiveTextPreviewCommandContext, bool>? _dispatchTextPreview;
+    private readonly QuickAccessStore? _quickAccessStore;
 
     public ArchiveListDialog(
         string archivePath,
@@ -55,8 +56,9 @@ public sealed class ArchiveListDialog : Form
         bool isReadOnly = false,
         string? dateFormat = null,
         string? sizeFormat = null,
-        string? sevenZipPath = null)
-        : this(archivePath, entries, initialExtractDirectory, isReadOnly, dateFormat, sizeFormat, sevenZipPath, null, null)
+        string? sevenZipPath = null,
+        QuickAccessStore? quickAccessStore = null)
+        : this(archivePath, entries, initialExtractDirectory, isReadOnly, dateFormat, sizeFormat, sevenZipPath, null, null, quickAccessStore: quickAccessStore)
     {
     }
 
@@ -74,7 +76,8 @@ public sealed class ArchiveListDialog : Form
         Guid navigationSessionId = default,
         Func<ArchiveListNavigationCommandContext, bool>? dispatchNavigation = null,
         Func<ArchiveTextPreviewCommandContext, bool>? dispatchTextPreview = null,
-        Action? beforeNavigationRender = null)
+        Action? beforeNavigationRender = null,
+        QuickAccessStore? quickAccessStore = null)
     {
         _archivePath = archivePath;
         _initialExtractDirectory = initialExtractDirectory;
@@ -90,8 +93,9 @@ public sealed class ArchiveListDialog : Form
         _dispatchNavigation = dispatchNavigation;
         _dispatchTextPreview = dispatchTextPreview;
         _beforeNavigationRender = beforeNavigationRender;
+        _quickAccessStore = quickAccessStore;
 
-        Text = $"Archive Contents - {Path.GetFileName(archivePath)}";
+        Text = UiText.Format("dialog.archive_list.title", Path.GetFileName(archivePath));
         ClientSize = new Size(800, 650);
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -102,7 +106,7 @@ public sealed class ArchiveListDialog : Form
 
         var titleLabel = new Label
         {
-            Text = $"archive: {archivePath}",
+            Text = UiText.Format("dialog.archive_list.archive_path", archivePath),
             Location = new Point(10, 10),
             Size = new Size(500, 20),
             AutoEllipsis = true,
@@ -111,7 +115,7 @@ public sealed class ArchiveListDialog : Form
 
         _statusLabel = new Label
         {
-            Text = isReadOnly ? "状態: ReadOnly（解凍できません）" : "状態: 通常（マーク解凍できます）",
+            Text = isReadOnly ? UiText.Get("dialog.archive_list.read_only_status") : UiText.Get("dialog.archive_list.normal_status"),
             Location = new Point(520, 10),
             Size = new Size(270, 20),
             ForeColor = isReadOnly ? Color.Tomato : Color.LightGreen,
@@ -142,7 +146,7 @@ public sealed class ArchiveListDialog : Form
             Location = new Point(420, 54),
             Size = new Size(370, 20),
             ForeColor = SystemColors.GrayText,
-            Text = "Space: マーク  U: 解凍  Enter: 入る/プレビュー",
+            Text = UiText.Get("dialog.archive_list.action_hint"),
             Anchor = AnchorStyles.Top | AnchorStyles.Right,
             TextAlign = ContentAlignment.TopRight
         };
@@ -161,12 +165,12 @@ public sealed class ArchiveListDialog : Form
             BackColor = MidFDColors.ListNormalBack,
             ForeColor = MidFDColors.ListNormalFore
         };
-        _listView.Columns.Add("Mark", 52, HorizontalAlignment.Center);
-        _listView.Columns.Add("Type", 68);
-        _listView.Columns.Add("名前", 200);
-        _listView.Columns.Add("サイズ", 90, HorizontalAlignment.Right);
-        _listView.Columns.Add("更新日時", 130);
-        _listView.Columns.Add("場所", 150);
+        _listView.Columns.Add(UiText.Get("dialog.archive_list.column.mark"), 52, HorizontalAlignment.Center);
+        _listView.Columns.Add(UiText.Get("dialog.archive_list.column.type"), 68);
+        _listView.Columns.Add(UiText.Get("dialog.archive_list.column.name"), 200);
+        _listView.Columns.Add(UiText.Get("dialog.archive_list.column.size"), 90, HorizontalAlignment.Right);
+        _listView.Columns.Add(UiText.Get("dialog.archive_list.column.modified"), 130);
+        _listView.Columns.Add(UiText.Get("dialog.archive_list.column.location"), 150);
         _listView.ColumnClick += ListView_ColumnClick;
         _listView.SelectedIndexChanged += (_, _) => SyncCurrentRowFocus();
         _listView.KeyDown += ListView_KeyDown;
@@ -189,7 +193,7 @@ public sealed class ArchiveListDialog : Form
 
         _closeButton = new Button
         {
-            Text = "閉じる",
+            Text = UiText.Get("dialog.archive_list.close"),
             DialogResult = DialogResult.OK,
             AutoSize = true,
             MinimumSize = new Size(110, 30),
@@ -200,7 +204,7 @@ public sealed class ArchiveListDialog : Form
 
         _extractAllButton = new Button
         {
-            Text = "すべて解凍...",
+            Text = UiText.Get("dialog.archive_list.extract_all"),
             AutoSize = true,
             MinimumSize = new Size(110, 30),
             Margin = new Padding(5, 0, 0, 0),
@@ -211,7 +215,7 @@ public sealed class ArchiveListDialog : Form
 
         _extractSelectedButton = new Button
         {
-            Text = "マーク解凍...",
+            Text = UiText.Get("dialog.archive_list.extract_marked"),
             AutoSize = true,
             MinimumSize = new Size(110, 30),
             Margin = new Padding(5, 0, 0, 0),
@@ -453,7 +457,7 @@ public sealed class ArchiveListDialog : Form
             Tag = entry,
             ToolTipText = BuildEntryToolTip(entry, nameText, locationText, sizeText, modifiedText)
         };
-        item.SubItems.Add(entry.IsDirectory ? "DIR" : "FILE");
+        item.SubItems.Add(UiText.Get(entry.IsDirectory ? "dialog.archive_list.type.directory" : "dialog.archive_list.type.file"));
         item.SubItems.Add(nameText);
         item.SubItems.Add(sizeText);
         item.SubItems.Add(modifiedText);
@@ -844,11 +848,11 @@ public sealed class ArchiveListDialog : Form
         if (entryPaths.Count == 0)
         {
             System.Media.SystemSounds.Beep.Play();
-            MessageBox.Show(this, "解凍できるファイルまたはフォルダを選択するか、対象をマークしてください。", "警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UiText.Get("dialog.archive_list.select_items_to_extract"), UiText.Get("dialog.archive_list.warning"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
-        ArchiveExtractDestinationOptions? destination = SelectDestinationOptions();
+        ArchiveExtractDestinationOptions? destination = SelectDestinationOptions(UiText.Format("dialog.archive_list.selected_entries_summary", entryPaths.Count));
         if (destination == null)
         {
             return;
@@ -872,7 +876,7 @@ public sealed class ArchiveListDialog : Form
         {
             return;
         }
-        ArchiveExtractDestinationOptions? destination = SelectDestinationOptions();
+        ArchiveExtractDestinationOptions? destination = SelectDestinationOptions(UiText.Format("dialog.archive_list.all_entries_summary", _allEntries.Count));
         if (destination == null)
         {
             return;
@@ -890,10 +894,16 @@ public sealed class ArchiveListDialog : Form
         Close();
     }
 
-    private ArchiveExtractDestinationOptions? SelectDestinationOptions()
+    private ArchiveExtractDestinationOptions? SelectDestinationOptions(string targetSummary)
     {
         string archiveDisplayName = Path.GetFileNameWithoutExtension(_archivePath);
-        return ArchiveExtractDestinationDialog.Show(this, _initialExtractDirectory, archiveDisplayName);
+        return ArchiveExtractDestinationDialog.Show(
+            this,
+            _initialExtractDirectory,
+            archiveDisplayName,
+            quickAccessStore: _quickAccessStore,
+            archivePaths: new[] { _archivePath },
+            targetSummary: targetSummary);
     }
 
     private IReadOnlyList<ArchiveEntry> GetMarkedEntries()
@@ -1126,7 +1136,7 @@ public sealed class ArchiveListDialog : Form
     private void UpdateSummaryText()
     {
         string pathText = string.IsNullOrEmpty(_currentPath) ? "/" : "/" + _currentPath.TrimEnd('/');
-        _currentPathLabel.Text = $"current: {pathText}";
+        _currentPathLabel.Text = UiText.Format("dialog.archive_list.current_path", pathText);
 
         int directoryCount = _allEntries.Count(entry => entry.IsDirectory);
         int itemCount = _allEntries.Count;
@@ -1136,26 +1146,26 @@ public sealed class ArchiveListDialog : Form
         int currentDirItemCount = _listView.Items.Cast<ListViewItem>().Count(item => item.Tag is ArchiveEntry);
         
         string selectionText = _listView.SelectedItems.Count > 0
-            ? $"  current: {BuildCurrentSelectionSummary(_listView.SelectedItems[0], currentDirItemCount)}"
+            ? UiText.Format("dialog.archive_list.selection_suffix", BuildCurrentSelectionSummary(_listView.SelectedItems[0], currentDirItemCount))
             : string.Empty;
 
         _summaryLabel.Text = itemCount == 0
-            ? "items: 0 (empty archive)"
+            ? UiText.Get("dialog.archive_list.empty_summary")
             : markedCount > 0
-                ? $"items: {itemCount} (this dir: {currentDirItemCount})  marks: {markedCount}{selectionText}"
-                : $"items: {itemCount} (this dir: {currentDirItemCount}){selectionText}";
+                ? UiText.Format("dialog.archive_list.summary_with_marks", itemCount, currentDirItemCount, markedCount, selectionText)
+                : UiText.Format("dialog.archive_list.summary", itemCount, currentDirItemCount, selectionText);
     }
 
     private void UpdateActionHintText()
     {
         int markedCount = _markedEntryPaths.Count;
         string extractHint = _isReadOnly
-            ? "ReadOnly"
+            ? UiText.Get("dialog.archive_list.extract_read_only")
             : markedCount > 0
-                ? $"U: マーク/選択を解凍({markedCount})"
-                : "U: マーク/選択を解凍";
+                ? UiText.Format("dialog.archive_list.extract_hint_with_count", markedCount)
+                : UiText.Get("dialog.archive_list.extract_hint");
 
-        _actionHintLabel.Text = $"Space: マーク  {extractHint}  Enter: 入る/プレビュー";
+        _actionHintLabel.Text = UiText.Format("dialog.archive_list.action_hint_dynamic", extractHint);
     }
 
     private void UpdateExtractButtonState()
@@ -1169,15 +1179,15 @@ public sealed class ArchiveListDialog : Form
         {
             _extractSelectedButton.Enabled = false;
             _extractAllButton.Enabled = false;
-            _extractSelectedButton.Text = "マーク解凍...";
+            _extractSelectedButton.Text = UiText.Get("dialog.archive_list.extract_marked");
             return;
         }
 
         int markedCount = _markedEntryPaths.Count;
         _extractSelectedButton.Enabled = markedCount > 0;
         _extractSelectedButton.Text = markedCount > 0
-            ? $"マーク解凍... ({markedCount})"
-            : "マーク解凍...";
+            ? UiText.Format("dialog.archive_list.extract_marked_with_count", markedCount)
+            : UiText.Get("dialog.archive_list.extract_marked");
         _extractAllButton.Enabled = _listView.Items.Count > 0;
     }
 
@@ -1196,26 +1206,26 @@ public sealed class ArchiveListDialog : Form
         int separatorIndex = normalizedPath.LastIndexOf('/');
         if (separatorIndex <= 0)
         {
-            return "（root）";
+            return UiText.Get("dialog.archive_list.root_location");
         }
 
         string location = normalizedPath[..separatorIndex];
-        return string.IsNullOrWhiteSpace(location) ? "（root）" : location;
+        return string.IsNullOrWhiteSpace(location) ? UiText.Get("dialog.archive_list.root_location") : location;
     }
 
     private static string BuildEntryToolTip(ArchiveEntry entry, string nameText, string locationText, string sizeText, string modifiedText)
     {
-        string typeText = entry.IsDirectory ? "DIR" : "FILE";
+        string typeText = UiText.Get(entry.IsDirectory ? "dialog.archive_list.type.directory" : "dialog.archive_list.type.file");
         string displaySize = string.IsNullOrWhiteSpace(sizeText) ? "—" : sizeText;
         string displayModified = string.IsNullOrWhiteSpace(modifiedText) ? "—" : modifiedText;
         return string.Join(
             Environment.NewLine,
-            $"名前: {nameText}",
-            $"種別: {typeText}",
-            $"場所: {locationText}",
-            $"サイズ: {displaySize}",
-            $"更新日時: {displayModified}",
-            $"フルパス: {entry.EntryPath}");
+            UiText.Format("dialog.archive_list.tooltip.name", nameText),
+            UiText.Format("dialog.archive_list.tooltip.type", typeText),
+            UiText.Format("dialog.archive_list.tooltip.location", locationText),
+            UiText.Format("dialog.archive_list.tooltip.size", displaySize),
+            UiText.Format("dialog.archive_list.tooltip.modified", displayModified),
+            UiText.Format("dialog.archive_list.tooltip.full_path", entry.EntryPath));
     }
 
     private string BuildCurrentSelectionSummary(ListViewItem item, int itemCount)
@@ -1226,21 +1236,21 @@ public sealed class ArchiveListDialog : Form
         }
 
         string nameText = item.SubItems.Count > NameColumnIndex ? item.SubItems[NameColumnIndex].Text : entry.Name;
-        string typeText = entry.IsDirectory ? "DIR" : "FILE";
+        string typeText = UiText.Get(entry.IsDirectory ? "dialog.archive_list.type.directory" : "dialog.archive_list.type.file");
         string markText = IsMarked(item) ? "*" : "-";
-        return $"{item.Index + 1}/{itemCount} / {markText} {typeText} / {nameText}";
+        return UiText.Format("dialog.archive_list.current_selection_summary", item.Index + 1, itemCount, markText, typeText, nameText);
     }
 
     private string BuildCurrentRowHint(ListViewItem item)
     {
         if (item.Tag is not ArchiveEntry entry)
         {
-            return "current: —";
+            return UiText.Get("dialog.archive_list.no_current_item");
         }
 
         string nameText = item.SubItems.Count > NameColumnIndex ? item.SubItems[NameColumnIndex].Text : entry.Name;
-        string markText = IsMarked(item) ? "*" : "未";
-        return $"current: {markText} / {nameText}";
+        string markText = IsMarked(item) ? "*" : UiText.Get("dialog.archive_list.unmarked");
+        return UiText.Format("dialog.archive_list.current_row_hint", markText, nameText);
     }
 
     private sealed class ArchiveListItemComparer : System.Collections.IComparer

@@ -7,6 +7,11 @@ public sealed class NoOpWorkspaceStateStore : IWorkspaceStateStore
         return null;
     }
 
+    public WorkspaceStateLoadResult LoadWithStatus()
+    {
+        return WorkspaceStateLoadResult.Failed(reason: "Workspace storage is unavailable.");
+    }
+
     public void Save(WorkspaceState state)
     {
         LogService.Warn("Workspace state save bypassed. Storage is unavailable.");

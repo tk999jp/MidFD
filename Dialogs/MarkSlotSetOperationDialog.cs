@@ -49,7 +49,7 @@ public sealed class MarkSlotSetOperationDialog : Form
         _applyToCurrentTabAction = applyToCurrentTabAction;
         _preferredSlotNumber = preferredSlotNumber;
 
-        Text = "スロット演算";
+        Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.Sizable;
         MinimizeBox = false;
@@ -64,7 +64,7 @@ public sealed class MarkSlotSetOperationDialog : Form
         int gap = 10;
         int rowHeight = 27;
 
-        var slotALabel = new Label { Left = left, Top = top, Width = 70, Text = "Slot A" };
+        var slotALabel = new Label { Left = left, Top = top, Width = 70, Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.slot_a") };
         _slotAComboBox = new ComboBox
         {
             Left = slotALabel.Right + 6,
@@ -73,7 +73,7 @@ public sealed class MarkSlotSetOperationDialog : Form
             DropDownStyle = ComboBoxStyle.DropDownList
         };
 
-        var operationLabel = new Label { Left = _slotAComboBox.Right + gap, Top = top, Width = 70, Text = "演算" };
+        var operationLabel = new Label { Left = _slotAComboBox.Right + gap, Top = top, Width = 70, Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.operation") };
         _operationComboBox = new ComboBox
         {
             Left = operationLabel.Right + 6,
@@ -82,7 +82,7 @@ public sealed class MarkSlotSetOperationDialog : Form
             DropDownStyle = ComboBoxStyle.DropDownList
         };
 
-        var slotBLabel = new Label { Left = _operationComboBox.Right + gap, Top = top, Width = 70, Text = "Slot B" };
+        var slotBLabel = new Label { Left = _operationComboBox.Right + gap, Top = top, Width = 70, Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.slot_b") };
         _slotBComboBox = new ComboBox
         {
             Left = slotBLabel.Right + 6,
@@ -98,7 +98,7 @@ public sealed class MarkSlotSetOperationDialog : Form
             Top = top,
             Width = ClientSize.Width - 32,
             Height = 42,
-            Text = "演算結果はプレビューだけでは反映されません。現在タブへ反映する場合は「現在タブへ適用...」、スロットへ保存する場合は「Save-as-Slot...」を使ってください。"
+            Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.preview_hint")
         };
 
         top = _hintLabel.Bottom + 8;
@@ -125,14 +125,14 @@ public sealed class MarkSlotSetOperationDialog : Form
             BackColor = Color.Black,
             ForeColor = Color.Cyan
         };
-        _previewListView.Columns.Add("種別", 56);
-        _previewListView.Columns.Add("名前", 220);
-        _previewListView.Columns.Add("場所", 430);
-        _previewListView.Columns.Add("範囲", 90);
-        _previewListView.Columns.Add("状態", 80);
+        _previewListView.Columns.Add(MidFD.Services.UiText.Get("dialog.mark_slot_set.type"), 56);
+        _previewListView.Columns.Add(MidFD.Services.UiText.Get("dialog.mark_slot_set.name"), 220);
+        _previewListView.Columns.Add(MidFD.Services.UiText.Get("dialog.mark_slot_set.location"), 430);
+        _previewListView.Columns.Add(MidFD.Services.UiText.Get("dialog.mark_slot_set.scope"), 90);
+        _previewListView.Columns.Add(MidFD.Services.UiText.Get("dialog.mark_slot_set.status"), 80);
         _previewListView.ShowItemToolTips = true;
 
-        _targetSlotLabel = new Label { Left = left, Top = ClientSize.Height - 78, Width = 92, Text = "保存先スロット" };
+        _targetSlotLabel = new Label { Left = left, Top = ClientSize.Height - 78, Width = 110, Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.target_slot") };
         _targetSlotComboBox = new ComboBox
         {
             Left = _targetSlotLabel.Right + 6,
@@ -143,19 +143,19 @@ public sealed class MarkSlotSetOperationDialog : Form
 
         _saveButton = new Button
         {
-            Text = "Save-as-Slot...",
+            Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.save"),
             Width = 140,
             Height = 30
         };
         _applyButton = new Button
         {
-            Text = "現在タブへ適用...",
+            Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.apply"),
             Width = 140,
             Height = 30
         };
         _closeButton = new Button
         {
-            Text = "閉じる",
+            Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.close"),
             Width = 100,
             Height = 30,
             DialogResult = DialogResult.OK
@@ -199,7 +199,12 @@ public sealed class MarkSlotSetOperationDialog : Form
             .OrderBy(static summary => summary.SlotNumber)
             .Select(summary => new SlotComboItem(
                 summary.SlotNumber,
-                $"Slot {summary.SlotNumber}: {summary.DisplayName} ({summary.Count}件 / {summary.SourceScopeLabel})"))
+                MidFD.Services.UiText.Format(
+                    "dialog.mark_slot_set.slot_choice",
+                    summary.SlotNumber,
+                    summary.DisplayName,
+                    summary.Count,
+                    TranslateSourceScope(summary.SourceScopeLabel))))
             .ToList();
 
         _slotAComboBox.DataSource = new List<SlotComboItem>(items);
@@ -279,7 +284,7 @@ public sealed class MarkSlotSetOperationDialog : Form
             _previewLoadVersion++;
             _currentPreview = null;
             _previewListView.Items.Clear();
-            _summaryLabel.Text = "Slot A / Slot B / 演算を選択してください。";
+            _summaryLabel.Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.select_slots");
             UpdateButtonState();
             return;
         }
@@ -289,7 +294,7 @@ public sealed class MarkSlotSetOperationDialog : Form
             int version = ++_previewLoadVersion;
             _currentPreview = null;
             _previewListView.Items.Clear();
-            _summaryLabel.Text = "保存済みPathの状態を確認しています...";
+            _summaryLabel.Text = MidFD.Services.UiText.Get("dialog.mark_slot_set.checking_paths");
             UpdateButtonState();
             _ = RefreshPreviewAsync(slotA.SlotNumber, slotB.SlotNumber, operation.Kind, version);
             return;
@@ -311,7 +316,7 @@ public sealed class MarkSlotSetOperationDialog : Form
             if (IsDisposed || version != _previewLoadVersion) return;
             _currentPreview = null;
             _previewListView.Items.Clear();
-            _summaryLabel.Text = $"Path確認に失敗しました: {ex.Message}";
+            _summaryLabel.Text = MidFD.Services.UiText.Format("dialog.mark_slot_set.path_check_failed", ex.Message);
             UpdateButtonState();
         }
     }
@@ -326,9 +331,17 @@ public sealed class MarkSlotSetOperationDialog : Form
             var row = new ListViewItem(GetMarkItemTypeText(item));
             row.SubItems.Add(item.Name);
             row.SubItems.Add(GetDisplayLocation(item.FullPath));
-            row.SubItems.Add(item.IsInCurrentDirectory ? "現在DIR内" : "外");
-            row.SubItems.Add(item.Exists ? "存在" : "不在");
-            row.ToolTipText = $"名前: {item.Name}\n種別: {GetMarkItemTypeText(item)}\n範囲: {(item.IsInCurrentDirectory ? "現在DIR内" : "外")}\n状態: {(item.Exists ? "存在" : "不在")}\nパス: {item.FullPath}";
+            string currentScope = MidFD.Services.UiText.Get(item.IsInCurrentDirectory ? "dialog.mark_slot_set.current_dir" : "dialog.mark_slot_set.outside");
+            string existence = MidFD.Services.UiText.Get(item.Exists ? "dialog.mark_slot_set.exists" : "dialog.mark_slot_set.missing");
+            row.SubItems.Add(currentScope);
+            row.SubItems.Add(existence);
+            row.ToolTipText = MidFD.Services.UiText.Format(
+                "dialog.mark_slot_set.item_tooltip",
+                item.Name,
+                GetMarkItemTypeText(item),
+                currentScope,
+                existence,
+                item.FullPath);
             if (!item.Exists)
             {
                 row.ForeColor = Color.Yellow;
@@ -337,10 +350,17 @@ public sealed class MarkSlotSetOperationDialog : Form
         }
         _previewListView.EndUpdate();
 
-        _summaryLabel.Text =
-            $"Slot A: {_currentPreview.SlotADisplayName} ({_currentPreview.SlotACount}件) / " +
-            $"Slot B: {_currentPreview.SlotBDisplayName} ({_currentPreview.SlotBCount}件) / " +
-            $"{_currentPreview.OperationLabel} 結果: {_currentPreview.ResultCount}件 / 現在DIR内 {_currentPreview.CurrentDirectoryCount} / 外 {_currentPreview.OutsideCount} / 不在 {_currentPreview.MissingCount}";
+        _summaryLabel.Text = MidFD.Services.UiText.Format(
+            "dialog.mark_slot_set.preview_summary",
+            _currentPreview.SlotADisplayName,
+            _currentPreview.SlotACount,
+            _currentPreview.SlotBDisplayName,
+            _currentPreview.SlotBCount,
+            _currentPreview.OperationLabel,
+            _currentPreview.ResultCount,
+            _currentPreview.CurrentDirectoryCount,
+            _currentPreview.OutsideCount,
+            _currentPreview.MissingCount);
 
         UpdateButtonState();
     }
@@ -362,7 +382,7 @@ public sealed class MarkSlotSetOperationDialog : Form
 
         if (_currentPreview.ResultCount == 0)
         {
-            MessageBox.Show(this, "0件の演算結果は保存できません。", "スロット演算", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, MidFD.Services.UiText.Get("dialog.mark_slot_set.empty_save"), MidFD.Services.UiText.Get("dialog.mark_slot_set.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -411,19 +431,37 @@ public sealed class MarkSlotSetOperationDialog : Form
 
         if (item.IsDirectory.HasValue)
         {
-            return item.IsDirectory.Value ? "DIR" : item.Exists ? "FILE" : "不明";
+            return item.IsDirectory.Value
+                ? MidFD.Services.UiText.Get("dialog.mark_slot_set.directory")
+                : item.Exists
+                    ? MidFD.Services.UiText.Get("dialog.mark_slot_set.file")
+                    : MidFD.Services.UiText.Get("dialog.mark_slot_set.unknown");
         }
 
         if (Directory.Exists(fullPath))
         {
-            return "DIR";
+            return MidFD.Services.UiText.Get("dialog.mark_slot_set.directory");
         }
 
         if (File.Exists(fullPath))
         {
-            return "FILE";
+            return MidFD.Services.UiText.Get("dialog.mark_slot_set.file");
         }
 
-        return "不明";
+        return MidFD.Services.UiText.Get("dialog.mark_slot_set.unknown");
+    }
+
+    private static string TranslateSourceScope(string sourceScopeLabel)
+    {
+        string key = sourceScopeLabel switch
+        {
+            "現在タブ" => "dialog.mark_slot_set.scope_current_tab",
+            "現在カテゴリ" => "dialog.mark_slot_set.scope_current_category",
+            "全Workspace" => "dialog.mark_slot_set.scope_workspace",
+            "スロット演算" => "dialog.mark_slot_set.scope_slot_set_operation",
+            "不明 / Legacy" => "dialog.mark_slot_set.scope_unknown_legacy",
+            _ => string.Empty
+        };
+        return string.IsNullOrEmpty(key) ? sourceScopeLabel : MidFD.Services.UiText.Get(key);
     }
 }

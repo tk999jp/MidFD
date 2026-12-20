@@ -30,19 +30,27 @@ internal static class Program
 
         if (TryReadHostArguments(args, out string? pipeName, out Guid viewerId, out ImageViewerSettings settings, out bool allowQuantization, out bool allowSvgClipboard))
         {
+            InitializeProcessLocalization(settings.ResolvedUiLanguage);
             RunHosted(pipeName!, viewerId, settings, allowQuantization, allowSvgClipboard);
             return 0;
         }
 
-        ImageViewerSettings standaloneSettings = ImageViewerSettingsLoader.LoadStandalone();
-        var standalone = new ImageViewerForm(standaloneSettings);
-        string? standaloneImagePath = args.Length == 1 ? args[0] : null;
-        if (!string.IsNullOrWhiteSpace(standaloneImagePath))
-        {
-            standalone.LoadMedia(standaloneImagePath, ImageViewerMediaKind.Image);
-        }
+        InitializeProcessLocalization("ja-JP");
+        using var playbackSession = Standalone.StandalonePlaybackSessionFactory.CreateStandalone();
+        Form standalone = playbackSession.Window;
+        if (args.Length > 0)
+            standalone.Shown += (_, _) => playbackSession.OpenPaths(args);
         Application.Run(standalone);
         return 0;
+    }
+
+    private static void InitializeProcessLocalization(string? resolvedLanguage)
+    {
+        string requestedLanguage = string.IsNullOrWhiteSpace(resolvedLanguage)
+            ? "ja-JP"
+            : resolvedLanguage.Trim();
+        MidFD.Localization.AppLocalization.SetCurrent(
+            MidFD.Localization.JsonLocalizationService.CreateSetup(requestedLanguage));
     }
 
     private static int RunSusieVerification(string manifestPath)

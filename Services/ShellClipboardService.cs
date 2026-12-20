@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using MidFD.Runtime;
 
 namespace MidFD.Services
 {
@@ -393,11 +394,19 @@ namespace MidFD.Services
         }
 
         public static void SetFileDrop(IEnumerable<string> paths, bool isCut)
+            => TrySetFileDrop(paths, isCut, out _);
+
+        public static bool TrySetFileDrop(IEnumerable<string> paths, bool isCut, out string? errorMessage)
         {
+            errorMessage = null;
             try
             {
                 var validPaths = paths.Where(p => !string.IsNullOrEmpty(p) && p != ".." && (File.Exists(p) || Directory.Exists(p))).ToArray();
-                if (validPaths.Length == 0) return;
+                if (validPaths.Length == 0)
+                {
+                    errorMessage = "クリップボードに渡せる対象がありません。";
+                    return false;
+                }
 
                 var dataObject = new DataObject();
                 dataObject.SetData(DataFormats.FileDrop, true, validPaths);
@@ -409,17 +418,24 @@ namespace MidFD.Services
                     dataObject.SetData(PreferredDropEffectFormat, stream);
                     Clipboard.SetDataObject(dataObject, true);
                 }
+                return true;
             }
             catch (Exception ex)
             {
+                errorMessage = ex.Message;
                 LogService.Error("SetFileDrop failed", ex);
+                return false;
             }
         }
 
         public static bool TryGetFileDrop(out List<string> validPaths, out bool isCut)
+            => TryGetFileDrop(out validPaths, out isCut, out _);
+
+        public static bool TryGetFileDrop(out List<string> validPaths, out bool isCut, out uint sequenceNumber)
         {
             validPaths = new List<string>();
             isCut = false;
+            sequenceNumber = GetClipboardSequenceNumber();
 
             try
             {
@@ -452,6 +468,15 @@ namespace MidFD.Services
                     }
                 }
 
+                uint sequenceAfterRead = GetClipboardSequenceNumber();
+                if (sequenceAfterRead != sequenceNumber)
+                {
+                    validPaths.Clear();
+                    isCut = false;
+                    sequenceNumber = 0;
+                    return false;
+                }
+                sequenceNumber = sequenceAfterRead;
                 return true;
             }
             catch (Exception ex)
@@ -460,5 +485,66 @@ namespace MidFD.Services
                 return false;
             }
         }
+
+        internal static bool TryClearCutFileDropIfUnchanged(FileOperationClipboardTransfer expected)
+        {
+            if (!expected.IsCut || expected.SequenceNumber == 0 || expected.Paths.Count == 0)
+            {
+                return false;
+            }
+
+            uint sequenceBeforeSnapshot = GetClipboardSequenceNumber();
+            bool snapshotRead = TryGetSnapshot(out ClipboardFileDropSnapshot? currentSnapshot, out _);
+            uint sequenceAfterSnapshot = GetClipboardSequenceNumber();
+            var expectedSnapshot = new ClipboardFileDropSnapshot(expected.Paths, expected.IsCut);
+            bool expectedSnapshotWasCurrent = snapshotRead
+                && sequenceBeforeSnapshot == expected.SequenceNumber
+                && sequenceAfterSnapshot == expected.SequenceNumber
+                && IsSameCutSnapshot(currentSnapshot, expectedSnapshot);
+
+            if (!NativeOpenClipboard(IntPtr.Zero))
+            {
+                int errorCode = Marshal.GetLastWin32Error();
+                throw new ExternalException("OpenClipboard failed while clearing the completed Cut clipboard.", errorCode);
+            }
+
+            try
+            {
+                if (!expectedSnapshotWasCurrent
+                    || GetClipboardSequenceNumber() != expected.SequenceNumber)
+                {
+                    return false;
+                }
+
+                if (!NativeEmptyClipboard())
+                {
+                    int errorCode = Marshal.GetLastWin32Error();
+                    LogService.Error(
+                        "EmptyClipboard failed while clearing the completed Cut clipboard.",
+                        new ExternalException("EmptyClipboard failed.", errorCode));
+                    return false;
+                }
+                return true;
+            }
+            finally
+            {
+                NativeCloseClipboard();
+            }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern uint GetClipboardSequenceNumber();
+
+        [DllImport("user32.dll", EntryPoint = "OpenClipboard", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool NativeOpenClipboard(IntPtr hWndNewOwner);
+
+        [DllImport("user32.dll", EntryPoint = "EmptyClipboard", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool NativeEmptyClipboard();
+
+        [DllImport("user32.dll", EntryPoint = "CloseClipboard", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool NativeCloseClipboard();
     }
 }

@@ -81,6 +81,7 @@ public class InputSettings
     public string FunctionKeyProfile { get; set; } = StandardProfileValue;
     public string CommandLauncherShortcut { get; set; } = "Ctrl+Shift+P";
     public bool EnableMouseGestures { get; set; } = true;
+    public bool EnableShiftIncrementalSearch { get; set; } = false;
     public Dictionary<string, string> MouseGestureCommandMap { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     [JsonConverter(typeof(BrowserKeyOverridesConverter))]
     public Dictionary<string, List<string>> BrowserKeyCommandOverrides
@@ -962,8 +963,10 @@ public class InputSettings
             [CommandIds.BrowserQuickAccess] = new[] { "Q" },
             [CommandIds.BrowserLogdisk] = new[] { "L" },
             [CommandIds.BrowserOpenMarkSlot] = new[] { "Ctrl+M" },
+            [CommandIds.BrowserClipboardCopyZip] = new[] { "Ctrl+Shift+M" },
             [CommandIds.BrowserPathEntryOpen] = new[] { "Ctrl+L" },
             [CommandIds.AppOpenCommandLauncher] = new[] { "Ctrl+Shift+P" },
+            [CommandIds.AppOpenTransferQueue] = new[] { "Shift+T" },
             [CommandIds.BrowserTabLock] = new[] { "Ctrl+Shift+L" },
             [CommandIds.BrowserShowHelp] = new[] { "Ctrl+H" },
             [CommandIds.AppOpenSystemInformation] = new[] { "I" },

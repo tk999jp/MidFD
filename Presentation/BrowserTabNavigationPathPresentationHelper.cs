@@ -84,21 +84,61 @@ public static class BrowserTabNavigationPathPresentationHelper
     {
         string originalRoot = root;
         string originalCurrent = current;
-        int rootWidth = measure(root);
-        int currentWidth = measure(current);
+        int ellipsisWidth = measure(Ellipsis);
+        int maxRootWidth = measure(originalRoot);
+        int maxCurrentWidth = measure(originalCurrent);
         string text = omittedMiddle ? Compose([root, Ellipsis, current]) : Compose([root, current]);
-        while (!Fits(text, availableWidth, measure))
+        if (Fits(text, availableWidth, measure)) return text;
+
+        // First shrink root width via binary search while keeping full current; if still too wide, fix root at ellipsis and binary search current width.
+        string EllipsizeRoot(int width) => rootIsUnc
+            ? EndEllipsize(originalRoot, width, measure)
+            : MiddleEllipsize(originalRoot, width, measure);
+
+        int low = ellipsisWidth;
+        int high = maxRootWidth;
+        int bestRootWidth = ellipsisWidth;
+        while (low <= high)
         {
-            if (rootWidth > measure(Ellipsis)) rootWidth--;
-            else if (currentWidth > measure(Ellipsis)) currentWidth--;
-            else break;
-            root = rootIsUnc
-                ? EndEllipsize(originalRoot, rootWidth, measure)
-                : MiddleEllipsize(originalRoot, rootWidth, measure);
-            current = MiddleEllipsize(originalCurrent, currentWidth, measure);
-            text = omittedMiddle ? Compose([root, Ellipsis, current]) : Compose([root, current]);
+            int mid = low + (high - low) / 2;
+            string r = EllipsizeRoot(mid);
+            string candidate = omittedMiddle ? Compose([r, Ellipsis, originalCurrent]) : Compose([r, originalCurrent]);
+            if (Fits(candidate, availableWidth, measure))
+            {
+                bestRootWidth = mid;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
         }
-        return text;
+
+        string shrunkRoot = EllipsizeRoot(bestRootWidth);
+        string withShrunkRoot = omittedMiddle ? Compose([shrunkRoot, Ellipsis, originalCurrent]) : Compose([shrunkRoot, originalCurrent]);
+        if (Fits(withShrunkRoot, availableWidth, measure)) return withShrunkRoot;
+
+        low = ellipsisWidth;
+        high = maxCurrentWidth;
+        int bestCurrentWidth = ellipsisWidth;
+        while (low <= high)
+        {
+            int mid = low + (high - low) / 2;
+            string c = MiddleEllipsize(originalCurrent, mid, measure);
+            string candidate = omittedMiddle ? Compose([shrunkRoot, Ellipsis, c]) : Compose([shrunkRoot, c]);
+            if (Fits(candidate, availableWidth, measure))
+            {
+                bestCurrentWidth = mid;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        string shrunkCurrent = MiddleEllipsize(originalCurrent, bestCurrentWidth, measure);
+        return omittedMiddle ? Compose([shrunkRoot, Ellipsis, shrunkCurrent]) : Compose([shrunkRoot, shrunkCurrent]);
     }
 
     public static string MiddleEllipsize(string value, int availableWidth, Func<string, int> measure)
@@ -107,14 +147,26 @@ public static class BrowserTabNavigationPathPresentationHelper
         if (string.IsNullOrEmpty(value) || measure(value) <= availableWidth) return value;
         if (availableWidth <= measure(Ellipsis)) return Ellipsis;
 
-        for (int preserved = value.Length; preserved >= 2; preserved--)
+        int low = 2;
+        int high = value.Length;
+        string? best = null;
+        while (low <= high)
         {
+            int preserved = low + (high - low) / 2;
             int prefixLength = (preserved + 1) / 2;
             int suffixLength = preserved / 2;
             string candidate = value[..prefixLength] + Ellipsis + value[^suffixLength..];
-            if (measure(candidate) <= availableWidth) return candidate;
+            if (measure(candidate) <= availableWidth)
+            {
+                best = candidate;
+                low = preserved + 1;
+            }
+            else
+            {
+                high = preserved - 1;
+            }
         }
-        return Ellipsis;
+        return best ?? Ellipsis;
     }
 
     /// <summary>UNC hostは接続先の識別に必要な先頭側を優先して残す。</summary>
@@ -134,12 +186,24 @@ public static class BrowserTabNavigationPathPresentationHelper
             }
         }
 
-        for (int length = value.Length; length >= 1; length--)
+        int low = 1;
+        int high = value.Length;
+        string? best = null;
+        while (low <= high)
         {
+            int length = low + (high - low) / 2;
             string candidate = value[..length] + Ellipsis;
-            if (measure(candidate) <= availableWidth) return candidate;
+            if (measure(candidate) <= availableWidth)
+            {
+                best = candidate;
+                low = length + 1;
+            }
+            else
+            {
+                high = length - 1;
+            }
         }
-        return Ellipsis;
+        return best ?? Ellipsis;
     }
 
     private static string Compose(IEnumerable<string> segments) => string.Join(Separator, segments);

@@ -29,25 +29,25 @@ public static class CommandExecutionDialog
             Width = 500,
             Height = 230,
             FormBorderStyle = FormBorderStyle.FixedDialog,
-            Text = "eXecute",
+            Text = MidFD.Services.UiText.Get("dialog.command_execution.title"),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
             MaximizeBox = false,
             BackColor = Color.FromArgb(240, 240, 240)
         };
 
-        Label lblCommand = new Label() { Text = "コマンド:", Left = 16, Top = 16, Width = 80, Font = new Font("Meiryo UI", 9F) };
+        Label lblCommand = new Label() { Text = MidFD.Services.UiText.Get("dialog.command_execution.command"), Left = 16, Top = 16, Width = 80, Font = new Font("Meiryo UI", 9F) };
         TextBox txtCommand = new TextBox() { Left = 100, Top = 14, Width = 360, Font = new Font("Consolas", 10F), Text = defaultCommand };
 
-        Label lblArguments = new Label() { Text = "引数:", Left = 16, Top = 56, Width = 80, Font = new Font("Meiryo UI", 9F) };
+        Label lblArguments = new Label() { Text = MidFD.Services.UiText.Get("dialog.command_execution.arguments"), Left = 16, Top = 56, Width = 80, Font = new Font("Meiryo UI", 9F) };
         TextBox txtArguments = new TextBox() { Left = 100, Top = 54, Width = 360, Font = new Font("Consolas", 10F), Text = defaultArguments };
 
-        Label lblWorkingDirectory = new Label() { Text = "作業フォルダ:", Left = 16, Top = 96, Width = 80, Font = new Font("Meiryo UI", 9F) };
+        Label lblWorkingDirectory = new Label() { Text = MidFD.Services.UiText.Get("dialog.command_execution.working_directory"), Left = 16, Top = 96, Width = 80, Font = new Font("Meiryo UI", 9F) };
         TextBox txtWorkingDirectory = new TextBox() { Left = 100, Top = 94, Width = 360, Font = new Font("Consolas", 10F), Text = defaultWorkingDirectory };
 
         Button btnOk = new Button()
         {
-            Text = "OK(O)",
+            Text = MidFD.Services.UiText.Get("dialog.command_execution.ok"),
             Left = 260,
             Width = 90,
             Top = 140,
@@ -57,7 +57,7 @@ public static class CommandExecutionDialog
 
         Button btnCancel = new Button()
         {
-            Text = "キャンセル(C)",
+            Text = MidFD.Services.UiText.Get("dialog.command_execution.cancel"),
             Left = 360,
             Width = 100,
             Top = 140,

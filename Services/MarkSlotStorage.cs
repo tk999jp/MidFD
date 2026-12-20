@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using MidFD.Configuration.Storage;
 using MidFD.Models;
 
 namespace MidFD.Services;
@@ -11,6 +12,8 @@ namespace MidFD.Services;
 public static class MarkSlotStorage
 {
     private static readonly string MarkSlotFilePath;
+    private static readonly string DatabasePath;
+    internal const string UserDataId = "mark_slots";
     internal const int MaxImportBytes = 16 * 1024 * 1024;
     internal const int MaxStoreBytes = 64 * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -24,9 +27,29 @@ public static class MarkSlotStorage
     {
         string exeDir = AppDomain.CurrentDomain.BaseDirectory;
         MarkSlotFilePath = Path.Combine(exeDir, "markslots.json");
+        DatabasePath = UserDataSqliteStore.GetSharedDatabasePath(AppContext.BaseDirectory);
     }
 
-    public static MarkSlotStore Load(int slotCount) => Load(slotCount, MarkSlotFilePath);
+    public static MarkSlotStore Load(int slotCount)
+    {
+        UserDataSqliteStore.LegacyImportResult import = ImportLegacyToDatabase(DatabasePath, MarkSlotFilePath, slotCount);
+        if (!UserDataSqliteStore.TryLoad(DatabasePath, UserDataId, json => DeserializeStored(json, slotCount),
+                out bool found, out MarkSlotStore? store, out _, out string? error))
+        {
+            LogService.Error($"Failed to load MarkSlots from '{DatabasePath}'. {error}");
+            if (UserDataSqliteStore.TryHasEntry(DatabasePath, UserDataId, out bool rowExists, out _) && rowExists)
+            {
+                MarkSlotStore failed = MarkSlotStore.CreateDefault(slotCount);
+                failed.LoadFailed = true;
+                return failed;
+            }
+            return LoadLegacyAsReadOnlyFallback(slotCount);
+        }
+        if (found) return store!;
+        if (import.State == UserDataSqliteStore.LegacyImportState.Failed)
+            return LoadLegacyAsReadOnlyFallback(slotCount);
+        return MarkSlotStore.CreateDefault(slotCount);
+    }
 
     internal static MarkSlotStore Load(int slotCount, string filePath)
     {
@@ -50,7 +73,52 @@ public static class MarkSlotStorage
         }
     }
 
-    public static bool Save(MarkSlotStore store, int slotCount) => Save(store, slotCount, MarkSlotFilePath);
+    public static bool Save(MarkSlotStore store, int slotCount)
+        => SaveToDatabase(store, slotCount, DatabasePath);
+
+    internal static bool SaveToDatabase(MarkSlotStore store, int slotCount, string databasePath)
+    {
+        try
+        {
+            if (store.LoadFailed) throw new InvalidDataException("読込に失敗したMarkSlot状態の自動上書きを拒否しました。");
+            string payload = SerializeValidatedStore(Sanitize(store, slotCount));
+            return UserDataSqliteStore.TrySavePayload(databasePath, UserDataId, payload, out _);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error($"Failed to save MarkSlots to '{databasePath}'.", ex);
+            return false;
+        }
+    }
+
+    internal static string GetLegacyFilePath() => MarkSlotFilePath;
+
+    internal static UserDataSqliteStore.LegacyImportResult ImportLegacyToDatabase(
+        string databasePath, string legacyPath, int slotCount)
+        => UserDataSqliteStore.ImportLegacy(databasePath, UserDataId, legacyPath, JsonOptions,
+            bytes => DeserializeLegacy(bytes, slotCount), json => DeserializeStored(json, slotCount),
+            serializeNormalizedPayload: SerializeValidatedStore);
+
+    private static MarkSlotStore? DeserializeLegacy(byte[] bytes, int slotCount)
+    {
+        MarkSlotStore? document = DeserializeDocument<MarkSlotStore>(bytes);
+        if (document?.Slots == null) throw new JsonException("MarkSlot store payload is empty or invalid.");
+        return Sanitize(document, slotCount);
+    }
+
+    private static MarkSlotStore? DeserializeStored(string json, int slotCount)
+    {
+        MarkSlotStore? document = JsonSerializer.Deserialize<MarkSlotStore>(json, JsonOptions);
+        if (document?.Slots == null) throw new JsonException("MarkSlot database payload is empty or invalid.");
+        return Sanitize(document, slotCount);
+    }
+
+    private static MarkSlotStore LoadLegacyAsReadOnlyFallback(int slotCount)
+    {
+        MarkSlotStore fallback = Load(slotCount, MarkSlotFilePath);
+        fallback.LoadFailed = true;
+        return fallback;
+    }
 
     internal static bool Save(MarkSlotStore store, int slotCount, string filePath)
     {
@@ -384,6 +452,18 @@ public static class MarkSlotStorage
             stream.Position = 0;
             ValidateJsonStream(stream);
         });
+    }
+
+    private static string SerializeValidatedStore(MarkSlotStore store)
+    {
+        using var stream = new MemoryStream();
+        using (var bounded = new BoundedWriteStream(stream, MaxStoreBytes))
+            JsonSerializer.Serialize(bounded, store, JsonOptions);
+
+        int length = checked((int)stream.Length);
+        ReadOnlySpan<byte> payload = stream.GetBuffer().AsSpan(0, length);
+        ValidateJson(payload);
+        return Encoding.UTF8.GetString(payload);
     }
 
     // Keep only an incomplete token instead of rereading the full serialized file.

@@ -111,7 +111,10 @@ public static class SettingsManager
         {
             SettingsSqliteStore.SettingsLoadResult loadResult = SettingsStore.Load();
             _recoveryState = CreateRecoveryState(loadResult);
-            _payloadProtectionState = loadResult.PrimaryPayloadProtected
+            bool protectPrimary = loadResult.PrimaryPayloadProtected
+                || loadResult.RecoveredFromBackup
+                || (!loadResult.CanWritePrimary && loadResult.Metadata.LoadKind != SettingsLoadKind.TrueFirstLaunch);
+            _payloadProtectionState = protectPrimary
                 ? new PayloadProtectionState(
                     loadResult.ProtectedPrimaryPayloadVersion ?? loadResult.PayloadVersion,
                     loadResult.RecoveredFromBackup,
@@ -127,14 +130,16 @@ public static class SettingsManager
             {
                 Save(loadedSettings);
             }
-            ApplyVideoToolDirectoryMigration(loadedSettings);
             return loadedSettings;
         }
         catch (Exception ex)
         {
             _recoveryState = new SettingsRecoveryState(
-                "設定データを読み込めなかったため、既定値で起動しました。設定を保存すると新しい設定DBが作成されます。");
-            _payloadProtectionState = null;
+                "設定データを読み込めなかったため、既定値で起動しました。原本保護のため自動保存を抑止しています。");
+            _payloadProtectionState = new PayloadProtectionState(
+                PayloadVersion: null,
+                RecoveredFromBackup: false,
+                Notified: false);
             LogService.Error("Failed to load settings.", ex);
             // 設定ファイルが壊れていても起動不能にしないため、デフォルトを返す
             metadata = new SettingsLoadMetadata();
@@ -144,14 +149,22 @@ public static class SettingsManager
 
     internal static SettingsRecoveryState? CreateRecoveryState(SettingsSqliteStore.SettingsLoadResult loadResult)
     {
-        if (loadResult.PrimaryPayloadProtected)
+        if (loadResult.PrimaryPayloadProtected && loadResult.ProtectedPrimaryPayloadVersion != null)
         {
-            string detected = loadResult.ProtectedPrimaryPayloadVersion?.ToString() ?? "不明";
+            string detected = loadResult.ProtectedPrimaryPayloadVersion.Value.ToString();
             string backup = loadResult.RecoveredFromBackup ? "対応するbackupから復旧しました。" : "対応するbackupは見つかりませんでした。";
             return new SettingsRecoveryState(
                 $"未対応の設定形式(PayloadVersion={detected}、対応={SettingsSqliteStore.CurrentPayloadVersion})を検出しました。{backup}自動保存を抑止し、明示保存時に現行形式への置換を確認します。",
                 loadResult.RecoveredFromBackup,
-                true);
+                true,
+                "settings.recovery.unsupportedPayload",
+                [
+                    detected,
+                    SettingsSqliteStore.CurrentPayloadVersion,
+                    loadResult.RecoveredFromBackup
+                        ? "対応するbackupから復旧しました。"
+                        : "対応するbackupは見つかりませんでした。"
+                ]);
         }
         if (loadResult.Metadata.LoadKind == SettingsLoadKind.TrueFirstLaunch)
         {
@@ -159,7 +172,10 @@ public static class SettingsManager
         }
         if (loadResult.RecoveredFromBackup)
         {
-            return new SettingsRecoveryState("設定データが破損していたため、バックアップから復旧して起動しました。", true);
+            return new SettingsRecoveryState(
+                "設定データが破損していたため、バックアップから復旧して起動しました。",
+                true,
+                UiMessageKey: "settings.recovery.backupRestored");
         }
         if (loadResult.CanWritePrimary) return null;
         string message = loadResult.Status switch
@@ -169,7 +185,7 @@ public static class SettingsManager
             SettingsSqliteStore.SettingsLoadStatus.IoFailure => "設定データを読み込めなかったため、既定値で起動しました。設定を保存すると新しい設定DBが作成されます。",
             _ => "設定データを読み込めなかったため、既定値で起動しました。設定を保存すると新しい設定DBが作成されます。"
         };
-        return new SettingsRecoveryState(message);
+        return new SettingsRecoveryState(message, UiMessageKey: "settings.recovery.fallbackDefaults");
     }
 
     public static void Save(AppSettings settings)
@@ -230,14 +246,18 @@ public static class SettingsManager
         try
         {
             AppSettings persistableSettings = BuildPersistableSettings(settings);
-            SettingsSqliteStore.SettingsSaveResult result = SettingsStore.TrySave(persistableSettings, new SettingsLoadMetadata
-            {
-                IsProfileExplicit = true,
-                IsMouseGesturesExplicit = true
-            });
+            SettingsSqliteStore.SettingsSaveResult result = SettingsStore.TrySave(
+                persistableSettings,
+                new SettingsLoadMetadata
+                {
+                    IsProfileExplicit = true,
+                    IsMouseGesturesExplicit = true
+                },
+                allowProtectedReplacement);
             if (result.PrimarySaved && _payloadProtectionState != null)
             {
                 _payloadProtectionState = null;
+                _recoveryState = null;
             }
             return result;
         }
@@ -250,6 +270,19 @@ public static class SettingsManager
                 "設定を保存できませんでした。",
                 ex.Message);
         }
+    }
+
+    internal static SettingsSqliteStore.SettingsSaveResult TrySaveToStore(
+        SettingsSqliteStore store,
+        AppSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        AppSettings persistableSettings = BuildPersistableSettings(settings);
+        return store.TrySave(persistableSettings, new SettingsLoadMetadata
+        {
+            IsProfileExplicit = true,
+            IsMouseGesturesExplicit = true
+        });
     }
 
     private static AppSettings BuildPersistableSettings(AppSettings settings)
@@ -317,34 +350,6 @@ public static class SettingsManager
 
         settings.Preview.VideoStillInitialSecondsMigratedToZero = true;
         return shouldMigrate;
-    }
-
-    private static void ApplyVideoToolDirectoryMigration(AppSettings settings)
-    {
-        settings.Preview ??= new PreviewSettings();
-        if (string.IsNullOrEmpty(settings.Preview.VideoToolDirectory) && !string.IsNullOrEmpty(settings.Preview.VideoStillPreviewFfmpegPath))
-        {
-            string oldPath = settings.Preview.VideoStillPreviewFfmpegPath;
-            if (File.Exists(oldPath))
-            {
-                string? parentDir = Path.GetDirectoryName(oldPath);
-                if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
-                {
-                    settings.Preview.VideoToolDirectory = parentDir;
-                }
-                else
-                {
-                    settings.Preview.VideoToolDirectory = oldPath;
-                }
-            }
-            else
-            {
-                settings.Preview.VideoToolDirectory = oldPath;
-            }
-
-            // メモリ上でのみ移行し、旧設定値をクリアして不要な二重保存を防ぐ
-            settings.Preview.VideoStillPreviewFfmpegPath = null;
-        }
     }
 
     private static bool ApplyLoggingDefaultOffMigration(AppSettings settings)
@@ -762,4 +767,9 @@ public static class SettingsManager
 
 }
 
-internal sealed record SettingsRecoveryState(string UserMessage, bool IsBackupRecovery = false, bool IsPayloadProtection = false);
+internal sealed record SettingsRecoveryState(
+    string UserMessage,
+    bool IsBackupRecovery = false,
+    bool IsPayloadProtection = false,
+    string? UiMessageKey = null,
+    object?[]? UiMessageArguments = null);

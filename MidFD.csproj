@@ -11,7 +11,9 @@
     <FileVersion>0.0.0.0</FileVersion>
     <InformationalVersion>dev</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
-    <MidPlayerIncludeLibVlc Condition="'$(MidPlayerIncludeLibVlc)' == ''">false</MidPlayerIncludeLibVlc>
+    <MidPlayerIncludeFull Condition="'$(MidPlayerIncludeFull)' == ''">false</MidPlayerIncludeFull>
+    <!-- MidPlayer.Playback also references Lite; resolve these shared ProjectReferences serially. -->
+    <BuildInParallel>false</BuildInParallel>
   </PropertyGroup>
 
   <ItemGroup>
@@ -22,6 +24,7 @@
 
   <ItemGroup>
     <Content Include="third_party\ripgrep\win-x64\rg.exe" TargetPath="rg.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Localization\Lang\*.json" TargetPath="Lang\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="third_party\ripgrep\LICENSE-MIT;third_party\ripgrep\UNLICENSE;third_party\ripgrep\COPYING;third_party\ripgrep\manifest.json" TargetPath="licenses\ripgrep\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\appicon\MidFD.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <ProjectReference Include="src\MidFD.FileOperationHelper\MidFD.FileOperationHelper.csproj" ReferenceOutputAssembly="false" BuildReference="true" PrivateAssets="all" />
@@ -30,8 +33,13 @@
       <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
       <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
     </ProjectReference>
+    <ProjectReference Include="src\MidPlayer\MidPlayer.Playback.csproj">
+      <Aliases>MidPlayerPlayback</Aliases>
+      <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
+      <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
+    </ProjectReference>
     <ProjectReference Include="src\MidPlayer\MidPlayer.Full.csproj"
-                      Condition="'$(MidPlayerIncludeLibVlc)' == 'true'">
+                      Condition="'$(MidPlayerIncludeFull)' == 'true'">
       <Aliases>MidPlayerFull</Aliases>
       <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
       <SetTargetFramework>TargetFramework=net10.0-windows</SetTargetFramework>
@@ -40,12 +48,13 @@
 
   <ItemGroup>
     <Compile Remove="Services\ImageViewerProcessClient.cs" />
+    <Compile Remove="Localization\**\*.cs" />
     <Compile Remove="artifacts\**\*;scratch\**\*;tests\**\*;src\**\*" />
     <Compile Include="src\MidPlayer\ImageViewerSettings.cs" Link="ImageViewer\ImageViewerSettings.cs" />
     <Compile Include="src\MidPlayer\ViewerIpcMessage.cs" Link="ViewerIpc\ViewerIpcMessage.cs" />
     <EmbeddedResource Remove="artifacts\**\*;scratch\**\*;tests\**\*;src\**\*" />
     <Content Remove="artifacts\**\*;scratch\**\*;tests\**\*;src\**\*" />
-    <None Remove="artifacts\**\*;scratch\**\*;tests\**\*;src\**\*" />
+    <None Remove="artifacts\**\*;scratch\**\*;tests\**\*;src\**\*;Localization\Lang\*.json" />
   </ItemGroup>
 
   <Target Name="CopyFileOperationHelperOutput" AfterTargets="Build">

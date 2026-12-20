@@ -21,6 +21,12 @@ public sealed class CommandExecutionContext
     public int? ContextTabIndex { get; init; }
     public Guid? ContextBrowserTabId { get; init; }
     public Guid? RuntimeTargetId { get; init; }
+    public Guid? TransferQueueTaskId { get; init; }
+    public int? TransferQueueAttempt { get; init; }
+    public bool TransferQueueStopRequiresDecision { get; init; }
+    public TransferQueueInitialSection? TransferQueueInitialSection { get; init; }
+    public bool OpenTransferHistoryDetails { get; init; }
+    internal TransferQueueDraftCommandContext? TransferQueueDraft { get; init; }
     public string? FileExtension { get; init; }
     public SevenZipHashAlgorithm? HashAlgorithm { get; init; }
     public HashResultCopyContext? HashResultCopy { get; init; }
@@ -40,6 +46,7 @@ public sealed class CommandExecutionContext
     public SettingsTransferCommandContext? SettingsTransfer { get; init; }
     public ExternalToolLaunchCommandContext? ExternalToolLaunch { get; init; }
     public BrowserCommandExecutionCommandContext? BrowserCommandExecution { get; init; }
+    public BrowserPlaylistAddCommandContext? BrowserPlaylistAdd { get; init; }
     public BrowserViewCommandContext? BrowserView { get; init; }
     public BrowserDragOutCommandContext? BrowserDragOut { get; init; }
     public HeaderCopyCommandContext? HeaderCopy { get; init; }
@@ -66,6 +73,7 @@ public sealed class CommandExecutionContext
     public BrowserExternalDropImportCommandContext? BrowserExternalDropImport { get; init; }
     public ImageViewerCommandContext? ImageViewerCommand { get; init; }
     public BrowserCursorNavigationCommandContext? BrowserCursorNavigation { get; init; }
+    internal BrowserIncrementalSearchCommandContext? BrowserIncrementalSearch { get; init; }
     public UnifiedSearchSessionCommandContext? UnifiedSearchSession { get; init; }
     public UnifiedSearchResumeCommandContext? UnifiedSearchResume { get; init; }
     public UnifiedSearchResultsFilterCommandContext? UnifiedSearchResultsFilter { get; init; }
@@ -77,6 +85,7 @@ public sealed class CommandExecutionContext
     public BrowserBulkMarkCommandContext? BrowserBulkMark { get; init; }
     public BrowserQuickAccessEntryCommandContext? BrowserQuickAccessEntry { get; init; }
     public BrowserQuickAccessDraftCommandContext? BrowserQuickAccessDraft { get; init; }
+    public ShellContextInvocationCommandContext? ShellContextInvocation { get; init; }
     public TextViewerSearchCommandContext? TextViewerSearch { get; init; }
     public TextViewerExternalEditorCommandContext? TextViewerExternalEditor { get; init; }
     public TextViewerNavigationCommandContext? TextViewerNavigation { get; init; }
@@ -93,12 +102,72 @@ public sealed class CommandExecutionContext
     public bool PermanentDelete { get; init; }
 }
 
+public enum TransferQueueInitialSection
+{
+    Registered,
+    Running,
+    History
+}
+
+internal sealed record TransferQueueDraftCommandContext(
+    Guid? TaskId = null,
+    IReadOnlyList<Guid>? TaskIds = null,
+    IReadOnlyList<TransferQueueDraftExecutionInput>? DraftExecutionInputs = null,
+    IReadOnlyList<string>? Paths = null,
+    bool CreateNewDraft = false,
+    FileOperationCommandKind? Kind = null,
+    string? DestinationDirectory = null,
+    int OrderOffset = 0,
+    int? DraftGeneration = null,
+    IReadOnlyDictionary<Guid, int>? DraftGenerations = null,
+    TransferRegistrationReturnTarget ReturnTarget = TransferRegistrationReturnTarget.Browser,
+    IReadOnlyDictionary<Guid, int>? StoppedAttempts = null,
+    TransferRegistrationInputSession? RegistrationInput = null);
+
+internal sealed record TransferRegistrationInputSession(
+    Guid SessionId,
+    Guid? TaskId,
+    int? DraftGeneration,
+    FileOperationCommandKind Kind,
+    IReadOnlyList<TransferQueueDraftTarget> Targets,
+    string DestinationDirectory,
+    bool DestinationNeedsCreate,
+    bool RecordDragCopyUndo,
+    TransferRegistrationReturnTarget ReturnTarget);
+
+internal sealed record TransferQueueDraftExecutionInput(
+    Guid TaskId,
+    int? DraftGeneration,
+    string DestinationDirectory);
+
+internal enum TransferRegistrationReturnTarget
+{
+    Browser,
+    TransferQueueManager
+}
+
+internal enum TransferRegistrationIntent
+{
+    Explicit,
+    PendingCopyMove
+}
+
 public enum TextViewerCopyOrigin
 {
     Unspecified,
     EmbeddedViewer,
     ArchivePreview
 }
+
+public sealed record ShellContextInvocationCommandContext(
+    Guid SessionId,
+    int CommandOffset,
+    Guid CapturedTabId,
+    string CapturedCategoryId,
+    string CapturedPath,
+    long CapturedNavigationGeneration,
+    bool IsBlankTarget,
+    SelectionResult SelectionSnapshot);
 
 public sealed record TextViewerSearchCommandContext(
     string TextSnapshot,
@@ -161,6 +230,10 @@ public sealed record UnifiedSearchResultActivationCommandContext(
 public sealed record ExternalToolLaunchCommandContext(
     ExternalToolCommandDefinition Definition,
     ExternalToolExecutionContext ExecutionContext);
+
+public sealed record BrowserPlaylistAddCommandContext(
+    SelectionResult Selection,
+    bool IncludeSubfolders);
 
 internal enum ArchiveListNavigationAction
 {
@@ -271,7 +344,10 @@ public enum SettingsInitialPage
     Operation = 2,
     InputAssignment = 3,
     External = 4,
-    StartupAndLog = 5
+    StartupAndLog = 5,
+    MediaPlayback = 6,
+    MediaPlaybackMidi = 7,
+    Language = 8
 }
 
 public enum SettingsTransferAction
@@ -307,7 +383,14 @@ public sealed record HeaderCopyCommandContext(string? CurrentItemPath, string? C
 public sealed record FileOperationCommandContext(
     string? DestinationDirectory = null,
     Action? CompletionCallback = null,
-    bool RecordDragCopyUndo = false);
+    bool RecordDragCopyUndo = false,
+    FileOperationCommandOrigin Origin = FileOperationCommandOrigin.Ordinary);
+
+public enum FileOperationCommandOrigin
+{
+    Ordinary,
+    ExternalFileDrop
+}
 
 public enum BrowserExternalDropImportKind
 {
@@ -334,6 +417,19 @@ public sealed record ImageViewerCommandContext(
     double? VideoPlaybackRate = null);
 
 public sealed record BrowserCursorNavigationCommandContext(int TargetGlobalIndex);
+
+internal enum BrowserIncrementalSearchAction
+{
+    AppendCharacter,
+    Backspace,
+    Cancel
+}
+
+internal sealed record BrowserIncrementalSearchCommandContext(
+    BrowserIncrementalSearchMode Mode,
+    BrowserIncrementalSearchAction Action,
+    char Character = '\0',
+    long InputTick = 0);
 
 public sealed record BrowserMarkToggleCommandContext(
     bool MoveNext,

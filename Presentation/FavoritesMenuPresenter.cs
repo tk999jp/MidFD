@@ -105,14 +105,14 @@ public static class FavoritesMenuPresenter
 
     private static ToolStripMenuItem CreateAddCurrentLocationFavoriteMenuItem(Action addCurrentLocation)
     {
-        var item = new ToolStripMenuItem("現在地をお気に入りに追加") { Tag = "FavoriteActionItem" };
+        var item = new ToolStripMenuItem(UiText.Get("menu.favorites.addCurrentLocation")) { Tag = "FavoriteActionItem" };
         item.Click += (_, _) => addCurrentLocation();
         return item;
     }
 
     private static ToolStripMenuItem CreateOpenQuickAccessMenuItem(Action openQuickAccess)
     {
-        var item = new ToolStripMenuItem("QuickAccessを開く/編集...") { Tag = "FavoriteActionItem" };
+        var item = new ToolStripMenuItem(UiText.Get("menu.favorites.openQuickAccess")) { Tag = "FavoriteActionItem" };
         item.Click += (_, _) => openQuickAccess();
         return item;
     }

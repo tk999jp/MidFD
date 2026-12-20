@@ -151,7 +151,8 @@ internal sealed class BrowserRefreshApplicationCoordinator
         bool isDisposed,
         bool isApplying)
     {
-        if (!isPassiveRefresh || isExitPending || isDisposed || isApplying || string.IsNullOrWhiteSpace(currentPath))
+        if (!isPassiveRefresh || isExitPending || isDisposed || isApplying || string.IsNullOrWhiteSpace(currentPath) ||
+            NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out _))
         {
             return null;
         }
@@ -291,7 +292,9 @@ internal sealed class BrowserRefreshApplicationCoordinator
             return BrowserWatcherPlan.Keep;
         }
 
-        if (string.IsNullOrWhiteSpace(currentPath) || !Directory.Exists(currentPath))
+        if (string.IsNullOrWhiteSpace(currentPath) ||
+            NetworkPathResolutionPolicy.TryGetUncServerRoot(currentPath, out _) ||
+            !Directory.Exists(currentPath))
         {
             return BrowserWatcherPlan.Disable;
         }

@@ -32,7 +32,7 @@ public sealed class RenameEntryDialog : Form
         _firstSourcePath = sourcePaths.First();
         _firstSourceName = Path.GetFileName(_firstSourcePath);
 
-        Text = "Rename";
+        Text = UiText.Get("dialog.rename_entry.title");
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -47,7 +47,7 @@ public sealed class RenameEntryDialog : Form
             Top = 16,
             Width = 452,
             Height = 42,
-            Text = $"{sourcePaths.Count} 件の対象が選択されています。\r\n先頭項目: {_firstSourceName}"
+            Text = UiText.Format("dialog.rename_entry.target_summary", sourcePaths.Count, _firstSourceName)
         };
 
         var singleNameLabel = new Label
@@ -55,7 +55,7 @@ public sealed class RenameEntryDialog : Form
             Left = 16,
             Top = 64,
             Width = 120,
-            Text = "先頭項目の新しい名前"
+            Text = UiText.Get("dialog.rename_entry.first_new_name")
         };
 
         _singleNameTextBox = new TextBox
@@ -73,7 +73,7 @@ public sealed class RenameEntryDialog : Form
             Top = 96,
             Width = 452,
             Height = 70,
-            Text = "モード"
+            Text = UiText.Get("dialog.rename_entry.mode")
         };
 
         _singleStepRadioButton = new RadioButton
@@ -81,7 +81,7 @@ public sealed class RenameEntryDialog : Form
             Left = 16,
             Top = 28,
             Width = 180,
-            Text = "1ファイルずつ名前を変更",
+            Text = UiText.Get("dialog.rename_entry.single_mode"),
             Checked = true,
             TabIndex = 1
         };
@@ -90,7 +90,7 @@ public sealed class RenameEntryDialog : Form
             Left = 220,
             Top = 28,
             Width = 120,
-            Text = "一括置換",
+            Text = UiText.Get("dialog.rename_entry.bulk_mode"),
             TabIndex = 2
         };
 
@@ -112,7 +112,7 @@ public sealed class RenameEntryDialog : Form
             Top = 204,
             Width = 80,
             Height = 28,
-            Text = "OK",
+            Text = UiText.Get("dialog.rename_entry.ok"),
             DialogResult = DialogResult.OK,
             TabIndex = 3
         };
@@ -123,7 +123,7 @@ public sealed class RenameEntryDialog : Form
             Top = 204,
             Width = 80,
             Height = 28,
-            Text = "Cancel",
+            Text = UiText.Get("dialog.rename_entry.cancel"),
             DialogResult = DialogResult.Cancel,
             TabIndex = 4
         };
@@ -184,11 +184,11 @@ public sealed class RenameEntryDialog : Form
 
         if (singleStep)
         {
-            _hintLabel.Text = "先頭項目から順に、小さな入力ダイアログで 1 件ずつ確認しながら変更します。";
+            _hintLabel.Text = UiText.Get("dialog.rename_entry.single_hint");
         }
         else
         {
-            _hintLabel.Text = "次の画面でテンプレートと連番を指定し、preview を確認してから一括置換します。";
+            _hintLabel.Text = UiText.Get("dialog.rename_entry.bulk_hint");
         }
     }
 
@@ -207,7 +207,20 @@ public sealed class RenameEntryDialog : Form
             var previewItem = RenamePreviewService.BuildSingleItemPreview(_firstSourcePath, singleStepName);
             if (previewItem.HasError)
             {
-                MessageBox.Show($"先頭項目をリネームできません: {previewItem.Status}", "Rename", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string status = previewItem.Status switch
+                {
+                    "空文字" => UiText.Get("dialog.rename_preview.status_empty_name"),
+                    "予約名" => UiText.Get("dialog.rename_preview.status_reserved_name"),
+                    "禁止文字" => UiText.Get("dialog.rename_preview.status_invalid_chars"),
+                    "親ディレクトリ不明" => UiText.Get("dialog.rename_preview.status_parent_unknown"),
+                    "対象不明" => UiText.Get("dialog.rename_preview.status_target_unknown"),
+                    _ => previewItem.Status
+                };
+                MessageBox.Show(
+                    UiText.Format("dialog.rename_entry.validation_error", status),
+                    UiText.Get("dialog.rename_entry.title"),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
                 e.Cancel = true;
                 return;
             }

@@ -7,6 +7,7 @@ namespace MidFD.Configuration.Storage;
 public static class InstalledSettingsMigrationService
 {
     public const string MarkerFileName = "installed-profile-migration.json";
+    internal const string UserDataId = "installed_settings_migration_marker";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -20,25 +21,34 @@ public static class InstalledSettingsMigrationService
         string sourceDbPath = Path.GetFullPath(portablePaths.SettingsDbPath);
         string targetDbPath = Path.GetFullPath(installedPaths.SettingsDbPath);
         string markerPath = Path.Combine(Path.GetDirectoryName(targetDbPath) ?? installedPaths.ProfileRoot, MarkerFileName);
+        string userDataDbPath = UserDataSqliteStore.GetProfileDatabasePath(targetDbPath);
 
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(targetDbPath) ?? installedPaths.ProfileRoot);
             Directory.CreateDirectory(installedPaths.BackupDirectory);
 
+            UserDataSqliteStore.LegacyImportResult import = ImportLegacyMarker(userDataDbPath, markerPath);
+            if (import.State == UserDataSqliteStore.LegacyImportState.Failed)
+                return new InstalledSettingsMigrationResult(sourceDbPath, targetDbPath, markerPath, "failed",
+                    $"Existing migration marker was not imported: {import.Error}");
+
+            if (!TryLoadMarker(userDataDbPath, out bool hasMarker, out _, out string? loadError))
+                return new InstalledSettingsMigrationResult(sourceDbPath, targetDbPath, markerPath, "failed", loadError ?? "Migration marker database could not be read.");
+
             if (File.Exists(targetDbPath))
             {
-                if (File.Exists(markerPath))
+                if (hasMarker)
                 {
                     return new InstalledSettingsMigrationResult(sourceDbPath, targetDbPath, markerPath, "already_exists", "Installed settings migration marker already exists.");
                 }
 
-                return WriteMarker(markerPath, sourceDbPath, targetDbPath, "skipped", "Installed settings DB already exists.");
+                return WriteMarker(markerPath, sourceDbPath, targetDbPath, "skipped", "Installed settings DB already exists.", userDataDbPath);
             }
 
             if (!File.Exists(sourceDbPath))
             {
-                return WriteMarker(markerPath, sourceDbPath, targetDbPath, "skipped", "Portable settings DB does not exist.");
+                return WriteMarker(markerPath, sourceDbPath, targetDbPath, "skipped", "Portable settings DB does not exist.", userDataDbPath);
             }
 
             using var source = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -56,14 +66,14 @@ public static class InstalledSettingsMigrationService
             target.Open();
             source.BackupDatabase(target);
 
-            return WriteMarker(markerPath, sourceDbPath, targetDbPath, "copied", "Portable settings DB copied to Installed profile.");
+            return WriteMarker(markerPath, sourceDbPath, targetDbPath, "copied", "Portable settings DB copied to Installed profile.", userDataDbPath);
         }
         catch (Exception ex)
         {
             LogService.Warn($"Installed profile settings migration failed. Source={sourceDbPath} Target={targetDbPath} Error={ex.Message}");
             try
             {
-                return WriteMarker(markerPath, sourceDbPath, targetDbPath, "failed", ex.Message);
+                return WriteMarker(markerPath, sourceDbPath, targetDbPath, "failed", ex.Message, userDataDbPath);
             }
             catch
             {
@@ -77,10 +87,9 @@ public static class InstalledSettingsMigrationService
         string sourceDbPath,
         string targetDbPath,
         string result,
-        string message)
+        string message,
+        string userDataDbPath)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(markerPath) ?? string.Empty);
-
         var marker = new InstalledSettingsMigrationMarker(
             SourceProfile: "portable",
             TargetProfile: "installed",
@@ -91,9 +100,32 @@ public static class InstalledSettingsMigrationService
             Message: message,
             Rollback: "Portable source DB is not moved or deleted; remove Installed profile DB to return to a fresh Installed profile.");
 
-        File.WriteAllText(markerPath, JsonSerializer.Serialize(marker, JsonOptions));
+        if (!UserDataSqliteStore.TrySave(userDataDbPath, UserDataId, marker, JsonOptions, out string? error))
+            throw new IOException($"Installed settings migration marker could not be saved: {error}");
         return new InstalledSettingsMigrationResult(sourceDbPath, targetDbPath, markerPath, result, message);
     }
+
+    internal static UserDataSqliteStore.LegacyImportResult ImportLegacyMarker(string databasePath, string markerPath)
+        => UserDataSqliteStore.ImportLegacy(databasePath, UserDataId, markerPath, JsonOptions,
+            bytes => DeserializeLegacyMarker(bytes), DeserializeStoredMarker);
+
+    private static InstalledSettingsMigrationMarker? DeserializeLegacyMarker(byte[] bytes)
+    {
+        string json = JsonResourceSafety.DecodeAndValidateJsonBytes(bytes);
+        return DeserializeStoredMarker(json);
+    }
+
+    private static InstalledSettingsMigrationMarker? DeserializeStoredMarker(string json)
+        => JsonSerializer.Deserialize<InstalledSettingsMigrationMarker>(json, JsonOptions)
+            ?? throw new JsonException("Installed migration marker payload is empty.");
+
+    internal static bool TryLoadMarker(string databasePath, out bool found,
+        out InstalledSettingsMigrationMarker? marker, out string? error)
+        => UserDataSqliteStore.TryLoad(databasePath, UserDataId, DeserializeStoredMarker,
+            out found, out marker, out _, out error);
+
+    internal static string GetUserDataDatabasePath(AppStoragePaths paths)
+        => UserDataSqliteStore.GetProfileDatabasePath(paths.SettingsDbPath);
 
     public sealed record InstalledSettingsMigrationResult(
         string SourceDbPath,

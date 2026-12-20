@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.InteropServices;
 
@@ -20,6 +21,12 @@ internal static class NetworkPathResolutionPolicy
 
         return path.StartsWith(@"\\", StringComparison.Ordinal) ||
                path.StartsWith(VerbatimUncPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsValidBrowserLocation([NotNullWhen(true)] string? path)
+    {
+        return !string.IsNullOrWhiteSpace(path) &&
+               (TryGetUncServerRoot(path, out _) || Directory.Exists(path));
     }
 
     public static bool IsAuxiliaryResolutionDeferred(string? path) => IsNetworkPath(path);
@@ -50,6 +57,12 @@ internal static class NetworkPathResolutionPolicy
         Func<string, DriveType?> driveTypeResolver,
         out string networkRoot)
     {
+        if (TryGetUncServerRoot(path, out _))
+        {
+            networkRoot = string.Empty;
+            return false;
+        }
+
         if (TryGetUncRoot(path, out networkRoot))
         {
             return true;
@@ -208,6 +221,92 @@ internal static class NetworkPathResolutionPolicy
         }
 
         uncRoot = $@"\\{segments[0]}\{segments[1]}";
+        return true;
+    }
+
+    public static bool TryGetUncServerRoot(string? path, out string canonicalRoot)
+    {
+        canonicalRoot = string.Empty;
+        if (!TryExtractNormalUncRemainder(path, out string remainder))
+        {
+            return false;
+        }
+
+        string trimmed = remainder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (trimmed.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }) >= 0 ||
+            !IsValidUncSegment(trimmed))
+        {
+            return false;
+        }
+
+        canonicalRoot = @"\\" + trimmed;
+        return true;
+    }
+
+    public static bool TryGetUncShareRootParent(string? path, out string serverRoot, out string shareName)
+    {
+        serverRoot = string.Empty;
+        shareName = string.Empty;
+        if (!TryExtractNormalUncRemainder(path, out string remainder))
+        {
+            return false;
+        }
+
+        string trimmed = remainder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (trimmed.IndexOf(Path.AltDirectorySeparatorChar) >= 0)
+        {
+            return false;
+        }
+
+        string[] segments = trimmed.Split(Path.DirectorySeparatorChar);
+        if (segments.Length != 2 || !IsValidUncSegment(segments[0]) || !IsValidUncSegment(segments[1]))
+        {
+            return false;
+        }
+
+        serverRoot = @"\\" + segments[0];
+        shareName = segments[1];
+        return true;
+    }
+
+    private static bool TryExtractNormalUncRemainder(string? path, out string remainder)
+    {
+        remainder = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string trimmed = path.Trim();
+        if ((!trimmed.StartsWith(@"\\", StringComparison.Ordinal) && !trimmed.StartsWith("//", StringComparison.Ordinal)) ||
+            trimmed.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            trimmed.StartsWith(@"\\.\", StringComparison.Ordinal) ||
+            trimmed.Length <= 2 ||
+            trimmed[2] == Path.DirectorySeparatorChar ||
+            trimmed[2] == Path.AltDirectorySeparatorChar)
+        {
+            return false;
+        }
+
+        remainder = trimmed[2..];
+        return true;
+    }
+
+    private static bool IsValidUncSegment(string segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment) || segment == "." || segment == "..")
+        {
+            return false;
+        }
+
+        foreach (char c in segment)
+        {
+            if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*')
+            {
+                return false;
+            }
+        }
+
         return true;
     }
 }

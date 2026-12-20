@@ -78,7 +78,11 @@ internal sealed class LibVlcPlaybackBackend : IVideoPlaybackBackend, IVideoPlayb
                 _libVlc = new LibVLC("--no-video-title-show", "--quiet", "--audio-time-stretch");
             }
             _media = new Media(_libVlc, Path.GetFullPath(path), FromType.FromPath);
-            if (!SubtitleSidecarResolver.ConfigureMedia(_media, resolution) && resolution.SupportedPath is { } subtitle)
+            if (!SubtitleSidecarResolver.ConfigureMedia(
+                    resolution,
+                    option => _media.AddOption(option),
+                    (priority, uri) => _media.AddSlave(MediaSlaveType.Subtitle, priority, uri))
+                && resolution.SupportedPath is { } subtitle)
                 Services.LogService.Warn($"Sidecar subtitle registration failed; playback continues: {subtitle}");
             var player = _player = new MediaPlayer(_libVlc) { Volume = Math.Clamp(volume, 0, 100) };
             if (VideoInputTrace.Enabled)

@@ -31,6 +31,10 @@ public sealed class BrowserTabStrip : Control
     private bool _isHoverAddTabEntry;
     private int _dragStartIndex = -1;
     private int _dragHoverInsertionIndex = -1;
+    private string? _dragSourceCategoryId;
+    private Guid? _dragSourceTabId;
+    private bool _consumeCanceledTabDragMouseUp;
+    private int _crossCategoryDropTargetIndex = -1;
     private Point _dragMouseDownPoint = Point.Empty;
     private Point _dragCurrentMousePoint = Point.Empty;
     private bool _isReorderDragActive;
@@ -129,6 +133,7 @@ public sealed class BrowserTabStrip : Control
     public event EventHandler<BrowserTabStripMouseEventArgs>? TabMiddleClicked;
     public event EventHandler<BrowserTabStripReorderEventArgs>? TabReordered;
     public event EventHandler<BrowserTabStripReorderEventArgs>? CategoryReordered;
+    public event EventHandler<BrowserTabTreeDropEventArgs>? BrowserTabTreeDropRequested;
     public event EventHandler<Point>? TabListDropDownOpening;
 
     public BrowserTabStrip()
@@ -229,7 +234,9 @@ public sealed class BrowserTabStrip : Control
 
         if (_dragStartIndex >= _tabs.Count)
         {
+            bool consumeMouseUp = _isReorderDragActive;
             ResetDragReorderState();
+            _consumeCanceledTabDragMouseUp = consumeMouseUp;
         }
 
         ClampFirstVisibleTabIndex();
@@ -516,6 +523,7 @@ public sealed class BrowserTabStrip : Control
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Left) _consumeCanceledTabDragMouseUp = false;
 
         if (IsAddTabEntryHit(e.Location))
         {
@@ -552,9 +560,15 @@ public sealed class BrowserTabStrip : Control
             if (e.Button == MouseButtons.Left && _tabs[tabIndex].Kind != BrowserTabStripItemKind.UnifiedSearch)
             {
                 _dragStartIndex = tabIndex;
+                _dragSourceTabId = _tabs[tabIndex].BrowserTabId;
+                _dragSourceCategoryId = _selectedCategoryIndex >= 0 && _selectedCategoryIndex < _categories.Count
+                    && _categories[_selectedCategoryIndex].Kind == BrowserTabStripCategoryItemKind.Category
+                        ? _categories[_selectedCategoryIndex].CategoryId
+                        : null;
                 _dragMouseDownPoint = e.Location;
                 _dragCurrentMousePoint = e.Location;
                 _dragHoverInsertionIndex = -1;
+                _crossCategoryDropTargetIndex = -1;
                 _isReorderDragActive = false;
             }
         }
@@ -583,6 +597,13 @@ public sealed class BrowserTabStrip : Control
         base.OnMouseUp(e);
         bool shouldNotifySelectedTabReclick = false;
 
+        if (e.Button == MouseButtons.Left && _consumeCanceledTabDragMouseUp)
+        {
+            _consumeCanceledTabDragMouseUp = false;
+            ResetDragReorderState();
+            return;
+        }
+
         if (e.Button == MouseButtons.Left && _isCategoryDragActive)
         {
             int dragStartIndex = _categoryDragStartIndex;
@@ -591,13 +612,57 @@ public sealed class BrowserTabStrip : Control
             if (dragStartIndex >= 0 && targetIndex >= 0 && dragStartIndex != targetIndex)
             {
                 CategoryReordered?.Invoke(this, new BrowserTabStripReorderEventArgs(dragStartIndex, targetIndex));
-                return;
             }
+            return;
+        }
+
+        if (e.Button == MouseButtons.Left
+            && _dragStartIndex >= 0
+            && _isReorderDragActive
+            && ShowCategoryRow
+            && e.Location.Y >= 0 && e.Location.Y < GetCategoryRowHeight())
+        {
+            int destinationIndex = GetCategoryIndexAt(e.Location);
+            string? sourceCategoryId = _dragSourceCategoryId;
+            Guid? sourceTabId = _dragSourceTabId;
+            BrowserTabTreeDropIntent? intent = null;
+            if (sourceTabId is { } tabId
+                && tabId != Guid.Empty
+                && !string.IsNullOrWhiteSpace(sourceCategoryId)
+                && _selectedCategoryIndex >= 0 && _selectedCategoryIndex < _categories.Count
+                && string.Equals(_categories[_selectedCategoryIndex].CategoryId, sourceCategoryId, StringComparison.OrdinalIgnoreCase)
+                && _tabs.Count(tab => tab.Kind == BrowserTabStripItemKind.Browser && tab.BrowserTabId == tabId) == 1
+                && destinationIndex >= 0
+                && destinationIndex < _categories.Count
+                && _categories[destinationIndex].Kind == BrowserTabStripCategoryItemKind.Category
+                && !string.Equals(sourceCategoryId, _categories[destinationIndex].CategoryId, StringComparison.OrdinalIgnoreCase))
+            {
+                intent = new BrowserTabTreeDropIntent(
+                    sourceCategoryId,
+                    tabId,
+                    _categories[destinationIndex].CategoryId,
+                    null,
+                    null,
+                    BrowserTabTreeDropPlacement.AppendToCategory,
+                    RequiresMembershipChange: true,
+                    RequiresReorder: true);
+            }
+
+            ResetDragReorderState();
+            if (intent != null)
+            {
+                BrowserTabTreeDropRequested?.Invoke(this, new BrowserTabTreeDropEventArgs(intent));
+            }
+            return;
         }
 
         if (e.Button == MouseButtons.Left && _isReorderDragActive)
         {
-            int dragStartIndex = _dragStartIndex;
+            int dragStartIndex = _dragSourceTabId is { } id
+                && _selectedCategoryIndex >= 0 && _selectedCategoryIndex < _categories.Count
+                && string.Equals(_categories[_selectedCategoryIndex].CategoryId, _dragSourceCategoryId, StringComparison.OrdinalIgnoreCase)
+                && _tabs.Count(tab => tab.Kind == BrowserTabStripItemKind.Browser && tab.BrowserTabId == id) == 1
+                    ? _tabs.FindIndex(tab => tab.BrowserTabId == id) : -1;
             int targetIndex = ResolveDropTargetIndex(dragStartIndex, _dragHoverInsertionIndex);
             ResetDragReorderState();
             if (dragStartIndex >= 0 && targetIndex >= 0 && dragStartIndex != targetIndex
@@ -606,8 +671,8 @@ public sealed class BrowserTabStrip : Control
                 && _tabs[targetIndex].Kind == BrowserTabStripItemKind.Browser)
             {
                 TabReordered?.Invoke(this, new BrowserTabStripReorderEventArgs(dragStartIndex, targetIndex));
-                return;
             }
+            return;
         }
 
         if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right)
@@ -631,7 +696,7 @@ public sealed class BrowserTabStrip : Control
             {
                 // 左クリックは通常のカテゴリ切り替え / 追加ボタン、右クリックはコンテキストメニューとして扱う。
                 // ドラッグ完了直後のマウスアップでは click を重複発火させない。
-                if (e.Button == MouseButtons.Right || (e.Button == MouseButtons.Left && !_isCategoryDragActive))
+                if (e.Button == MouseButtons.Right || (e.Button == MouseButtons.Left && !_isCategoryDragActive && !_isReorderDragActive))
                 {
                     BrowserTabStripCategoryItem category = _categories[categoryIndex];
                     CategoryClicked?.Invoke(this, new BrowserTabStripCategoryEventArgs(categoryIndex, category.CategoryId, category.Kind, e.Button, e.Location));
@@ -810,12 +875,24 @@ public sealed class BrowserTabStrip : Control
             int width = MeasureCategoryWidth(graphics, category.Text);
             Rectangle bounds = new(x, 0, width, categoryRowHeight);
             _categoryBounds.Add(bounds);
-            DrawCategory(graphics, bounds, category, i == _selectedCategoryIndex, i == _hoverCategoryIndex);
+            DrawCategory(
+                graphics,
+                bounds,
+                category,
+                i == _selectedCategoryIndex,
+                i == _hoverCategoryIndex,
+                i == _crossCategoryDropTargetIndex);
             x += width;
         }
     }
 
-    private void DrawCategory(Graphics graphics, Rectangle bounds, BrowserTabStripCategoryItem category, bool isSelected, bool isHovered)
+    private void DrawCategory(
+        Graphics graphics,
+        Rectangle bounds,
+        BrowserTabStripCategoryItem category,
+        bool isSelected,
+        bool isHovered,
+        bool isDropTarget = false)
     {
         // カテゴリはボタンとして描画する。下段との結線は行わない。
         Rectangle buttonBounds = Rectangle.Inflate(bounds, -2, -3);
@@ -831,6 +908,12 @@ public sealed class BrowserTabStrip : Control
             backgroundColor = BlendColor(ActiveTabBackColor, BackColor, 0.35);
             textColor = ActiveTabTextColor;
             borderColor = BlendColor(TabBorderColor, ActiveTabTextColor, 0.2);
+        }
+        else if (isDropTarget)
+        {
+            backgroundColor = Color.FromArgb(80, AttentionBorderColor);
+            textColor = InactiveTabTextColor;
+            borderColor = AttentionBorderColor;
         }
         else if (isHovered)
         {
@@ -1090,20 +1173,8 @@ public sealed class BrowserTabStrip : Control
         // タブのドラッグ処理
         if (_dragStartIndex >= 0 && _dragStartIndex < _tabs.Count)
         {
-            if (ShowCategoryRow && _categories.Count > 0 && e.Location.Y < GetCategoryRowHeight())
-            {
-                _dragCurrentMousePoint = e.Location;
-                if (_isReorderDragActive)
-                {
-                    _dragHoverInsertionIndex = GetInsertionIndexAt(e.Location);
-                    Invalidate();
-                    return true;
-                }
-
-                return false;
-            }
-
             _dragCurrentMousePoint = e.Location;
+            bool categoryRow = ShowCategoryRow && _categories.Count > 0 && e.Location.Y < GetCategoryRowHeight();
 
             if (!_isReorderDragActive)
             {
@@ -1117,8 +1188,32 @@ public sealed class BrowserTabStrip : Control
                 {
                     return false;
                 }
-
                 _isReorderDragActive = true;
+            }
+
+            if (categoryRow)
+            {
+                _dragHoverInsertionIndex = -1;
+                int targetCategoryIndex = GetCategoryIndexAt(e.Location);
+                if (targetCategoryIndex < 0
+                    || targetCategoryIndex >= _categories.Count
+                    || _categories[targetCategoryIndex].Kind != BrowserTabStripCategoryItemKind.Category
+                    || string.Equals(_categories[targetCategoryIndex].CategoryId, _dragSourceCategoryId, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetCategoryIndex = -1;
+                }
+                if (_crossCategoryDropTargetIndex != targetCategoryIndex)
+                {
+                    _crossCategoryDropTargetIndex = targetCategoryIndex;
+                    Invalidate();
+                }
+                return true;
+            }
+
+            if (_crossCategoryDropTargetIndex >= 0)
+            {
+                _crossCategoryDropTargetIndex = -1;
+                Invalidate();
             }
 
             int insertionIndex = GetInsertionIndexAt(e.Location);
@@ -1490,13 +1585,17 @@ public sealed class BrowserTabStrip : Control
     private void ResetDragReorderState()
     {
         if (!_isReorderDragActive && _dragStartIndex < 0 && _dragHoverInsertionIndex < 0 &&
-            !_isCategoryDragActive && _categoryDragStartIndex < 0 && _categoryDragHoverInsertionIndex < 0)
+            _crossCategoryDropTargetIndex < 0 && string.IsNullOrEmpty(_dragSourceCategoryId)
+            && !_isCategoryDragActive && _categoryDragStartIndex < 0 && _categoryDragHoverInsertionIndex < 0)
         {
             return;
         }
 
         _dragStartIndex = -1;
         _dragHoverInsertionIndex = -1;
+        _dragSourceCategoryId = null;
+        _dragSourceTabId = null;
+        _crossCategoryDropTargetIndex = -1;
         _dragMouseDownPoint = Point.Empty;
         _dragCurrentMousePoint = Point.Empty;
         _isReorderDragActive = false;

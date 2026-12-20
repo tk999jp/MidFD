@@ -202,6 +202,10 @@ public class NavigationService
     public static string NormalizeDirectoryForCompare(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(path, out string serverRoot))
+        {
+            return serverRoot;
+        }
         if (path.Length == 2 && path[1] == ':' && char.IsLetter(path[0]))
         {
             path = path + Path.DirectorySeparatorChar;
@@ -224,6 +228,35 @@ public class NavigationService
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;
 
         string resolved = ResolveDriveShortcutOrPath(path);
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(resolved, out string resolvedServerRoot))
+        {
+            return resolvedServerRoot;
+        }
+
+        if (NetworkPathResolutionPolicy.TryGetUncServerRoot(_currentPath, out string currentServerRoot) &&
+            (!Path.IsPathRooted(resolved) || IsSingleLeadingSeparatorPath(resolved)))
+        {
+            string relative = resolved.Trim().TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(relative) || relative == "." || relative == ".." ||
+                relative.StartsWith(@"..\", StringComparison.Ordinal) || relative.StartsWith("../", StringComparison.Ordinal))
+            {
+                return currentServerRoot;
+            }
+
+            try
+            {
+                string combinedOnServer = $@"{currentServerRoot}\{relative}";
+                if (NetworkPathResolutionPolicy.TryGetUncServerRoot(combinedOnServer, out string directRoot))
+                {
+                    return directRoot;
+                }
+                return Path.GetFullPath(combinedOnServer).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return currentServerRoot;
+            }
+        }
 
         try
         {

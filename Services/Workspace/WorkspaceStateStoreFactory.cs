@@ -22,14 +22,21 @@ public static class WorkspaceStateStoreFactory
                 Directory.CreateDirectory(dir);
             }
 
-            using (var connection = new SqliteConnection($"Data Source={dbPath}"))
+            if (File.Exists(dbPath))
             {
-                connection.Open();
-                using (var command = connection.CreateCommand())
+                using (var connection = new SqliteConnection($"Data Source={dbPath}"))
                 {
-                    command.CommandText = "SELECT 1;";
-                    command.ExecuteScalar();
+                    connection.Open();
+                    using (var command = connection.CreateCommand())
+                    {
+                        command.CommandText = "SELECT 1;";
+                        command.ExecuteScalar();
+                    }
                 }
+            }
+            else if (Directory.Exists(dbPath))
+            {
+                throw new IOException($"Workspace DB path points to a directory: {dbPath}");
             }
 
             LogService.Info($"[WorkspaceStore] SqliteWorkspaceStateStore initialized successfully at: {dbPath}");
